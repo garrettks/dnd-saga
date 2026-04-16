@@ -185,6 +185,16 @@ Remove a character from the campaign.
 |---|---|
 | **Auth** | DM only |
 
+### `PATCH /campaigns/:campaignId/characters/:characterId/resources`
+Update a character's session-scoped resource state: current spell slot availability and class feature charge counts. Base maximums come from the character sheet and are never modified here. On long rest, the server resets all resources to maximums automatically — clients do not call this endpoint for that.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ spellSlots?: { "1": number, "2": number, ... }, features?: [{ featureName: string, usesRemaining: number }] }` |
+| **Response** | `{ characterId, spellSlots, features, updatedAt }` |
+| **Auth** | Owner or DM |
+| **Side effects** | Publishes `character.resources_updated` AppSync event to all members |
+
 ### `POST /campaigns/:campaignId/characters/:characterId/sync`
 Trigger a D&D Beyond sync for the character. Fetches from the DDB character JSON endpoint, overwrites all local data (FR-04: DDB always wins), updates `lastSyncedAt`.
 
@@ -241,6 +251,15 @@ Retrieve the AI-generated session summary paragraph.
 | **Auth** | Any member |
 | **Note** | Returns `404` until summary generation is complete |
 
+### `GET /campaigns/:campaignId/sessions/:sessionId/events`
+List all parsed session events in chronological order. Powers the session timeline view. Events are created by the AI Scribe Lambda as it processes scribe entries.
+
+| Field | Notes |
+|---|---|
+| **Response** | Array of `{ eventId, eventType, eventData, scribeEntryId?, createdAt }` |
+| **Event types** | `inventory_change`, `currency_change`, `npc_introduced`, `npc_updated`, `location_updated`, `quest_updated`, `faction_standing_changed`, `story_event`, `combat_stat` |
+| **Auth** | Any member |
+
 ---
 
 ## Scribe Entries
@@ -279,6 +298,14 @@ Submit a clarification answer (or explicitly skip) for an ambiguous scribe entry
 | **Request** | `{ action: "answer" \| "skip", response?: string }` |
 | **Response** | `{ entryId, status: "processing" \| "skipped" }` |
 | **Auth** | Any member (typically the original submitter or DM) |
+
+### `GET /campaigns/:campaignId/scribe/mine`
+List the current user's own scribe entries across all sessions in this campaign, ordered by submission time descending. Allows players to review their submission history and respond to any missed ambiguity prompts they did not catch via AppSync.
+
+| Field | Notes |
+|---|---|
+| **Response** | Array of `{ entryId, text, status, clarificationQuestion?, sessionId, submittedAt }` |
+| **Auth** | Any member (returns only the caller's own entries) |
 
 ---
 
@@ -480,6 +507,64 @@ Delete a faction.
 
 ---
 
+## Party Inventory & Currency
+
+The party inventory and currency are campaign-scoped shared stores, distinct from individual character inventories. The AI Scribe writes to both; DM can also edit manually. All members can read.
+
+### `GET /campaigns/:campaignId/inventory`
+List all items in the party's shared inventory.
+
+| Field | Notes |
+|---|---|
+| **Response** | Array of `{ itemId, name, quantity, description?, slug?, source: "manual" \| "scribe", addedAt }` |
+| **Auth** | Any member |
+
+### `POST /campaigns/:campaignId/inventory`
+Add an item to the party inventory.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ name: string, quantity?: number, description?: string, slug?: string, source: "manual" \| "scribe" }` |
+| **Response** | `{ itemId, name, quantity, description?, slug? }` |
+| **Auth** | DM only (Scribe can also trigger this internally) |
+| **Side effects** | Publishes `world.inventory_updated` AppSync event |
+
+### `PATCH /campaigns/:campaignId/inventory/:itemId`
+Update an inventory item's quantity, name, or description.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ quantity?: number, name?: string, description?: string }` |
+| **Auth** | DM only |
+| **Side effects** | Publishes `world.inventory_updated` |
+
+### `DELETE /campaigns/:campaignId/inventory/:itemId`
+Remove an item from the party inventory.
+
+| Field | Notes |
+|---|---|
+| **Auth** | DM only |
+| **Side effects** | Publishes `world.inventory_updated` with `changeType: "removed"` |
+
+### `GET /campaigns/:campaignId/currency`
+Get the party's current currency across all standard denominations.
+
+| Field | Notes |
+|---|---|
+| **Response** | `{ cp, sp, ep, gp, pp }` (copper, silver, electrum, gold, platinum) |
+| **Auth** | Any member |
+
+### `PATCH /campaigns/:campaignId/currency`
+Update the party currency. Accepts absolute values, not deltas — the client sends the new totals.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ cp?: number, sp?: number, ep?: number, gp?: number, pp?: number }` |
+| **Auth** | DM only (Scribe can also trigger this internally) |
+| **Side effects** | Publishes `world.currency_updated` AppSync event |
+
+---
+
 ## Combat / Encounters
 
 All encounter endpoints are only accessible while the campaign has an active session.
@@ -617,6 +702,16 @@ Drop concentration (manual or automated on unconscious/encounter end).
 | **Auth** | Player (own character), DM (any), or system |
 | **Side effects** | Publishes `combatant.concentration_changed` |
 
+### `POST /campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/concentration-save`
+Submit the result of a concentration saving throw after taking damage. The server applies the character's CON save modifier and evaluates against the DC (10 or half the damage taken, whichever is higher). If the save fails, the server drops concentration internally.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ roll: number }` — raw d20 face value; server adds CON save modifier |
+| **Response** | `{ saved: boolean, dc: number, totalWithModifier: number, spellName?, concentrationDropped: boolean }` |
+| **Auth** | Player (own character), DM (any) |
+| **Side effects** | If failed: drops concentration server-side, publishes `combatant.concentration_changed` with `isActive: false`. Closes the pending concentration check regardless of outcome. |
+
 ---
 
 ## Combat Stats
@@ -630,12 +725,13 @@ Record a combat event (damage dealt, damage taken, healing, kill/KO). Accepts bo
 | **Auth** | DM only |
 
 ### `GET /campaigns/:campaignId/encounters/:encounterId/stats`
-Get the full stat breakdown for one encounter (live or finalized). Includes MVP, most damage taken, healing totals.
+Get the stat breakdown for one encounter (live or finalized). Includes MVP, most damage taken, healing totals.
 
 | Field | Notes |
 |---|---|
-| **Response** | `{ encounterId, perCombatant: [...], totals: {...}, mvp?, punchingBag?, topHealer?, totalKills, isShared }` |
-| **Auth** | DM only |
+| **Response (DM)** | `{ encounterId, perCombatant: [...], totals: {...}, mvp?, punchingBag?, topHealer?, totalKills, isShared }` |
+| **Response (Player, when `isShared: true`)** | Same shape but enemy combatant entries are redacted (name only, no HP or individual damage breakdown) |
+| **Auth** | DM (always); Player (only when `isShared: true`, otherwise `403`) |
 
 ### `PATCH /campaigns/:campaignId/encounters/:encounterId/stats/share`
 Toggle whether the encounter summary is visible to players.
@@ -660,6 +756,39 @@ Campaign-level cumulative rollup. Powers the charts view.
 |---|---|
 | **Response** | `{ campaignId, sessionCount, encounterCount, perCharacter: [...], totals: {...}, chartData: [...] }` |
 | **Auth** | DM only |
+
+---
+
+## Rest
+
+Rest endpoints are only accessible while the campaign mode is `rest`. Short rest is a player-interactive flow; long rest has no player API calls — the server resolves everything on mode exit.
+
+### `GET /campaigns/:campaignId/rest/active`
+Get the current active rest state including per-character hit dice progress. Returns `404` when no rest is active.
+
+| Field | Notes |
+|---|---|
+| **Response** | `{ restType: "short" \| "long", status: "active" \| "completed", startedAt, playerProgress: [{ userId, characterId, isReady, hitDiceSpent, hpRecovered }] }` |
+| **Auth** | Any member |
+
+### `POST /campaigns/:campaignId/rest/hit-dice`
+Record a single hit die spend during an active short rest. May be called multiple times — once per die the player chooses to spend. The server adds the character's CON modifier to the roll result and enforces the HP maximum.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ characterId: string, diceType: string, rollResult: number }` — `rollResult` is the raw die face value (e.g., 6 on a d8); CON modifier applied server-side |
+| **Response** | `{ hpRecovered: number, hpCurrent: number, hpMax: number, hitDiceRemaining: number }` |
+| **Auth** | Owner (their own character), DM (any) |
+| **Side effects** | Publishes `rest.hit_dice_spent`; updates character HP in-place |
+
+### `POST /campaigns/:campaignId/rest/ready`
+Signal that a player is done spending hit dice and is ready to continue. Once all campaign members have called this, the DM receives an `all_players_ready` alert and may end the rest.
+
+| Field | Notes |
+|---|---|
+| **Response** | `{ userId, isReady: true, allPlayersReady: boolean }` |
+| **Auth** | Any member |
+| **Side effects** | Publishes `rest.player_ready` to all members; if `allPlayersReady`, publishes `alert.new` of type `all_players_ready` to DM |
 
 ---
 
@@ -811,6 +940,7 @@ Real-time state is delivered via AWS AppSync Events. The client subscribes to ca
 | `encounter.initiative_set` | Player or DM | All members | `{ combatantId, initiative }` |
 | `encounter.combatant_added` | Player or DM | All members | `{ combatant }` |
 | `encounter.combatant_removed` | DM action | All members | `{ combatantId }` |
+| `encounter.stats_shared` | DM action | All members | `{ encounterId, isShared: boolean }` |
 
 ### Combatant Events
 
@@ -834,7 +964,7 @@ Real-time state is delivered via AWS AppSync Events. The client subscribes to ca
 
 ### World Update Events
 
-These are published by the AI Scribe Lambda after it applies changes to campaign world data.
+These are published by the AI Scribe Lambda after it applies changes to campaign world data, and by DM REST calls for inventory/currency.
 
 | Event | Publisher | Subscribers | Payload |
 |---|---|---|---|
@@ -842,6 +972,23 @@ These are published by the AI Scribe Lambda after it applies changes to campaign
 | `world.location_updated` | Scribe Lambda | All members | `{ locationId, name, changeType }` |
 | `world.quest_updated` | Scribe Lambda | All members | `{ questId, title, changeType }` |
 | `world.faction_standing_updated` | Scribe Lambda | All members | `{ factionId, standingValue, standingLabel }` |
+| `world.inventory_updated` | Scribe Lambda or DM action | All members | `{ changeType: "added" \| "updated" \| "removed", itemId, name?, quantity? }` |
+| `world.currency_updated` | Scribe Lambda or DM action | All members | `{ cp, sp, ep, gp, pp }` |
+
+### Rest Events
+
+Published during an active short rest. Long rest has no player-driven events — completion is signalled by `campaign.mode_changed`.
+
+| Event | Publisher | Subscribers | Payload |
+|---|---|---|---|
+| `rest.hit_dice_spent` | Player or DM action | All members | `{ characterId, diceType, rollResult, hpRecovered, hpCurrent }` |
+| `rest.player_ready` | Player action | All members | `{ userId, characterId, allPlayersReady: boolean }` |
+
+### Character Events
+
+| Event | Publisher | Subscribers | Payload |
+|---|---|---|---|
+| `character.resources_updated` | Player, DM, or System (on long rest) | All members | `{ characterId, spellSlots, features }` |
 
 ### Alert Events
 
@@ -876,12 +1023,14 @@ Dice prompts are ephemeral real-time events — they are never persisted to the 
 
 **Trigger conditions** (FR-47):
 
-| Trigger | Die | Purpose |
-|---|---|---|
-| Combatant added to encounter | d20 | Initiative |
-| Player's turn begins (attack available) | d20 + damage dice | Attack |
-| Concentration check required | d20 | CON save |
-| Combatant reaches 0 HP | d20 | Death save |
-| Short rest begins | Class hit die | Hit Die |
-| Ability check requested | d20 | Ability check |
-| Saving throw requested | d20 | Saving throw |
+The `promptId` field in the payload is a one-time token. The client submits the dice result to the corresponding REST endpoint listed below — the promptId is not sent back; the correct endpoint is determined by the prompt purpose.
+
+| Trigger | Die | Purpose | Submit result to |
+|---|---|---|---|
+| Combatant added to encounter | d20 | Initiative | `PATCH .../combatants/:id/initiative` with `{ initiative: total }` |
+| Player's turn begins (attack available) | d20 + damage dice | Attack | Player manually updates target HP via `PATCH .../combatants/:id/hp` |
+| Concentration check required | d20 | CON save | `POST .../combatants/:id/concentration-save` with `{ roll: d20Result }` |
+| Combatant reaches 0 HP | d20 | Death save | `POST .../combatants/:id/death-save` with `{ roll: total }` |
+| Short rest begins | Class hit die | Hit Die | `POST .../rest/hit-dice` with `{ characterId, diceType, rollResult }` |
+| Ability check requested | d20 | Ability check | No API call — informational prompt only; player acts based on result |
+| Saving throw requested | d20 | Saving throw | No API call — informational prompt only; DM adjudicates |
