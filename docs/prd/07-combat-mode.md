@@ -10,6 +10,14 @@ Requirements covering initiative entry, turn order tracking, live HP tracking, d
 - DM enters initiative for enemies
 - Tied initiative broken by modifier; further ties by DM drag-to-reorder
 
+**Initiative Entry Flow:**
+1. When a player character is added to the encounter, a `dice.prompt` fires to that player: d20, purpose "Initiative", modifier = initiative modifier (DEX mod + any bonuses)
+2. The dice prompt appears as a modal slide-in. Simultaneously, the combatant's row appears in the turn order list with an "—" placeholder where initiative will be
+3. Player rolls physical dice, enters the total in the input field on the prompt, taps Submit
+4. App calls `PATCH .../combatants/:id/initiative` with `{ initiative: enteredTotal }` — the entered value is the full roll total (d20 result + modifier already applied by the player physically); the server stores it and re-sorts turn order
+5. `encounter.initiative_set` fires; all members see the combatant slot in the turn order update to show the initiative value and sort into position
+6. The DM may drag-reorder to break ties via `PATCH .../turn-order`; DM may also directly type initiative for any combatant, bypassing the dice prompt
+
 ## FR-40 — Turn Order Tracker
 
 - Turn order visible to all; active combatant highlighted
@@ -34,6 +42,20 @@ Requirements covering initiative entry, turn order tracking, live HP tracking, d
 - App flags concentration when a concentration spell is cast
 - Concentration save prompted when concentrating player takes damage
 - Failed save drops concentration; dropped automatically on unconscious
+
+**Concentration Check Resolution Flow:**
+1. A concentrating combatant takes damage → server sends `combatant.concentration_check_required` to the affected player with `{ combatantId, spellName, dcRequired }`
+2. Simultaneously, `dice.prompt` fires to the same player: d20, purpose "Concentration Save: [Spell Name]", modifier = character's CON save modifier (pre-calculated and included)
+3. Player rolls their physical d20, enters the result in the dice prompt input field, and taps Submit
+4. App calls `POST .../combatants/:id/concentration-save` with `{ roll: d20FaceValue }` — the server adds the CON save modifier and compares to DC
+5. Server response: `{ saved: boolean, dc, totalWithModifier, concentrationDropped: boolean }`
+6. If saved: dice prompt closes; a subtle "Concentration held" indicator pulses on the character card and fades
+7. If failed: dice prompt closes; the concentration indicator is removed from the character card in real time via `combatant.concentration_changed`; a non-blocking banner informs the player their concentration on [Spell Name] was broken
+
+**Automatic Concentration Drop Triggers:**
+- Combatant reaches 0 HP → concentration dropped by server without a save prompt
+- Encounter ends → all active concentration dropped by server
+- Manual drop: player or DM can tap the concentration indicator on a character card and select "Drop Concentration" → calls `DELETE .../concentration`
 
 ## FR-44 — Conditions Tracker
 

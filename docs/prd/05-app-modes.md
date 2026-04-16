@@ -26,3 +26,28 @@ Three explicit modes: Exploration Mode (default), Combat Mode, Rest Mode. Curren
 - Short Rest: Players prompted to spend Hit Dice
 - Long Rest: HP restored to max; all spell slots restored
 - Resource recovery follows 2024 SRD rules
+
+**Short Rest Flow (step by step):**
+1. DM selects "Short Rest" from the mode menu; app calls `POST /campaigns/:id/mode` with `{ mode: "rest", restType: "short" }`
+2. `campaign.mode_changed` fires; all players receive a `rest_starting` alert and the UI transitions to the Rest screen
+3. The Rest screen shows each player's character card with: current HP, hit die type, number of hit dice remaining, and CON modifier
+4. A dice prompt (`dice.prompt`) fires to each player immediately: class hit die + CON modifier, purpose "Hit Die"
+5. Player rolls their physical die, enters the result in the dice prompt input; app calls `POST /rest/hit-dice` with `{ characterId, diceType, rollResult }`; server applies CON modifier and caps at HP max; HP bar updates in real time via `rest.hit_dice_spent`
+6. Player may spend multiple hit dice sequentially; the HP bar and "Hit Dice Remaining" counter update after each spend
+7. When done, player taps "I'm Done" → app calls `POST /rest/ready`; the player's card shows a checkmark on the DM's view and on all members' rest screen
+8. DM sees a progress tracker: "[2/4 players ready]"; when all players are ready, DM receives `all_players_ready` alert
+9. DM taps "End Rest"; app calls `POST /campaigns/:id/mode` with `{ mode: "exploration" }`; rest state is cleared
+
+**Long Rest Flow:**
+1. DM selects "Long Rest" from the mode menu; app calls `POST /campaigns/:id/mode` with `{ mode: "rest", restType: "long" }`
+2. All players receive a `rest_starting` alert; the UI shows a "Long Rest in progress" screen with no player input required
+3. On DM confirming rest end via `POST /campaigns/:id/mode` with `{ mode: "exploration" }`, the server automatically:
+   - Restores all player characters' HP to their `hpMax`
+   - Restores all spell slots to their class maximums
+   - Resets all feature charges (ki, Channel Divinity, etc.) to their maximums
+   - Fires `character.resources_updated` for each character
+4. Clients receive `character.resources_updated` events and update HP bars and resource pips without requiring a full reload
+
+**Multi-Player Coordination:**
+- The `GET /rest/active` endpoint lets any member poll current rest progress if they miss AppSync events (e.g., reconnecting mid-rest)
+- Players who join mid-rest see the rest screen immediately with current state pre-loaded
