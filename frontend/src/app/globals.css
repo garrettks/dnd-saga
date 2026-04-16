@@ -1,0 +1,68 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Dark theme only — all values are HSL without the hsl() wrapper */
+    --background: 20 14% 8%;
+    --foreground: 36 33% 90%;
+
+    --card: 20 14% 11%;
+    --card-foreground: 36 33% 90%;
+
+    --popover: 20 14% 11%;
+    --popover-foreground: 36 33% 90%;
+
+    /* Crimson primary */
+    --primary: 0 72% 45%;
+    --primary-foreground: 0 0% 98%;
+
+    /* Amber/gold accent */
+    --accent: 38 92% 50%;
+    --accent-foreground: 20 14% 8%;
+
+    --secondary: 20 14% 16%;
+    --secondary-foreground: 36 33% 90%;
+
+    --muted: 20 14% 16%;
+    --muted-foreground: 36 20% 55%;
+
+    --destructive: 0 62% 40%;
+    --destructive-foreground: 0 0% 98%;
+
+    --border: 20 14% 22%;
+    --input: 20 14% 22%;
+    --ring: 0 72% 45%;
+
+    --radius: 0.5rem;
+  }
+
+  * {
+    @apply border-border;
+  }
+
+  html {
+    @apply dark;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-feature-settings: "rlig" 1, "calt" 1;
+  }
+
+  /* Scrollbar styling */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    @apply bg-background;
+  }
+  ::-webkit-scrollbar-thumb {
+    @apply bg-border rounded-full;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    @apply bg-muted-foreground;
+  }
+}
