@@ -10,6 +10,7 @@ import { publish } from '../events';
 // Sub-routers (each handles /:campaignId/... requests)
 import membersRouter from './members';
 import charactersRouter from './characters';
+import characterPersonalRouter from './characterPersonal';
 import sessionsRouter from './sessions';
 import scribeRouter from './scribe';
 import npcsRouter from './npcs';
@@ -282,6 +283,8 @@ router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Resp
 
 router.use('/:campaignId/members', membersRouter);
 router.use('/:campaignId/characters', charactersRouter);
+// Personal character sub-routes: must be mounted at the specific :characterId level
+router.use('/:campaignId/characters/:characterId', characterPersonalRouter);
 router.use('/:campaignId/sessions', sessionsRouter);
 router.use('/:campaignId/scribe', scribeRouter);
 router.use('/:campaignId/npcs', npcsRouter);

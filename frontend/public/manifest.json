@@ -1,0 +1,20 @@
+{
+  "name": "D&D Saga",
+  "short_name": "D&D Saga",
+  "description": "Your AI-powered D&D campaign companion",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#140f0b",
+  "theme_color": "#b01c1c",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["games", "entertainment"],
+  "lang": "en"
+}

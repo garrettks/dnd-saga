@@ -13,6 +13,15 @@ import jwksClient from 'jwks-rsa';
 
 const LOCAL_BYPASS = process.env.LOCAL_AUTH_BYPASS === 'true';
 
+// ---------------------------------------------------------------------------
+// Local JWT (AUTH_PROVIDER=local)
+// ---------------------------------------------------------------------------
+// Tokens are HS256-signed with JWT_SECRET. Payload shape matches Cognito id
+// tokens ({ sub, email, name }) so the rest of the app is unaware.
+// ---------------------------------------------------------------------------
+
+const LOCAL_JWT = process.env.AUTH_PROVIDER === 'local';
+
 const jwks = jwksClient({
   jwksUri: `https://cognito-idp.${process.env.AWS_REGION ?? 'us-east-1'}.amazonaws.com/${process.env.COGNITO_USER_POOL_ID}/.well-known/jwks.json`,
   cache: true,
@@ -49,6 +58,26 @@ export async function requireAuth(
   }
 
   const token = authHeader.slice(7);
+
+  // Local HS256 path
+  if (LOCAL_JWT) {
+    try {
+      const payload = jwt.verify(token, process.env.JWT_SECRET!, {
+        algorithms: ['HS256'],
+      }) as jwt.JwtPayload;
+      req.user = {
+        userId: payload.sub!,
+        email: payload.email as string,
+        displayName: (payload.name ?? payload.email) as string,
+      };
+      return next();
+    } catch {
+      res.status(401).json({ error: 'Invalid or expired token' });
+      return;
+    }
+  }
+
+  // Cognito JWKS path
   try {
     const decoded = jwt.decode(token, { complete: true });
     if (!decoded || typeof decoded === 'string') {

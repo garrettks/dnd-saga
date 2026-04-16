@@ -6,9 +6,12 @@ Requirements covering character identification, the sync button, data mapping, c
 
 ## FR-01 — Character Identification
 
-- User can link a character by pasting a full DDB character URL or entering a numeric character ID
-- App parses the character ID from a URL automatically
-- Linked character ID saved to character profile
+- Each player saves their D&D Beyond character URL to their character profile — stored once, used for all future syncs
+- The URL is entered during the "Link Your Character" wizard (FR-33) and can be updated at any time from the character sheet
+- App parses the numeric character ID from the URL automatically; the raw URL is also stored so it can be displayed back to the user
+- The "Sync from D&D Beyond" button is always available on the character sheet, letting the player trigger a refresh at any time
+
+**DDB API mechanism:** D&D Beyond does not have an official public API. The sync Lambda calls the unofficial character JSON endpoint (`character-service.dndbeyond.com/character/v5/character/{id}`) server-side. This endpoint is unauthenticated and widely used by the DDB community but is unofficial and subject to change without notice. The Lambda proxies the request to avoid CORS restrictions in the browser.
 
 ## FR-02 — Sync Button
 

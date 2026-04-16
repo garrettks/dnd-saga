@@ -39,5 +39,6 @@ Initiative (d20 + initiative mod), attack turn (d20 + attack dice), concentratio
 | **Saving Throw** | DM-triggered | No API call — informational prompt only. DM adjudicates the outcome. |
 
 **Notes:**
-- For the Attack prompt, the modifier breakdown shows attack bonus (to hit) on the d20 and damage dice with damage bonus separately. Neither result is submitted via API — the flow relies on the player updating HP manually after physical dice are resolved.
+
+- For the Attack prompt, the modifier breakdown shows attack bonus (to hit) on the d20 and damage dice with damage bonus separately. Neither result is submitted via API. After resolving their roll physically, the player logs their damage using the turn-screen combat stats entry form (FR-75) — they cannot update enemy HP directly (enemy HP is DM-only per FR-41). The DM sees the logged stat and updates the enemy combatant's HP from the DM view.
 - For multi-die prompts (e.g., Attack), the Submit button is enabled only when all die inputs are filled.

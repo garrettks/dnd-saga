@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="80" fill="#140f0b"/>
+  <!-- D20 shape (icosahedron face, simplified as pentagon outline) -->
+  <polygon
+    points="256,60 420,170 360,360 152,360 92,170"
+    fill="none"
+    stroke="#b01c1c"
+    stroke-width="22"
+    stroke-linejoin="round"
+  />
+  <!-- Inner lines suggesting d20 facets -->
+  <line x1="256" y1="60"  x2="256" y2="200" stroke="#b01c1c" stroke-width="14" stroke-linecap="round"/>
+  <line x1="420" y1="170" x2="256" y2="200" stroke="#b01c1c" stroke-width="14" stroke-linecap="round"/>
+  <line x1="360" y1="360" x2="256" y2="200" stroke="#b01c1c" stroke-width="14" stroke-linecap="round"/>
+  <line x1="152" y1="360" x2="256" y2="200" stroke="#b01c1c" stroke-width="14" stroke-linecap="round"/>
+  <line x1="92"  y1="170" x2="256" y2="200" stroke="#b01c1c" stroke-width="14" stroke-linecap="round"/>
+  <!-- "20" label -->
+  <text
+    x="256" y="290"
+    font-family="Georgia, serif"
+    font-size="100"
+    font-weight="bold"
+    fill="#f5ead6"
+    text-anchor="middle"
+    dominant-baseline="middle"
+  >20</text>
+</svg>

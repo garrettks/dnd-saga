@@ -5,6 +5,7 @@ import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
+import { publish } from '../events';
 
 const router = Router({ mergeParams: true });
 
@@ -65,9 +66,41 @@ router.get('/:questId', requireAuth, async (req: AuthRequest, res: Response) => 
   res.json({ ...quest, objectives });
 });
 
+const QuestPatchSchema = z.object({
+  title:       z.string().min(1).max(200).optional(),
+  description: z.string().optional(),
+  status:      z.enum(['active', 'completed', 'failed', 'abandoned']).optional(),
+  giverNpcId:  z.string().uuid().nullable().optional(),
+});
+
 // PATCH /v1/campaigns/:campaignId/quests/:questId
-router.patch('/:questId', requireAuth, async (_req, res: Response) => {
-  res.status(501).json({ error: 'Not implemented' });
+router.patch('/:questId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, questId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const body = QuestPatchSchema.parse(req.body);
+  const sets: string[] = ['updated_at = NOW()'];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (body.title       !== undefined) { sets.push(`title = $${i++}`);        values.push(body.title); }
+  if (body.description !== undefined) { sets.push(`description = $${i++}`);  values.push(body.description); }
+  if (body.status      !== undefined) { sets.push(`status = $${i++}`);       values.push(body.status); }
+  if (body.giverNpcId  !== undefined) { sets.push(`giver_npc_id = $${i++}`); values.push(body.giverNpcId); }
+
+  if (sets.length === 1) throw new AppError(400, 'No fields to update');
+
+  values.push(questId, campaignId);
+  const { rows: [quest] } = await query(
+    `UPDATE quests SET ${sets.join(', ')}
+     WHERE id = $${i} AND campaign_id = $${i + 1}
+     RETURNING id AS "questId", title, status`,
+    values
+  );
+  if (!quest) throw new AppError(404, 'Quest not found');
+
+  await publish(campaignId, 'world.quest_updated', { questId, ...body });
+  res.json(quest);
 });
 
 // DELETE /v1/campaigns/:campaignId/quests/:questId
@@ -99,8 +132,37 @@ router.post('/:questId/objectives', requireAuth, async (req: AuthRequest, res: R
 });
 
 // PATCH /v1/campaigns/:campaignId/quests/:questId/objectives/:objectiveId
-router.patch('/:questId/objectives/:objectiveId', requireAuth, async (_req, res: Response) => {
-  res.status(501).json({ error: 'Not implemented' });
+router.patch('/:questId/objectives/:objectiveId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, questId, objectiveId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const body = z.object({
+    description: z.string().min(1).optional(),
+    status:      z.enum(['pending', 'completed', 'failed']).optional(),
+    order:       z.number().int().optional(),
+  }).parse(req.body);
+
+  const sets: string[] = [];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (body.description !== undefined) { sets.push(`description = $${i++}`); values.push(body.description); }
+  if (body.status      !== undefined) { sets.push(`status = $${i++}`);      values.push(body.status); }
+  if (body.order       !== undefined) { sets.push(`sort_order = $${i++}`);  values.push(body.order); }
+
+  if (!sets.length) throw new AppError(400, 'No fields to update');
+
+  values.push(objectiveId, questId);
+  const { rows: [obj] } = await query(
+    `UPDATE quest_objectives SET ${sets.join(', ')}
+     WHERE id = $${i} AND quest_id = $${i + 1}
+     RETURNING id AS "objectiveId", description, status`,
+    values
+  );
+  if (!obj) throw new AppError(404, 'Objective not found');
+
+  await publish(campaignId, 'world.quest_updated', { questId, objectiveId, ...body });
+  res.json(obj);
 });
 
 // DELETE /v1/campaigns/:campaignId/quests/:questId/objectives/:objectiveId

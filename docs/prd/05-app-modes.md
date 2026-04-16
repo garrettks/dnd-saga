@@ -18,8 +18,26 @@ Three explicit modes: Exploration Mode (default), Combat Mode, Rest Mode. Curren
 
 ## FR-37 — Exploration Mode Behavior
 
-- AI Scribe fully active; HP/resource editing limited to manual corrections
-- Rules Reference and My Spells accessible; Combat UI elements hidden
+- AI Scribe fully active
+- Rules Reference, My Spells, character inventory, and currency management all accessible
+- Combat UI elements (turn order, initiative, enemy HP) hidden
+
+**HP changes outside of combat:**
+
+Players and the DM can modify HP during exploration for events like traps, environmental hazards, healing potions, or out-of-combat spells. The HP bar on every character card is tappable in exploration mode:
+
+1. Player taps their HP bar → an inline HP editor appears showing current / max HP and a temp HP field
+2. Player enters a positive number (healing) or negative number (damage) and taps Apply; app calls `PATCH /characters/:id` with `{ hpDelta: n }` — server applies the delta, clamps to [0, hpMax + tempHP], and fires `character.resources_updated` to all members
+3. Temp HP is tracked separately: a "Set Temp HP" button below the editor calls `PATCH /characters/:id` with `{ hpTemp: n }` — temp HP is always replaced (not added), per 2024 rules
+4. The DM can edit any character's HP from the DM view using the same flow
+
+**Out-of-combat spell slot use:**
+
+Players can expend spell slots during exploration (e.g., casting Detect Magic, using Healing Word). From My Spells, tapping a spell and selecting "Cast" decrements the appropriate slot via `PATCH /characters/:id/resources` — the same mechanism used in combat. No dice prompt is triggered for non-attack spells outside combat; the player resolves the effect manually.
+
+**Resource tracking:**
+
+Feature charges (Ki, Channel Divinity, Bardic Inspiration, etc.) can be decremented and incremented from the Combat Quick Reference panel (FR-29) during exploration — not just during combat. Changes call `PATCH /characters/:id/resources` with the updated feature entry.
 
 ## FR-38 — Rest Mode Flow
 

@@ -5,6 +5,7 @@ import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
+import { publish } from '../events';
 
 const router = Router({ mergeParams: true });
 
@@ -63,9 +64,45 @@ router.get('/:locationId', requireAuth, async (req: AuthRequest, res: Response) 
   res.json(location);
 });
 
+const LocationPatchSchema = z.object({
+  name:                   z.string().min(1).max(100).optional(),
+  description:            z.string().optional(),
+  parentLocationId:       z.string().uuid().nullable().optional(),
+  isCurrentPartyLocation: z.boolean().optional(),
+  notes:                  z.string().optional(),
+  dmNotes:                z.string().optional(),
+});
+
 // PATCH /v1/campaigns/:campaignId/locations/:locationId
-router.patch('/:locationId', requireAuth, async (_req, res: Response) => {
-  res.status(501).json({ error: 'Not implemented' });
+router.patch('/:locationId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, locationId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const body = LocationPatchSchema.parse(req.body);
+  const sets: string[] = ['updated_at = NOW()'];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (body.name                   !== undefined) { sets.push(`name = $${i++}`);                          values.push(body.name); }
+  if (body.description            !== undefined) { sets.push(`description = $${i++}`);                   values.push(body.description); }
+  if (body.parentLocationId       !== undefined) { sets.push(`parent_location_id = $${i++}`);            values.push(body.parentLocationId); }
+  if (body.isCurrentPartyLocation !== undefined) { sets.push(`is_current_party_location = $${i++}`);     values.push(body.isCurrentPartyLocation); }
+  if (body.notes                  !== undefined) { sets.push(`notes = $${i++}`);                         values.push(body.notes); }
+  if (body.dmNotes                !== undefined) { sets.push(`dm_notes = $${i++}`);                      values.push(body.dmNotes); }
+
+  if (sets.length === 1) throw new AppError(400, 'No fields to update');
+
+  values.push(locationId, campaignId);
+  const { rows: [location] } = await query(
+    `UPDATE locations SET ${sets.join(', ')}
+     WHERE id = $${i} AND campaign_id = $${i + 1}
+     RETURNING id AS "locationId", name, is_current_party_location AS "isCurrentPartyLocation"`,
+    values
+  );
+  if (!location) throw new AppError(404, 'Location not found');
+
+  await publish(campaignId, 'world.location_updated', { locationId, ...body });
+  res.json(location);
 });
 
 // DELETE /v1/campaigns/:campaignId/locations/:locationId

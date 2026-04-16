@@ -67,9 +67,42 @@ router.get('/:factionId', requireAuth, async (req: AuthRequest, res: Response) =
   res.json(faction);
 });
 
+const FactionPatchSchema = z.object({
+  name:          z.string().min(1).max(100).optional(),
+  description:   z.string().optional(),
+  standingValue: z.number().int().min(-100).max(100).optional(),
+});
+
 // PATCH /v1/campaigns/:campaignId/factions/:factionId
-router.patch('/:factionId', requireAuth, async (_req, res: Response) => {
-  res.status(501).json({ error: 'Not implemented' });
+router.patch('/:factionId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, factionId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const body = FactionPatchSchema.parse(req.body);
+  const sets: string[] = ['updated_at = NOW()'];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (body.name        !== undefined) { sets.push(`name = $${i++}`);         values.push(body.name); }
+  if (body.description !== undefined) { sets.push(`description = $${i++}`);  values.push(body.description); }
+  if (body.standingValue !== undefined) {
+    sets.push(`standing_value = $${i++}`);    values.push(body.standingValue);
+    sets.push(`standing_label = $${i++}`);    values.push(standingLabel(body.standingValue));
+  }
+
+  if (sets.length === 1) throw new AppError(400, 'No fields to update');
+
+  values.push(factionId, campaignId);
+  const { rows: [faction] } = await query(
+    `UPDATE factions SET ${sets.join(', ')}
+     WHERE id = $${i} AND campaign_id = $${i + 1}
+     RETURNING id AS "factionId", name, standing_value AS "standingValue", standing_label AS "standingLabel"`,
+    values
+  );
+  if (!faction) throw new AppError(404, 'Faction not found');
+
+  await publish(campaignId, 'world.faction_updated', { factionId, ...body });
+  res.json(faction);
 });
 
 const StandingSchema = z.object({

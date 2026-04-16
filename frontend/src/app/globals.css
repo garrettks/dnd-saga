@@ -42,10 +42,6 @@
     @apply border-border;
   }
 
-  html {
-    @apply dark;
-  }
-
   body {
     @apply bg-background text-foreground antialiased;
     font-feature-settings: "rlig" 1, "calt" 1;
@@ -64,5 +60,26 @@
   }
   ::-webkit-scrollbar-thumb:hover {
     @apply bg-muted-foreground;
+  }
+}
+
+@layer utilities {
+  /*
+   * Touch-target helper — wrap a small interactive element in a container
+   * that ensures at least 44×44 px on coarse-pointer (touch) devices.
+   * Usage: <div class="touch-target"><SmallButton /></div>
+   */
+  .touch-target {
+    position: relative;
+  }
+  @media (pointer: coarse) {
+    .touch-target::after {
+      content: '';
+      position: absolute;
+      inset: 50% auto auto 50%;
+      transform: translate(-50%, -50%);
+      min-height: 44px;
+      min-width: 44px;
+    }
   }
 }

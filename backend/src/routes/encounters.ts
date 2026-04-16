@@ -127,28 +127,44 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
   const role = await assertRole(req.user!.userId, campaignId, 'any');
 
   const body = z.object({
-    type: z.enum(['player_character', 'enemy', 'npc']),
-    characterId: z.string().uuid().optional(),
-    name: z.string().max(100).optional(),
-    hpMax: z.number().int().min(1).optional(),
-    initiativeModifier: z.number().int().optional(),
+    type:                   z.enum(['player_character', 'enemy', 'npc']),
+    characterId:            z.string().uuid().optional(),
+    name:                   z.string().max(100).optional(),
+    hpMax:                  z.number().int().min(1).optional(),
+    ac:                     z.number().int().optional(),
+    initiativeModifier:     z.number().int().optional(),
+    damageResistances:      z.array(z.string()).optional(),
+    damageImmunities:       z.array(z.string()).optional(),
+    damageVulnerabilities:  z.array(z.string()).optional(),
   }).parse(req.body);
 
   if (role !== 'dm' && body.type !== 'player_character') throw new AppError(403, 'Players can only add themselves');
 
   let name = body.name;
   let hpMax = body.hpMax;
+  let ac = body.ac;
   if (body.characterId && !name) {
-    const { rows: [ch] } = await query(`SELECT name, hp_max FROM characters WHERE id = $1`, [body.characterId]);
-    if (ch) { name = ch.name; hpMax = hpMax ?? ch.hp_max; }
+    const { rows: [ch] } = await query(
+      `SELECT name, hp_max, ac FROM characters WHERE id = $1`,
+      [body.characterId]
+    );
+    if (ch) { name = ch.name; hpMax = hpMax ?? ch.hp_max; ac = ac ?? ch.ac; }
   }
   if (!name) throw new AppError(400, 'name required');
 
   const { rows: [combatant] } = await query(
-    `INSERT INTO encounter_combatants (encounter_id, character_id, type, name, hp_current, hp_max, initiative_modifier)
-     VALUES ($1,$2,$3,$4,$5,$5,$6)
-     RETURNING id AS "combatantId", name, type, hp_current AS "hpCurrent", hp_max AS "hpMax"`,
-    [encounterId, body.characterId ?? null, body.type, name, hpMax ?? null, body.initiativeModifier ?? 0]
+    `INSERT INTO encounter_combatants
+       (encounter_id, character_id, type, name, hp_current, hp_max, ac, initiative_modifier,
+        damage_resistances, damage_immunities, damage_vulnerabilities)
+     VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10)
+     RETURNING id AS "combatantId", name, type, hp_current AS "hpCurrent", hp_max AS "hpMax", ac`,
+    [
+      encounterId, body.characterId ?? null, body.type, name, hpMax ?? null,
+      ac ?? null, body.initiativeModifier ?? 0,
+      body.damageResistances     ?? [],
+      body.damageImmunities      ?? [],
+      body.damageVulnerabilities ?? [],
+    ]
   );
 
   await publish(campaignId, 'encounter.combatant_added', { combatant });
@@ -452,6 +468,110 @@ router.delete('/:encounterId/combatants/:combatantId/concentration', requireAuth
   );
   await publish(campaignId, 'combatant.concentration_changed', { combatantId, isActive: false });
   res.status(204).send();
+});
+
+// POST /v1/campaigns/:campaignId/encounters/:encounterId/attacks  (FR-89)
+router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, encounterId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'any');
+
+  const body = z.object({
+    attackerId:    z.string().uuid(),
+    targetId:      z.string().uuid(),
+    d20FaceValue:  z.number().int().min(1).max(20),
+    d20FaceValue2: z.number().int().min(1).max(20).optional(), // second roll for adv/disadv
+    damageDice:    z.array(z.number().int().min(1)),           // individual die face values
+    damageBonus:   z.number().int().default(0),
+    damageType:    z.string().optional(),
+    attackBonus:   z.number().int().default(0),
+    advantage:     z.enum(['none', 'advantage', 'disadvantage']).default('none'),
+  }).parse(req.body);
+
+  // Load target to get AC and damage modifier columns
+  const { rows: [target] } = await query(
+    `SELECT ec.id, ec.type, ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax",
+            ec.hp_temp AS "hpTemp", ec.ac,
+            ec.damage_resistances AS "damageResistances",
+            ec.damage_immunities AS "damageImmunities",
+            ec.damage_vulnerabilities AS "damageVulnerabilities",
+            ch.ac AS "charAc"
+     FROM encounter_combatants ec
+     LEFT JOIN characters ch ON ec.character_id = ch.id
+     WHERE ec.id = $1 AND ec.encounter_id = $2`,
+    [body.targetId, encounterId]
+  );
+  if (!target) throw new AppError(404, 'Target combatant not found');
+
+  // Resolve effective AC — prefer combatant.ac (DM-entered), fall back to linked character.ac
+  const targetAc: number | null = target.ac ?? target.charAc ?? null;
+
+  // Resolve final d20 value applying advantage / disadvantage
+  let d20: number = body.d20FaceValue;
+  if (body.advantage !== 'none' && body.d20FaceValue2 !== undefined) {
+    d20 = body.advantage === 'advantage'
+      ? Math.max(body.d20FaceValue, body.d20FaceValue2)
+      : Math.min(body.d20FaceValue, body.d20FaceValue2);
+  }
+
+  const attackTotal = d20 + body.attackBonus;
+  const isCritical = d20 === 20;
+  const isHit = targetAc === null || isCritical || attackTotal >= targetAc;
+
+  if (!isHit) {
+    await publish(campaignId, 'encounter.attack_missed', {
+      encounterId, attackerId: body.attackerId, targetId: body.targetId,
+      d20, attackTotal, targetAc,
+    });
+    return res.json({ hit: false, d20, attackTotal, targetAc });
+  }
+
+  // Compute raw damage
+  const diceFaces = isCritical
+    ? [...body.damageDice, ...body.damageDice]  // double dice on crit
+    : body.damageDice;
+  let damage = diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus;
+
+  // Apply damage modifiers based on type
+  const dtype = (body.damageType ?? '').toLowerCase();
+  const resistances:     string[] = target.damageResistances     ?? [];
+  const immunities:      string[] = target.damageImmunities      ?? [];
+  const vulnerabilities: string[] = target.damageVulnerabilities ?? [];
+
+  if (immunities.includes(dtype)) {
+    damage = 0;
+  } else if (vulnerabilities.includes(dtype)) {
+    damage = damage * 2;
+  } else if (resistances.includes(dtype)) {
+    damage = Math.floor(damage / 2);
+  }
+  damage = Math.max(0, damage);
+
+  // Apply damage: temp HP absorbs first, then real HP
+  let hpTemp  = target.hpTemp  ?? 0;
+  let hpCurrent = target.hpCurrent ?? 0;
+  const absorbed = Math.min(hpTemp, damage);
+  hpTemp    = hpTemp - absorbed;
+  hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
+
+  await query(
+    `UPDATE encounter_combatants SET hp_current = $1, hp_temp = $2 WHERE id = $3`,
+    [hpCurrent, hpTemp, body.targetId]
+  );
+
+  await publish(campaignId, 'combatant.hp_updated', {
+    combatantId: body.targetId, hpCurrent, hpTemp, hpMax: target.hpMax,
+  });
+
+  if (hpCurrent === 0 && target.type !== 'enemy') {
+    await publish(campaignId, 'combatant.death_save_started', { combatantId: body.targetId });
+  }
+
+  res.json({
+    hit: true, critical: isCritical, d20, attackTotal, targetAc,
+    rawDamage: diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus,
+    finalDamage: damage, damageType: body.damageType ?? null,
+    hpCurrent, hpTemp,
+  });
 });
 
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/concentration-save

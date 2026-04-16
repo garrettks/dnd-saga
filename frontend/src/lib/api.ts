@@ -90,6 +90,14 @@ export interface Session {
 // ---- Auth -------------------------------------------------------------------
 export const auth = {
   me: () => apiFetch<{ userId: string; email: string; displayName: string }>('/auth/me'),
+  localRegister: (data: { email: string; password: string; displayName: string }) =>
+    apiFetch<{ token: string; user: { userId: string; email: string; displayName: string } }>(
+      '/auth/local/register', { method: 'POST', body: JSON.stringify(data) }
+    ),
+  localLogin: (data: { email: string; password: string }) =>
+    apiFetch<{ token: string; user: { userId: string; email: string; displayName: string } }>(
+      '/auth/local/login', { method: 'POST', body: JSON.stringify(data) }
+    ),
 };
 
 // ---- Campaigns --------------------------------------------------------------
@@ -130,6 +138,41 @@ export const members = {
 };
 
 // ---- Characters -------------------------------------------------------------
+export interface CharacterDetail extends Character {
+  subclass:          string | null;
+  race:              string | null;
+  background:        string | null;
+  str: number; dex: number; con: number; int: number; wis: number; cha: number;
+  hpTemp:            number;
+  ac:                number | null;
+  speed:             number | null;
+  initiativeModifier: number;
+  proficiencyBonus:  number | null;
+  spellSlots:        Record<string, number> | null;
+  spellSlotsMax:     Record<string, number> | null;
+  features:          object[] | null;
+  spells:            object[] | null;
+  inventory:         object[] | null;
+  currency:          { cp: number; sp: number; ep: number; gp: number; pp: number } | null;
+  notes:             string | null;
+  lastSyncedAt:      string | null;
+  ddbCharacterId:    string | null;
+}
+
+export interface InventoryItem {
+  itemId:      string;
+  name:        string;
+  quantity:    number;
+  weight?:     number;
+  equipped?:   boolean;
+  slug?:       string;
+  description?: string;
+}
+
+export interface PersonalCurrency {
+  cp: number; sp: number; ep: number; gp: number; pp: number;
+}
+
 export const characters = {
   list: (campaignId: string) => apiFetch<Character[]>(`/campaigns/${campaignId}/characters`),
   create: (campaignId: string, data: object) =>
@@ -138,14 +181,64 @@ export const characters = {
       body: JSON.stringify(data),
     }),
   get: (campaignId: string, characterId: string) =>
-    apiFetch<object>(`/campaigns/${campaignId}/characters/${characterId}`),
+    apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`),
+  update: (campaignId: string, characterId: string,
+           data: { name?: string; level?: number; hpCurrent?: number; hpTemp?: number; hpMax?: number; ac?: number }) =>
+    apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
   sync: (campaignId: string, characterId: string) =>
-    apiFetch<object>(`/campaigns/${campaignId}/characters/${characterId}/sync`, { method: 'POST' }),
+    apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}/sync`, { method: 'POST' }),
   updateResources: (campaignId: string, characterId: string, data: object) =>
     apiFetch<object>(`/campaigns/${campaignId}/characters/${characterId}/resources`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
+
+  // Personal inventory
+  getInventory: (campaignId: string, characterId: string) =>
+    apiFetch<InventoryItem[]>(`/campaigns/${campaignId}/characters/${characterId}/inventory`),
+  addInventoryItem: (campaignId: string, characterId: string, data: Omit<InventoryItem, 'itemId'>) =>
+    apiFetch<InventoryItem>(`/campaigns/${campaignId}/characters/${characterId}/inventory`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateInventoryItem: (campaignId: string, characterId: string, itemId: string,
+                        data: Partial<Omit<InventoryItem, 'itemId'>>) =>
+    apiFetch<InventoryItem>(`/campaigns/${campaignId}/characters/${characterId}/inventory/${itemId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  deleteInventoryItem: (campaignId: string, characterId: string, itemId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/characters/${characterId}/inventory/${itemId}`, {
+      method: 'DELETE',
+    }),
+
+  // Personal currency
+  getCurrency: (campaignId: string, characterId: string) =>
+    apiFetch<PersonalCurrency>(`/campaigns/${campaignId}/characters/${characterId}/currency`),
+  updateCurrency: (campaignId: string, characterId: string, data: Partial<PersonalCurrency>) =>
+    apiFetch<PersonalCurrency>(`/campaigns/${campaignId}/characters/${characterId}/currency`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+  getCurrencyHistory: (campaignId: string, characterId: string) =>
+    apiFetch<object[]>(`/campaigns/${campaignId}/characters/${characterId}/currency/history`),
+
+  // Personal notes
+  updateNotes: (campaignId: string, characterId: string, notes: string) =>
+    apiFetch<{ characterId: string; notes: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/notes`,
+      { method: 'PATCH', body: JSON.stringify({ notes }) }
+    ),
+
+  // Alias used by Character Advisor (Phase 10)
+  advisor: (campaignId: string, characterId: string, question: string) =>
+    apiFetch<{ answer: string; sessionContext?: object }>(
+      `/campaigns/${campaignId}/characters/${characterId}/advisor`,
+      { method: 'POST', body: JSON.stringify({ question }) }
+    ),
 };
 
 // ---- Sessions ---------------------------------------------------------------
@@ -191,6 +284,253 @@ export const alerts = {
     apiFetch<void>(`/campaigns/${campaignId}/alerts/${alertId}/dismiss`, { method: 'PATCH' }),
   dismissAll: (campaignId: string) =>
     apiFetch<void>(`/campaigns/${campaignId}/alerts/dismiss-all`, { method: 'POST' }),
+};
+
+// ---- NPCs -------------------------------------------------------------------
+export interface Npc {
+  npcId: string; name: string; status: string;
+  factionId: string | null; locationId: string | null;
+}
+
+export const npcs = {
+  list: (campaignId: string) => apiFetch<Npc[]>(`/campaigns/${campaignId}/npcs`),
+  create: (campaignId: string, data: object) =>
+    apiFetch<Npc>(`/campaigns/${campaignId}/npcs`, { method: 'POST', body: JSON.stringify(data) }),
+  get: (campaignId: string, npcId: string) =>
+    apiFetch<Npc & { description: string | null; notes: string | null; dmNotes?: string | null }>(
+      `/campaigns/${campaignId}/npcs/${npcId}`
+    ),
+  update: (campaignId: string, npcId: string, data: object) =>
+    apiFetch<Npc>(`/campaigns/${campaignId}/npcs/${npcId}`, {
+      method: 'PATCH', body: JSON.stringify(data),
+    }),
+  delete: (campaignId: string, npcId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/npcs/${npcId}`, { method: 'DELETE' }),
+};
+
+// ---- Locations --------------------------------------------------------------
+export interface Location {
+  locationId: string; name: string;
+  parentLocationId: string | null;
+  isCurrentPartyLocation: boolean;
+}
+
+export const locations = {
+  list: (campaignId: string) => apiFetch<Location[]>(`/campaigns/${campaignId}/locations`),
+  create: (campaignId: string, data: object) =>
+    apiFetch<Location>(`/campaigns/${campaignId}/locations`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  get: (campaignId: string, locationId: string) =>
+    apiFetch<Location & { description: string | null; notes: string | null; dmNotes?: string | null }>(
+      `/campaigns/${campaignId}/locations/${locationId}`
+    ),
+  update: (campaignId: string, locationId: string, data: object) =>
+    apiFetch<Location>(`/campaigns/${campaignId}/locations/${locationId}`, {
+      method: 'PATCH', body: JSON.stringify(data),
+    }),
+  delete: (campaignId: string, locationId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/locations/${locationId}`, { method: 'DELETE' }),
+};
+
+// ---- Quests -----------------------------------------------------------------
+export interface Quest {
+  questId: string; title: string; status: string;
+  objectiveCount: number; completedObjectiveCount: number;
+}
+
+export const quests = {
+  list: (campaignId: string) => apiFetch<Quest[]>(`/campaigns/${campaignId}/quests`),
+  create: (campaignId: string, data: object) =>
+    apiFetch<Quest>(`/campaigns/${campaignId}/quests`, { method: 'POST', body: JSON.stringify(data) }),
+  get: (campaignId: string, questId: string) =>
+    apiFetch<Quest & { description: string | null; giverNpcId: string | null; objectives: object[] }>(
+      `/campaigns/${campaignId}/quests/${questId}`
+    ),
+  update: (campaignId: string, questId: string, data: object) =>
+    apiFetch<Quest>(`/campaigns/${campaignId}/quests/${questId}`, {
+      method: 'PATCH', body: JSON.stringify(data),
+    }),
+  delete: (campaignId: string, questId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/quests/${questId}`, { method: 'DELETE' }),
+  addObjective: (campaignId: string, questId: string, data: object) =>
+    apiFetch<object>(`/campaigns/${campaignId}/quests/${questId}/objectives`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  updateObjective: (campaignId: string, questId: string, objectiveId: string, data: object) =>
+    apiFetch<object>(`/campaigns/${campaignId}/quests/${questId}/objectives/${objectiveId}`, {
+      method: 'PATCH', body: JSON.stringify(data),
+    }),
+  deleteObjective: (campaignId: string, questId: string, objectiveId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/quests/${questId}/objectives/${objectiveId}`, {
+      method: 'DELETE',
+    }),
+};
+
+// ---- Factions ---------------------------------------------------------------
+export interface Faction {
+  factionId: string; name: string;
+  standingValue: number; standingLabel: string;
+}
+
+export const factions = {
+  list: (campaignId: string) => apiFetch<Faction[]>(`/campaigns/${campaignId}/factions`),
+  create: (campaignId: string, data: object) =>
+    apiFetch<Faction>(`/campaigns/${campaignId}/factions`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  get: (campaignId: string, factionId: string) =>
+    apiFetch<Faction & { description: string | null; updatedAt: string }>(
+      `/campaigns/${campaignId}/factions/${factionId}`
+    ),
+  update: (campaignId: string, factionId: string, data: object) =>
+    apiFetch<Faction>(`/campaigns/${campaignId}/factions/${factionId}`, {
+      method: 'PATCH', body: JSON.stringify(data),
+    }),
+  updateStanding: (campaignId: string, factionId: string, standingValue: number) =>
+    apiFetch<Faction>(`/campaigns/${campaignId}/factions/${factionId}/standing`, {
+      method: 'PATCH', body: JSON.stringify({ standingValue }),
+    }),
+  delete: (campaignId: string, factionId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/factions/${factionId}`, { method: 'DELETE' }),
+};
+
+// ---- Encounters (extended with attack) --------------------------------------
+export interface AttackRequest {
+  attackerId: string;
+  targetId: string;
+  d20FaceValue: number;
+  d20FaceValue2?: number;
+  damageDice: number[];
+  damageBonus?: number;
+  damageType?: string;
+  attackBonus?: number;
+  advantage?: 'none' | 'advantage' | 'disadvantage';
+}
+
+export interface AttackResult {
+  hit: boolean;
+  critical?: boolean;
+  d20: number;
+  attackTotal: number;
+  targetAc: number | null;
+  rawDamage?: number;
+  finalDamage?: number;
+  damageType?: string | null;
+  hpCurrent?: number;
+  hpTemp?: number;
+}
+
+export const encounters = {
+  list:   (campaignId: string) => apiFetch<object[]>(`/campaigns/${campaignId}/encounters`),
+  create: (campaignId: string, data: object) =>
+    apiFetch<object>(`/campaigns/${campaignId}/encounters`, { method: 'POST', body: JSON.stringify(data) }),
+  get:    (campaignId: string, encounterId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/encounters/${encounterId}`),
+  end:    (campaignId: string, encounterId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/encounters/${encounterId}/end`, { method: 'POST' }),
+  addCombatant: (campaignId: string, encounterId: string, data: object) =>
+    apiFetch<object>(`/campaigns/${campaignId}/encounters/${encounterId}/combatants`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  removeCombatant: (campaignId: string, encounterId: string, combatantId: string) =>
+    apiFetch<void>(`/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}`, {
+      method: 'DELETE',
+    }),
+  setInitiative: (campaignId: string, encounterId: string, combatantId: string, initiative: number) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/initiative`,
+      { method: 'PATCH', body: JSON.stringify({ initiative }) }
+    ),
+  nextTurn: (campaignId: string, encounterId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/encounters/${encounterId}/turn/next`, { method: 'POST' }),
+  updateHp: (campaignId: string, encounterId: string, combatantId: string,
+             data: { hpCurrent?: number; hpTemp?: number; hpMax?: number }) =>
+    apiFetch<object>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/hp`,
+      { method: 'PATCH', body: JSON.stringify(data) }
+    ),
+  attack: (campaignId: string, encounterId: string, data: AttackRequest) =>
+    apiFetch<AttackResult>(`/campaigns/${campaignId}/encounters/${encounterId}/attacks`, {
+      method: 'POST', body: JSON.stringify(data),
+    }),
+  deathSave: (campaignId: string, encounterId: string, combatantId: string, roll: number) =>
+    apiFetch<object>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/death-save`,
+      { method: 'POST', body: JSON.stringify({ roll }) }
+    ),
+  addCondition: (campaignId: string, encounterId: string, combatantId: string,
+                 condition: string, durationRounds?: number) =>
+    apiFetch<object>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/conditions`,
+      { method: 'POST', body: JSON.stringify({ condition, durationRounds }) }
+    ),
+  removeCondition: (campaignId: string, encounterId: string, combatantId: string, condition: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/conditions/${condition}`,
+      { method: 'DELETE' }
+    ),
+  setConcentration: (campaignId: string, encounterId: string, combatantId: string, spellName: string) =>
+    apiFetch<object>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/concentration`,
+      { method: 'POST', body: JSON.stringify({ spellName }) }
+    ),
+  clearConcentration: (campaignId: string, encounterId: string, combatantId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/concentration`,
+      { method: 'DELETE' }
+    ),
+};
+
+// ---- Combat Stats -----------------------------------------------------------
+export const combatStats = {
+  encounter: (campaignId: string, encounterId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/stats/encounter/${encounterId}`),
+  session: (campaignId: string, sessionId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/stats/session/${sessionId}`),
+  campaign: (campaignId: string) =>
+    apiFetch<object>(`/campaigns/${campaignId}/stats/campaign`),
+};
+
+// ---- Rest -------------------------------------------------------------------
+export interface HitDiceResult {
+  hpRecovered: number;
+  hpCurrent: number;
+  hpMax: number;
+}
+
+export interface RestPlayerProgress {
+  characterId: string;
+  userId: string;
+  isReady: boolean;
+  hpRecovered: number;
+  hitDiceSpent: number;
+}
+
+export interface RestActiveState {
+  restId: string;
+  restType: 'short' | 'long';
+  status: string;
+  startedAt: string;
+  playerProgress: RestPlayerProgress[];
+}
+
+export const rest = {
+  getActive: (campaignId: string) =>
+    apiFetch<RestActiveState>(`/campaigns/${campaignId}/rest/active`),
+  spendHitDice: (
+    campaignId: string,
+    data: { characterId: string; diceType: string; rollResult: number }
+  ) =>
+    apiFetch<HitDiceResult>(`/campaigns/${campaignId}/rest/hit-dice`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  markReady: (campaignId: string) =>
+    apiFetch<{ userId: string; isReady: boolean; allPlayersReady: boolean }>(
+      `/campaigns/${campaignId}/rest/ready`,
+      { method: 'POST' }
+    ),
 };
 
 // ---- Rules ------------------------------------------------------------------

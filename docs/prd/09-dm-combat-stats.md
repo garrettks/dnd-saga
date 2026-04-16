@@ -18,9 +18,11 @@ Each encounter named/auto-labeled; all combat stats scoped to active encounter; 
 
 AI Scribe pipes combat stat data to DM in real time: damage dealt/taken, kills, healing
 
-## FR-20 — Manual DM Entry
+## FR-20 — Manual Entry
 
-Quick-entry form for combat stats; manual entries tagged as DM-entered vs scribe-parsed
+- The DM has a quick-entry form in the Combat Stats panel; DM entries are tagged `source: "manual"`
+- Players can also log their own combat stats from their turn screen during an active encounter (FR-75): damage dealt, healing done, kill/KO — tagged `source: "player_self_report"`
+- All entry sources (manual, player self-report, scribe-parsed) are visible to the DM in the Combat Stats panel in real time
 
 ## FR-21 — Stats Tracked
 
@@ -29,6 +31,8 @@ Damage Dealt, Damage Taken, Healing Done, Kills/KOs, Enemy Damage Dealt
 ## FR-22 — Encounter Summary
 
 MVP, punching bag, healer of the match, total kills, total damage. DM-only with optional share toggle.
+
+**Computation (algorithmic, not AI-generated):** All summary values are derived by aggregating `combat_events` rows for the encounter at the time it ends. MVP = combatant with highest `damage_dealt` total; Punching Bag = highest `damage_taken`; Healer of the Match = highest `healing` total. Ties broken by combatant name alphabetically. No AI call is made for encounter summaries.
 
 **Player visibility when shared:** When the DM toggles the share switch, `encounter.stats_shared` fires to all members with `{ encounterId, isShared: true }`. All players see a "Combat Results" panel slide up from the bottom of the combat view — non-blocking, dismissible. It displays: MVP (character name + total damage), Healer of the Match (character name + healing done), Total Kills, Total Damage. Enemy combatant names and individual enemy breakdowns are redacted. Players call `GET .../encounters/:id/stats` to fetch this data; the endpoint returns the player-safe subset when `isShared` is true. If a player dismisses the panel, it is gone for the session — there is no persistent way to reopen it (the DM can toggle share off and on again if needed).
 
@@ -41,7 +45,7 @@ Session-level and campaign-level cumulative stats with charts
 **Campaign rollup (charts):** Accessible from a "Statistics" tab in the campaign sidebar (DM only). Four charts:
 
 | Chart | Type | X-axis | Y-axis |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Damage Dealt Over Time | Grouped bar | Session number | Total damage per character per session |
 | Healing Done Over Time | Line | Session number | Healing total per character per session |
 | Damage Taken Over Time | Grouped bar | Session number | Damage taken per character per session |

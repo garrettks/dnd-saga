@@ -5,6 +5,7 @@ import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
+import { publish } from '../events';
 
 const router = Router({ mergeParams: true });
 
@@ -65,12 +66,47 @@ router.get('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => {
   res.json(npc);
 });
 
+const NpcPatchSchema = z.object({
+  name:       z.string().min(1).max(100).optional(),
+  description:z.string().optional(),
+  status:     z.string().optional(),
+  factionId:  z.string().uuid().nullable().optional(),
+  locationId: z.string().uuid().nullable().optional(),
+  notes:      z.string().optional(),
+  dmNotes:    z.string().optional(),
+});
+
 // PATCH /v1/campaigns/:campaignId/npcs/:npcId
 router.patch('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, npcId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
-  // TODO: dynamic field update
-  res.status(501).json({ error: 'Not implemented' });
+
+  const body = NpcPatchSchema.parse(req.body);
+  const sets: string[] = ['updated_at = NOW()'];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (body.name        !== undefined) { sets.push(`name = $${i++}`);        values.push(body.name); }
+  if (body.description !== undefined) { sets.push(`description = $${i++}`); values.push(body.description); }
+  if (body.status      !== undefined) { sets.push(`status = $${i++}`);      values.push(body.status); }
+  if (body.factionId   !== undefined) { sets.push(`faction_id = $${i++}`);  values.push(body.factionId); }
+  if (body.locationId  !== undefined) { sets.push(`location_id = $${i++}`); values.push(body.locationId); }
+  if (body.notes       !== undefined) { sets.push(`notes = $${i++}`);       values.push(body.notes); }
+  if (body.dmNotes     !== undefined) { sets.push(`dm_notes = $${i++}`);    values.push(body.dmNotes); }
+
+  if (sets.length === 1) throw new AppError(400, 'No fields to update');
+
+  values.push(npcId, campaignId);
+  const { rows: [npc] } = await query(
+    `UPDATE npcs SET ${sets.join(', ')}
+     WHERE id = $${i} AND campaign_id = $${i + 1}
+     RETURNING id AS "npcId", name, status`,
+    values
+  );
+  if (!npc) throw new AppError(404, 'NPC not found');
+
+  await publish(campaignId, 'world.npc_updated', { npcId, ...body });
+  res.json(npc);
 });
 
 // DELETE /v1/campaigns/:campaignId/npcs/:npcId

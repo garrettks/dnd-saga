@@ -120,10 +120,22 @@ List all members with roles and linked characters.
 Join a campaign via invite code. Player must also link a character (see Characters — this step can follow).
 
 | Field | Notes |
-|---|---|
+| --- | --- |
 | **Request** | `{ inviteCode: string }` |
 | **Response** | `{ campaignId, name, role: "player" }` |
 | **Auth** | Authenticated; fails if invite code is revoked or expired |
+
+**Invite link deep linking:** Invite links follow the URL pattern `[app-domain]/join/{code}`. If a user opens the link while unauthenticated, they are redirected to the auth flow with the full join URL as a `returnTo` parameter; after sign-in or sign-up, the app resumes the join flow automatically. The PWA web app manifest registers the `/join/*` path so the app intercepts these links when installed on mobile.
+
+### `PATCH /campaigns/:campaignId/members/:userId/scribe-keeper`
+
+Designate or remove the Scribe Keeper role for a campaign member. Only one Scribe Keeper may exist at a time — assigning a new one removes the previous designation.
+
+| Field | Notes |
+| --- | --- |
+| **Request** | `{ isScribeKeeper: boolean }` |
+| **Auth** | DM only |
+| **Side effects** | Previous Scribe Keeper loses Campaign Scribe submit access immediately |
 
 ### `DELETE /campaigns/:campaignId/members/:userId`
 Remove a member from the campaign. A player may call this to remove themselves (leave). DM may call this to remove any player.
@@ -265,14 +277,14 @@ List all parsed session events in chronological order. Powers the session timeli
 ## Scribe Entries
 
 ### `POST /campaigns/:campaignId/sessions/:sessionId/scribe`
-Submit a freeform scribe entry. The AI parses and routes the content asynchronously.
+Submit a Campaign Scribe entry. The AI parses and routes the content asynchronously.
 
 | Field | Notes |
 |---|---|
 | **Request** | `{ text: string }` |
 | **Response** | `{ entryId, status: "processing" }` |
-| **Auth** | Any member |
-| **Side effects** | AI parsing result delivered via `scribe.entry_processed` AppSync event; ambiguous entries trigger `scribe.ambiguity_question` to submitter and `scribe.pending_review` to DM |
+| **Auth** | Scribe Keeper or DM only (see FR-06) |
+| **Side effects** | Fires `scribe.processing` to submitter and DM immediately; AI result delivered via `scribe.entry_processed` to all members; ambiguous entries trigger `scribe.ambiguity_question` to submitter and `scribe.pending_review` to DM |
 
 ### `GET /campaigns/:campaignId/sessions/:sessionId/scribe`
 List all scribe entries for a session, including parse status.
@@ -306,6 +318,49 @@ List the current user's own scribe entries across all sessions in this campaign,
 |---|---|
 | **Response** | Array of `{ entryId, text, status, clarificationQuestion?, sessionId, submittedAt }` |
 | **Auth** | Any member (returns only the caller's own entries) |
+
+### `POST /campaigns/:campaignId/scribe/:entryId/confirm-destructive`
+
+Confirm or deny a pending destructive operation requested by the AI Scribe (FR-63).
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ confirmed: boolean }` |
+| **Auth** | Original submitter or DM |
+| **Side effects** | On confirm: destructive operation executes and result fires via `scribe.entry_processed`. On deny: entry resolves with no data change. |
+
+---
+
+## DM Scribe
+
+Private scribe for the DM only. Entries are never visible to campaign members. See FR-74 and FR-77.
+
+### `POST /campaigns/:campaignId/dm-scribe`
+Submit a DM Scribe entry. The AI routes to DM-only data stores asynchronously.
+
+| Field | Notes |
+|---|---|
+| **Request** | `{ text: string }` |
+| **Response** | `{ entryId, status: "processing" }` |
+| **Auth** | DM only |
+| **Side effects** | Fires `scribe.processing` to DM only; result delivered via `scribe.dm_entry_processed` on the DM's private channel |
+
+### `GET /campaigns/:campaignId/dm-scribe`
+List the DM's scribe entries for this campaign across all sessions.
+
+| Field | Notes |
+|---|---|
+| **Response** | Array of `{ entryId, text, status, parsedEvents?, submittedAt }` |
+| **Auth** | DM only |
+
+### `GET /campaigns/:campaignId/dm-scribe/events`
+
+List all DM-only timeline events created by the DM Scribe.
+
+| Field | Notes |
+|---|---|
+| **Response** | Array of `{ eventId, eventType, eventData, scribeEntryId?, createdAt }` |
+| **Auth** | DM only |
 
 ---
 
@@ -717,12 +772,12 @@ Submit the result of a concentration saving throw after taking damage. The serve
 ## Combat Stats
 
 ### `POST /campaigns/:campaignId/encounters/:encounterId/events`
-Record a combat event (damage dealt, damage taken, healing, kill/KO). Accepts both manual DM entry and Scribe-piped entries.
+Record a combat event (damage dealt, damage taken, healing, kill/KO). Accepts manual DM entry, player self-reports, and Scribe-piped entries.
 
 | Field | Notes |
 |---|---|
-| **Request** | `{ type: "damage_dealt" \| "damage_taken" \| "healing" \| "kill", sourceCombatantId?: string, targetCombatantId?: string, value: number, damageType?: string, source: "manual" \| "scribe" }` |
-| **Auth** | DM only |
+| **Request** | `{ type: "damage_dealt" \| "damage_taken" \| "healing" \| "kill", sourceCombatantId?: string, targetCombatantId?: string, value: number, damageType?: string, source: "manual" \| "scribe" \| "player_self_report" }` |
+| **Auth** | DM (any); Player (own character as `sourceCombatantId` only, `source` must be `"player_self_report"`) |
 
 ### `GET /campaigns/:campaignId/encounters/:encounterId/stats`
 Get the stat breakdown for one encounter (live or finalized). Includes MVP, most damage taken, healing totals.
@@ -789,6 +844,21 @@ Signal that a player is done spending hit dice and is ready to continue. Once al
 | **Response** | `{ userId, isReady: true, allPlayersReady: boolean }` |
 | **Auth** | Any member |
 | **Side effects** | Publishes `rest.player_ready` to all members; if `allPlayersReady`, publishes `alert.new` of type `all_players_ready` to DM |
+
+---
+
+## Dice Prompts
+
+### `POST /campaigns/:campaignId/dice-prompts`
+
+DM triggers a manual dice prompt to a specific player (ability checks and saving throws per FR-47). The DM selects the target player, roll type, and ability from the dedicated "Request Roll" panel in the DM View.
+
+| Field | Notes |
+| --- | --- |
+| **Request** | `{ targetUserId: string, dieType: "d20", purpose: string, modifierType: "ability_check" \| "saving_throw", ability: "str" \| "dex" \| "con" \| "int" \| "wis" \| "cha" }` |
+| **Response** | `{ promptId }` |
+| **Auth** | DM only |
+| **Side effects** | Fires ephemeral `dice.prompt` event to the target player's private channel with the pre-calculated modifier from their character sheet. No result is submitted back via API — the DM adjudicates the outcome. |
 
 ---
 
@@ -957,10 +1027,14 @@ Real-time state is delivered via AWS AppSync Events. The client subscribes to ca
 ### Scribe Events
 
 | Event | Publisher | Subscribers | Payload |
-|---|---|---|---|
-| `scribe.entry_processed` | AI Lambda | All members | `{ entryId, parsedEvents: [...] }` |
+| --- | --- | --- | --- |
+| `scribe.processing` | API on entry receipt | Submitter + DM | `{ entryId, status: "processing" }` |
+| `scribe.entry_processed` | AI Lambda | All members | `{ entryId, status: "resolved" \| "failed", summary?: string, parsedEvents?: [...] }` |
 | `scribe.ambiguity_question` | AI Lambda | Submitter only | `{ entryId, question }` |
 | `scribe.pending_review` | AI Lambda | DM only | `{ entryId, text, question }` |
+| `scribe.confirmation_required` | AI Lambda | Submitter | `{ entryId, action, targetDescription }` |
+| `scribe.flagged` | AI Lambda | DM only | `{ entryId, text, reason }` |
+| `scribe.dm_entry_processed` | AI Lambda | DM only (private channel) | `{ entryId, status: "resolved" \| "failed", summary?: string }` |
 
 ### World Update Events
 

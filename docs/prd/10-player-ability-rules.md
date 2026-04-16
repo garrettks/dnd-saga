@@ -37,3 +37,27 @@ Actions, bonus actions, reaction; attack options; prepared spells by slot; class
 ## FR-30 — AI Rules Assistant
 
 Natural language rules Q&A; answers cite 2024 SRD; uses character data for personal questions; read-only, distinct from Scribe
+
+## FR-79 — Character AI Advisor
+
+A conversational AI assistant scoped to a single player's character and campaign experience. Distinct from the Rules Assistant (FR-30), which is stateless and rules-only — the Character Advisor retains session history and has access to both the character sheet and the campaign timeline.
+
+**Access:** "Ask My Advisor" button on the character sheet, opening a full-screen chat drawer. Available during any campaign mode (exploration, combat, rest).
+
+**What it can answer:**
+- Character-specific rules questions using actual stat values ("What is my spell save DC?" / "How many attacks do I get with Extra Attack?")
+- Inventory and resource questions ("What items do I have that deal fire damage?" / "How many Ki points do I have left?")
+- Campaign-contextualized questions drawn from the player-visible timeline ("What did we learn about the Harpers?" / "When did we last visit Thornwall?")
+- Class feature and spell interactions ("Can I use Misty Step while concentrating on Bless?")
+
+**What it cannot do:**
+- Write to any data store — fully read-only
+- Access DM notes, other players' personal notes, or enemy stats
+- Answer questions about events not recorded in the campaign timeline
+
+**Conversation behavior:**
+- Conversation history is session-scoped: persists within the current session, resets when the session ends
+- The Advisor proactively uses character data for specifics rather than giving generic answers
+- Tone is collaborative and slightly narrative (appropriate for a fantasy game context), unlike the neutral/functional Campaign Scribe
+
+**Rate limit:** 20 queries per player per session. Limit is separate from the Rules Assistant counter.
