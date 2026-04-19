@@ -11,23 +11,12 @@ import { Button } from '@/components/ui/button';
 import { characters } from '@/lib/api';
 import type { CharacterDetail } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
-import { SpellsPanel } from './SpellsPanel';
-import { FeatureChargeCounter } from './FeatureChargeCounter';
 import { DdbSyncButton } from './DdbSyncButton';
 import { RulesLookupDrawer } from './RulesLookupDrawer';
-import { PersonalInventory } from '@/components/inventory/PersonalInventory';
 import { NotesEditor } from './NotesEditor';
+import { AvatarUploader } from './AvatarUploader';
 
 // ---------- Local types ----------
-
-interface Feature {
-  name: string;
-  slug?: string;
-  description?: string;
-  charges?: number;
-  chargesMax?: number;
-  source?: string;
-}
 
 interface DrawerState {
   open: boolean;
@@ -35,11 +24,138 @@ interface DrawerState {
   type?: 'spell' | 'condition' | 'feat';
 }
 
+interface ModifierLike {
+  type?: string;
+  subType?: string;
+  friendlySubtypeName?: string;
+  value?: number;
+}
+
+interface DerivedSavingThrow {
+  key: 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+  label: string;
+  modifier: number;
+  proficient: boolean;
+}
+
+interface DerivedSkill {
+  key: string;
+  label: string;
+  ability: 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+  modifier: number;
+  proficient: boolean;
+  expertise: boolean;
+}
+
+const ABILITY_LABELS: Record<DerivedSavingThrow['key'], string> = {
+  str: 'Strength',
+  dex: 'Dexterity',
+  con: 'Constitution',
+  int: 'Intelligence',
+  wis: 'Wisdom',
+  cha: 'Charisma',
+};
+
+const SKILL_TO_ABILITY: Record<string, DerivedSkill['ability']> = {
+  acrobatics: 'dex',
+  'animal-handling': 'wis',
+  arcana: 'int',
+  athletics: 'str',
+  deception: 'cha',
+  history: 'int',
+  insight: 'wis',
+  intimidation: 'cha',
+  investigation: 'int',
+  medicine: 'wis',
+  nature: 'int',
+  perception: 'wis',
+  performance: 'cha',
+  persuasion: 'cha',
+  religion: 'int',
+  'sleight-of-hand': 'dex',
+  stealth: 'dex',
+  survival: 'wis',
+};
+
+const SKILL_LABELS: Record<string, string> = {
+  acrobatics: 'Acrobatics',
+  'animal-handling': 'Animal Handling',
+  arcana: 'Arcana',
+  athletics: 'Athletics',
+  deception: 'Deception',
+  history: 'History',
+  insight: 'Insight',
+  intimidation: 'Intimidation',
+  investigation: 'Investigation',
+  medicine: 'Medicine',
+  nature: 'Nature',
+  perception: 'Perception',
+  performance: 'Performance',
+  persuasion: 'Persuasion',
+  religion: 'Religion',
+  'sleight-of-hand': 'Sleight of Hand',
+  stealth: 'Stealth',
+  survival: 'Survival',
+};
+
 // ---------- Helper ----------
 
 function mod(score: number): string {
   const m = Math.floor((score - 10) / 2);
   return m >= 0 ? `+${m}` : `${m}`;
+}
+
+function modNum(score: number): number {
+  return Math.floor((score - 10) / 2);
+}
+
+function formatMod(value: number): string {
+  return value >= 0 ? `+${value}` : `${value}`;
+}
+
+function cleanSubtypeName(subType?: string): string {
+  if (!subType) return '';
+  return subType
+    .replace(/-saving-throws?$/i, '')
+    .replace(/-/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase())
+    .trim();
+}
+
+function getRawDdbCharacter(character: CharacterDetail): Record<string, unknown> | null {
+  const raw = (character as CharacterDetail & { rawDdbJson?: unknown; raw_ddb_json?: unknown }).rawDdbJson
+    ?? (character as CharacterDetail & { rawDdbJson?: unknown; raw_ddb_json?: unknown }).raw_ddb_json
+    ?? null;
+  return raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+}
+
+function getModifiers(raw: Record<string, unknown> | null): ModifierLike[] {
+  const modifiers = raw?.modifiers;
+  if (!modifiers || typeof modifiers !== 'object') return [];
+  return Object.values(modifiers as Record<string, unknown>).flatMap((entry) =>
+    Array.isArray(entry) ? (entry as ModifierLike[]) : []
+  );
+}
+
+function sumModifier(
+  mods: ModifierLike[],
+  subType: string,
+  acceptedTypes: string[] = ['bonus']
+): number {
+  const types = new Set(acceptedTypes.map((t) => t.toLowerCase()));
+  return mods
+    .filter((m) => (m.subType ?? '').toLowerCase() === subType.toLowerCase())
+    .filter((m) => types.has((m.type ?? '').toLowerCase()))
+    .reduce((sum, m) => sum + (typeof m.value === 'number' ? m.value : 0), 0);
+}
+
+function hasModifier(mods: ModifierLike[], subType: string, acceptedTypes: string[]): boolean {
+  const types = new Set(acceptedTypes.map((t) => t.toLowerCase()));
+  return mods.some(
+    (m) =>
+      (m.subType ?? '').toLowerCase() === subType.toLowerCase()
+      && types.has((m.type ?? '').toLowerCase())
+  );
 }
 
 // ---------- Stat box ----------
@@ -81,10 +197,33 @@ function HpSection({ character, campaignId, characterId }: HpSectionProps) {
   const hpMutation = useMutation({
     mutationFn: (data: { hpCurrent?: number; hpTemp?: number; hpMax?: number }) =>
       characters.update(campaignId, characterId, data),
+    onMutate: async (data) => {
+      await queryClient.cancelQueries({
+        queryKey: queryKeys.characters.detail(campaignId, characterId),
+      });
+      const previous = queryClient.getQueryData<CharacterDetail>(
+        queryKeys.characters.detail(campaignId, characterId),
+      );
+      if (previous) {
+        queryClient.setQueryData<CharacterDetail>(
+          queryKeys.characters.detail(campaignId, characterId),
+          { ...previous, ...data },
+        );
+      }
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(
+          queryKeys.characters.detail(campaignId, characterId),
+          context.previous,
+        );
+      }
+    },
     onSuccess: (updated) => {
       queryClient.setQueryData<CharacterDetail>(
         queryKeys.characters.detail(campaignId, characterId),
-        updated,
+        (prev) => (prev ? { ...prev, ...updated } : prev),
       );
     },
   });
@@ -222,36 +361,86 @@ interface OverviewTabProps {
   onOpenDrawer: (slug: string, type: 'spell' | 'condition' | 'feat') => void;
 }
 
-function OverviewTab({ character, campaignId, characterId }: OverviewTabProps) {
+function OverviewTab({
+  character,
+  campaignId,
+  characterId,
+}: OverviewTabProps) {
+  const avatarUrl = character.avatarUrl ?? character.avatar_url ?? null;
+  const savingThrowData = character.savingThrows ?? {};
+  const skillData = character.skills ?? {};
+  const savingThrows: DerivedSavingThrow[] = (Object.keys(ABILITY_LABELS) as DerivedSavingThrow['key'][]).map((key) => {
+    const entry = savingThrowData[key];
+    return {
+      key,
+      label: ABILITY_LABELS[key],
+      modifier: typeof entry?.mod === 'number' ? entry.mod : modNum(character[key]),
+      proficient: Boolean(entry?.proficient),
+    };
+  });
+  const skills: DerivedSkill[] = Object.entries(skillData)
+    .map(([key, entry]) => ({
+      key,
+      label: SKILL_LABELS[key] ?? cleanSubtypeName(key),
+      ability: (entry.ability as DerivedSkill['ability']) ?? SKILL_TO_ABILITY[key] ?? 'int',
+      modifier: typeof entry.mod === 'number' ? entry.mod : 0,
+      proficient: Boolean(entry.proficient),
+      expertise: Boolean(entry.expertise),
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const passivePerception = character.passivePerception ?? null;
+  const passiveInsight = character.passiveInsight ?? null;
+  const passiveInvestigation = character.passiveInvestigation ?? null;
+  const senses = Object.entries(character.senses ?? {})
+    .filter(([, value]) => typeof value === 'number' && value > 0)
+    .map(([name, value]) => `${cleanSubtypeName(name)} ${value} ft`);
+  const prof = character.proficiencies;
+  const languages = [...(prof?.languages ?? [])].sort((a, b) => a.localeCompare(b));
+  const tools = [...(prof?.tools ?? [])].sort((a, b) => a.localeCompare(b));
+  const armorProfs = [...(prof?.armor ?? [])].sort((a, b) => a.localeCompare(b));
+  const weaponProfs = [...(prof?.weapons ?? [])].sort((a, b) => a.localeCompare(b));
+  const resistanceSet = new Set(character.damageResistances ?? []);
+  const immunitySet = new Set(character.damageImmunities ?? []);
+  const vulnerabilitySet = new Set(character.damageVulnerabilities ?? []);
+  const conditionImmunitySet = new Set(character.conditionImmunities ?? []);
+  const hitDice = (character.hitDice ?? [])
+    .map((entry) => `${entry.remaining}/${entry.total}${entry.die} ${entry.class}`)
+    .join(' · ');
+
   return (
     <div className="space-y-6 p-4">
       {/* Header */}
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <h1 className="text-2xl font-[family-name:var(--font-display)] text-foreground leading-tight truncate">
-            {character.name}
-          </h1>
-          <div className="flex items-center gap-2 mt-1 flex-wrap">
-            <Badge variant="secondary" className="text-xs">
-              {character.class} {character.level}
-            </Badge>
-            {character.subclass && (
-              <Badge variant="outline" className="text-xs">
-                {character.subclass}
+        <div className="flex items-start gap-3 min-w-0">
+          <AvatarUploader campaignId={campaignId} characterId={characterId} avatarUrl={avatarUrl} />
+          <div className="min-w-0">
+            <h1 className="text-2xl font-[family-name:var(--font-display)] text-foreground leading-tight truncate">
+              {character.name}
+            </h1>
+            <div className="flex items-center gap-2 mt-1 flex-wrap">
+              <Badge variant="secondary" className="text-xs">
+                {character.class} {character.level}
               </Badge>
-            )}
+              {character.subclass && (
+                <Badge variant="outline" className="text-xs">
+                  {character.subclass}
+                </Badge>
+              )}
+            </div>
+            <p className="text-sm text-muted-foreground mt-1">
+              {[character.race, character.background].filter(Boolean).join(' · ')}
+            </p>
           </div>
-          <p className="text-sm text-muted-foreground mt-1">
-            {[character.race, character.background].filter(Boolean).join(' · ')}
-          </p>
         </div>
 
-        <DdbSyncButton
-          campaignId={campaignId}
-          characterId={characterId}
-          lastSyncedAt={character.lastSyncedAt}
-          ddbCharacterId={character.ddbCharacterId}
-        />
+        <div className="flex flex-col items-end gap-2">
+          <DdbSyncButton
+            campaignId={campaignId}
+            characterId={characterId}
+            lastSyncedAt={character.lastSyncedAt}
+            ddbCharacterId={character.ddbCharacterId}
+          />
+        </div>
       </div>
 
       {/* HP */}
@@ -302,6 +491,136 @@ function OverviewTab({ character, campaignId, characterId }: OverviewTabProps) {
         </div>
       </div>
 
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          Passive Scores
+        </h2>
+        <div className="flex gap-2 flex-wrap">
+          <QuickStat label="Passive Perception" value={passivePerception} />
+          <QuickStat label="Passive Insight" value={passiveInsight} />
+          <QuickStat label="Passive Investigation" value={passiveInvestigation} />
+          <QuickStat label="Hit Dice" value={hitDice || '—'} />
+        </div>
+      </div>
+
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          Saving Throws
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {savingThrows.map((save) => (
+            <div key={save.key} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+              <span className="text-sm text-foreground">{save.label}</span>
+              <div className="flex items-center gap-2">
+                {save.proficient && <Badge variant="secondary" className="text-[10px]">Prof</Badge>}
+                <span className="text-sm font-semibold text-foreground">{formatMod(save.modifier)}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          Skills
+        </h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {skills.map((skill) => (
+            <div key={skill.key} className="flex items-center justify-between rounded-lg border border-border px-3 py-2">
+              <span className="text-sm text-foreground">{skill.label}</span>
+              <div className="flex items-center gap-2">
+                {skill.expertise ? (
+                  <Badge variant="default" className="text-[10px]">Exp</Badge>
+                ) : skill.proficient ? (
+                  <Badge variant="secondary" className="text-[10px]">Prof</Badge>
+                ) : null}
+                <span className="text-sm font-semibold text-foreground">{formatMod(skill.modifier)}</span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          Senses & Defenses
+        </h2>
+        <div className="space-y-2 text-sm">
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Senses: </span>
+            <span className="text-foreground">{senses.join(', ')}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Resistances: </span>
+            <span className="text-foreground">{Array.from(resistanceSet).join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Immunities: </span>
+            <span className="text-foreground">{Array.from(immunitySet).join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Condition Immunities: </span>
+            <span className="text-foreground">{Array.from(conditionImmunitySet).join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Vulnerabilities: </span>
+            <span className="text-foreground">{Array.from(vulnerabilitySet).join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Conditions: </span>
+            <span className="text-foreground">{(character.activeConditions ?? []).join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Inspiration: </span>
+            <span className="text-foreground">{character.inspiration ? 'Yes' : 'No'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Languages: </span>
+            <span className="text-foreground">{languages.join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Tools & Kits: </span>
+            <span className="text-foreground">{tools.join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Armor Training: </span>
+            <span className="text-foreground">{armorProfs.join(', ') || 'None'}</span>
+          </div>
+          <div className="rounded-lg border border-border px-3 py-2">
+            <span className="text-muted-foreground">Weapon Training: </span>
+            <span className="text-foreground">{weaponProfs.join(', ') || 'None'}</span>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+          Attacks
+        </h2>
+        <div className="space-y-2">
+          {(character.attacks ?? []).length > 0 ? (
+            (character.attacks ?? []).map((attack, idx) => (
+              <div key={`${attack.name}-${idx}`} className="rounded-lg border border-border px-3 py-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-foreground">{attack.name}</span>
+                  <span className="text-sm text-foreground">{formatMod(attack.attackBonus)} to hit</span>
+                </div>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {attack.damage ? `${attack.damage}${attack.damageType ? ` ${attack.damageType}` : ''}` : 'Damage varies'}
+                  {attack.range ? ` · Range ${attack.range}` : ''}
+                  {attack.properties.length > 0 ? ` · ${attack.properties.join(', ')}` : ''}
+                  {attack.source ? ` · ${attack.source.charAt(0).toUpperCase()}${attack.source.slice(1)}` : ''}
+                </p>
+              </div>
+            ))
+          ) : (
+            <div className="rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground">
+              No attack entries found.
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Currency */}
       {character.currency && (
         <div>
@@ -334,6 +653,32 @@ function OverviewTab({ character, campaignId, characterId }: OverviewTabProps) {
 
 // ---------- Features tab ----------
 
+interface CharacterTrait {
+  source: 'class' | 'subclass' | 'race' | 'feat' | 'background';
+  className?: string;
+  subclass?: string;
+  name: string;
+  slug: string;
+  description: string;
+  level?: number | null;
+}
+
+const TRAIT_GROUP_ORDER: CharacterTrait['source'][] = [
+  'class',
+  'subclass',
+  'race',
+  'feat',
+  'background',
+];
+
+const TRAIT_GROUP_LABELS: Record<CharacterTrait['source'], string> = {
+  class: 'Class Features',
+  subclass: 'Subclass Features',
+  race: 'Racial Traits',
+  feat: 'Feats',
+  background: 'Background Feature',
+};
+
 interface FeaturesTabProps {
   character: CharacterDetail;
   campaignId: string;
@@ -341,139 +686,84 @@ interface FeaturesTabProps {
   onOpenDrawer: (slug: string, type: 'spell' | 'condition' | 'feat') => void;
 }
 
-function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: FeaturesTabProps) {
-  const queryClient = useQueryClient();
+function TraitRow({ trait }: { trait: CharacterTrait }) {
+  const [expanded, setExpanded] = useState(false);
+  const hasDescription = Boolean(trait.description);
+  const subtitle = [
+    trait.className,
+    trait.subclass,
+    typeof trait.level === 'number' && trait.level > 0 ? `Level ${trait.level}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
-  const featuresMutation = useMutation({
-    mutationFn: (updatedFeatures: Feature[]) =>
-      characters.updateResources(campaignId, characterId, {
-        features: updatedFeatures,
-      }),
-    onMutate: async (updatedFeatures) => {
-      await queryClient.cancelQueries({
-        queryKey: queryKeys.characters.detail(campaignId, characterId),
-      });
-      const previous = queryClient.getQueryData<CharacterDetail>(
-        queryKeys.characters.detail(campaignId, characterId),
-      );
-      if (previous) {
-        queryClient.setQueryData<CharacterDetail>(
-          queryKeys.characters.detail(campaignId, characterId),
-          { ...previous, features: updatedFeatures },
-        );
-      }
-      return { previous };
-    },
-    onError: (_err, _vars, context) => {
-      if (context?.previous) {
-        queryClient.setQueryData(
-          queryKeys.characters.detail(campaignId, characterId),
-          context.previous,
-        );
-      }
-    },
-    onSettled: () => {
-      void queryClient.invalidateQueries({
-        queryKey: queryKeys.characters.detail(campaignId, characterId),
-      });
-    },
-  });
+  return (
+    <button
+      type="button"
+      onClick={() => hasDescription && setExpanded((v) => !v)}
+      disabled={!hasDescription}
+      className={[
+        'w-full text-left px-3 py-2.5 block',
+        hasDescription ? 'cursor-pointer hover:bg-muted/30 transition-colors' : 'cursor-default',
+      ].join(' ')}
+    >
+      <div className="text-sm font-medium text-foreground">{trait.name}</div>
+      {subtitle && (
+        <div className="text-xs text-muted-foreground mt-0.5">{subtitle}</div>
+      )}
+      {hasDescription && (
+        <p
+          className={[
+            'text-xs text-muted-foreground mt-1',
+            expanded ? 'whitespace-pre-wrap' : 'line-clamp-2',
+          ].join(' ')}
+        >
+          {trait.description}
+        </p>
+      )}
+    </button>
+  );
+}
 
-  const features = (character.features ?? []) as Feature[];
+function FeaturesTab({ character }: FeaturesTabProps) {
+  const traits = (character.traits ?? []) as CharacterTrait[];
 
-  function updateFeatureCharge(index: number, delta: number) {
-    const updated = features.map((f, i) => {
-      if (i !== index) return f;
-      const current = f.charges ?? 0;
-      const max = f.chargesMax ?? 0;
-      const next = Math.max(0, Math.min(max, current + delta));
-      return { ...f, charges: next };
-    });
-    featuresMutation.mutate(updated);
-  }
-
-  if (features.length === 0) {
+  if (traits.length === 0) {
     return (
       <div className="p-8 text-center">
-        <p className="text-sm text-muted-foreground">No class features recorded.</p>
+        <p className="text-sm text-muted-foreground">
+          No features recorded. Sync from D&amp;D Beyond to populate class,
+          subclass, racial, and background features.
+        </p>
       </div>
     );
   }
 
-  const withCharges = features.filter(
-    (f) => f.chargesMax != null && f.chargesMax > 0,
-  );
-  const withoutCharges = features.filter(
-    (f) => !(f.chargesMax != null && f.chargesMax > 0),
-  );
+  const grouped = new Map<CharacterTrait['source'], CharacterTrait[]>();
+  for (const trait of traits) {
+    const bucket = grouped.get(trait.source) ?? [];
+    bucket.push(trait);
+    grouped.set(trait.source, bucket);
+  }
 
   return (
     <div className="p-4 space-y-6">
-      {withCharges.length > 0 && (
-        <section>
-          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-            Limited Use Features
-          </h2>
-          <div className="bg-card rounded-lg border border-border px-3">
-            {withCharges.map((feature, idx) => (
-              <FeatureChargeCounter
-                key={feature.slug ?? `${feature.name}-${idx}`}
-                name={feature.name}
-                slug={feature.slug}
-                description={feature.description}
-                charges={feature.charges ?? 0}
-                chargesMax={feature.chargesMax ?? 0}
-                onDecrement={() => updateFeatureCharge(features.indexOf(feature), -1)}
-                onIncrement={() => updateFeatureCharge(features.indexOf(feature), 1)}
-                isUpdating={featuresMutation.isPending}
-                onLookup={
-                  feature.slug
-                    ? () => onOpenDrawer(feature.slug!, 'feat')
-                    : undefined
-                }
-              />
-            ))}
-          </div>
-        </section>
-      )}
-
-      {withoutCharges.length > 0 && (
-        <section>
-          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-            Passive Features
-          </h2>
-          <div className="bg-card rounded-lg border border-border divide-y divide-border">
-            {withoutCharges.map((feature, idx) => (
-              <div
-                key={feature.slug ?? `${feature.name}-${idx}`}
-                className="px-3 py-2.5"
-              >
-                <button
-                  onClick={
-                    feature.slug
-                      ? () => onOpenDrawer(feature.slug!, 'feat')
-                      : undefined
-                  }
-                  disabled={!feature.slug}
-                  className={[
-                    'text-sm font-medium text-left',
-                    feature.slug
-                      ? 'text-accent hover:text-accent/80 transition-colors cursor-pointer'
-                      : 'text-foreground cursor-default',
-                  ].join(' ')}
-                >
-                  {feature.name}
-                </button>
-                {feature.description && (
-                  <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">
-                    {feature.description}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      {TRAIT_GROUP_ORDER.map((source) => {
+        const items = grouped.get(source);
+        if (!items || items.length === 0) return null;
+        return (
+          <section key={source}>
+            <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+              {TRAIT_GROUP_LABELS[source]}
+            </h2>
+            <div className="bg-card rounded-lg border border-border divide-y divide-border">
+              {items.map((trait, idx) => (
+                <TraitRow key={`${trait.slug}-${trait.level ?? 'x'}-${idx}`} trait={trait} />
+              ))}
+            </div>
+          </section>
+        );
+      })}
     </div>
   );
 }
@@ -522,7 +812,7 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
     <>
       <Tabs defaultValue="overview" className="flex flex-col flex-1">
         <TabsList className="w-full rounded-none border-b border-border bg-card shrink-0 h-auto p-0 justify-start overflow-x-auto">
-          {['overview', 'features', 'spells', 'inventory', 'notes'].map((tab) => (
+          {['overview', 'features', 'notes'].map((tab) => (
             <TabsTrigger
               key={tab}
               value={tab}
@@ -549,14 +839,6 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
             characterId={characterId}
             onOpenDrawer={openDrawer}
           />
-        </TabsContent>
-
-        <TabsContent value="spells" className="mt-0 flex-1">
-          <SpellsPanel campaignId={campaignId} characterId={characterId} />
-        </TabsContent>
-
-        <TabsContent value="inventory" className="mt-0 flex-1">
-          <PersonalInventory campaignId={campaignId} characterId={characterId} />
         </TabsContent>
 
         <TabsContent value="notes" className="mt-0 flex-1">

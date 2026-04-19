@@ -2,8 +2,10 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useQuery } from '@tanstack/react-query';
 import {
   User,
+  Users,
   Sparkles,
   Backpack,
   Map,
@@ -11,6 +13,9 @@ import {
   BarChart2,
   Settings,
 } from 'lucide-react';
+import { characters } from '@/lib/api';
+import type { CharacterDetail } from '@/lib/api';
+import { queryKeys } from '@/lib/queryClient';
 
 interface Tab {
   icon: React.ElementType;
@@ -21,19 +26,38 @@ interface Tab {
 interface Props {
   campaignId: string;
   role: 'dm' | 'player';
+  characterId?: string | null;
 }
 
-function getPlayerTabs(campaignId: string): Tab[] {
-  return [
+function hasSpellcasting(character: CharacterDetail | undefined): boolean {
+  if (!character) return false;
+  if ((character.spellcasting?.length ?? 0) > 0) return true;
+  if ((character.spells?.length ?? 0) > 0) return true;
+  const slots = character.spellSlotsMax ?? {};
+  for (const count of Object.values(slots)) {
+    if ((count ?? 0) > 0) return true;
+  }
+  return false;
+}
+
+function getPlayerTabs(campaignId: string, showSpells: boolean): Tab[] {
+  const tabs: Tab[] = [
     { icon: User, label: 'Character', path: `/campaigns/${campaignId}/character` },
-    { icon: Sparkles, label: 'Spells', path: `/campaigns/${campaignId}/spells` },
+  ];
+  if (showSpells) {
+    tabs.push({ icon: Sparkles, label: 'Spells', path: `/campaigns/${campaignId}/spells` });
+  }
+  tabs.push(
     { icon: Backpack, label: 'Inventory', path: `/campaigns/${campaignId}/inventory` },
     { icon: Map, label: 'Timeline', path: `/campaigns/${campaignId}/timeline` },
-  ];
+    { icon: Settings, label: 'Settings', path: `/campaigns/${campaignId}/settings` },
+  );
+  return tabs;
 }
 
 function getDmTabs(campaignId: string): Tab[] {
   return [
+    { icon: Users, label: 'Party', path: `/campaigns/${campaignId}/party` },
     { icon: ScrollText, label: 'Sessions', path: `/campaigns/${campaignId}/sessions` },
     { icon: BarChart2, label: 'Stats', path: `/campaigns/${campaignId}/stats` },
     { icon: Map, label: 'Timeline', path: `/campaigns/${campaignId}/timeline` },
@@ -41,9 +65,17 @@ function getDmTabs(campaignId: string): Tab[] {
   ];
 }
 
-export function BottomNav({ campaignId, role }: Props) {
+export function BottomNav({ campaignId, role, characterId }: Props) {
   const pathname = usePathname();
-  const tabs = role === 'dm' ? getDmTabs(campaignId) : getPlayerTabs(campaignId);
+
+  const { data: character } = useQuery<CharacterDetail>({
+    queryKey: queryKeys.characters.detail(campaignId, characterId ?? ''),
+    queryFn: () => characters.get(campaignId, characterId as string),
+    enabled: role === 'player' && !!campaignId && !!characterId,
+  });
+
+  const showSpells = role === 'player' && hasSpellcasting(character);
+  const tabs = role === 'dm' ? getDmTabs(campaignId) : getPlayerTabs(campaignId, showSpells);
 
   return (
     <nav

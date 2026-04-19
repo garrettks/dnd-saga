@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 export interface EncounterCombatant {
   combatantId: string;
   name: string;
-  type: 'player' | 'enemy';
+  type: 'player' | 'enemy' | 'player_character' | 'npc';
   characterId: string | null;
   userId: string | null;
   initiative: number | null;
@@ -26,6 +26,23 @@ export interface EncounterCombatant {
   damageResistances: string[];
   damageImmunities: string[];
   damageVulnerabilities: string[];
+  profile?: Record<string, unknown> | null;
+  playerProfile?: Record<string, unknown> | null;
+  perceptionDc?: number | null;
+  revealed?: boolean;
+  revealedToUserIds?: string[];
+  initiativeModifier?: number;
+  speedFt?: number;
+  movementUsedFt?: number;
+  actionUsed?: boolean;
+  bonusActionUsed?: boolean;
+  reactionUsed?: boolean;
+  threatenedBy?: string[];
+  capabilities?: {
+    canCastSpells: boolean;
+    hasUsableItems: boolean;
+    hasAttacks: boolean;
+  };
 }
 
 interface CombatantCardProps {
@@ -41,11 +58,13 @@ export function CombatantCard({
   isCurrentPlayer,
   onEndTurn,
 }: CombatantCardProps) {
+  const isEnemy = combatant.type === 'enemy';
+  const isPlayer = combatant.type === 'player' || combatant.type === 'player_character';
   const isDowned =
     combatant.hpCurrent !== null && combatant.hpCurrent <= 0;
 
   const showDeathSaves =
-    isDowned && combatant.type === 'player' && !combatant.isDefeated;
+    isDowned && isPlayer && !combatant.isDefeated;
 
   return (
     <motion.div
@@ -83,7 +102,7 @@ export function CombatantCard({
           >
             {combatant.name}
           </p>
-          {combatant.type === 'player' && (
+          {isPlayer && (
             <span className="text-xs text-sky-400">Player</span>
           )}
         </div>
@@ -135,6 +154,36 @@ export function CombatantCard({
       {/* Conditions */}
       {combatant.conditions.length > 0 && (
         <ConditionIcons conditions={combatant.conditions} />
+      )}
+
+      {isEnemy && combatant.playerProfile && (
+        <details className="rounded-md border border-zinc-700 bg-zinc-950/60 p-2">
+          <summary className="cursor-pointer text-xs text-zinc-300">What you can observe</summary>
+          <div className="mt-2 space-y-1 text-xs text-zinc-300">
+            {typeof combatant.playerProfile.size === 'string' && typeof combatant.playerProfile.type === 'string' && (
+              <p>
+                {combatant.playerProfile.size} {combatant.playerProfile.type}
+                {typeof combatant.playerProfile.alignment === 'string' ? `, ${combatant.playerProfile.alignment}` : ''}
+              </p>
+            )}
+            {typeof combatant.playerProfile.languages === 'string' && (
+              <p>Languages: {combatant.playerProfile.languages}</p>
+            )}
+            {Array.isArray(combatant.playerProfile.desc) && combatant.playerProfile.desc.length > 0 && (
+              <p>{String(combatant.playerProfile.desc[0])}</p>
+            )}
+            {Array.isArray(combatant.playerProfile.special_abilities) &&
+              combatant.playerProfile.special_abilities.length > 0 && (
+              <div className="space-y-0.5">
+                <p className="text-zinc-400">Notable Traits</p>
+                {combatant.playerProfile.special_abilities.map((trait, index) => {
+                  const value = trait as Record<string, unknown>;
+                  return <p key={`${combatant.combatantId}-trait-${index}`}>- {String(value.name ?? 'Unknown')}</p>;
+                })}
+              </div>
+            )}
+          </div>
+        </details>
       )}
 
       {/* End Turn button */}

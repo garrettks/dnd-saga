@@ -8,6 +8,7 @@ import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import { Skeleton } from '@/components/ui/skeleton';
 import { CharacterSheet } from '@/components/character/CharacterSheet';
+import { PlayerCharacterLinkCard } from '@/components/settings/PlayerCharacterLinkCard';
 
 export default function CharacterPage() {
   const params = useParams();
@@ -62,6 +63,7 @@ export default function CharacterPage() {
             ? 'You can manage the campaign and NPCs from the main campaign view.'
             : 'Ask your DM to link a character to your account.'}
         </p>
+        {!isDm && <PlayerCharacterLinkCard campaignId={campaignId} />}
       </main>
     );
   }

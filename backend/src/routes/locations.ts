@@ -6,6 +6,10 @@ import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
+import { indexLocation, removeLocation } from '../services/campaignEmbeddingWrites';
+import { emitTimelineEvent } from '../services/timeline';
+import { applyAction, WorldActionSchema } from '../services/worldActions';
+import { locationDetailsNestedRouter } from './locationDetails';
 
 const router = Router({ mergeParams: true });
 
@@ -38,15 +42,69 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   await assertRole(req.user!.userId, campaignId, 'dm');
 
   const body = LocationSchema.parse(req.body);
-  const { rows: [location] } = await query(
+  const { rows: [location] } = await query<{ locationId: string; name: string }>(
     `INSERT INTO locations (campaign_id, name, description, parent_location_id, notes, dm_notes, is_current_party_location)
      VALUES ($1,$2,$3,$4,$5,$6,$7)
      RETURNING id AS "locationId", name`,
     [campaignId, body.name, body.description ?? null, body.parentLocationId ?? null,
      body.notes ?? null, body.dmNotes ?? null, body.isCurrentPartyLocation ?? false]
   );
+
+  indexLocation({
+    campaignId,
+    locationId: location.locationId,
+    name: body.name,
+    description: body.description ?? null,
+    notes: body.notes ?? null,
+    dmNotes: body.dmNotes ?? null,
+    isCurrent: body.isCurrentPartyLocation ?? false,
+  });
+
+  // CRUD on locations are DM-internal until the DM marks them current /
+  // promotes them to public via the timeline UI. Setting "current party
+  // location" here is a player-facing event though.
+  await emitTimelineEvent({
+    campaignId,
+    category: 'adventuring',
+    eventType: body.isCurrentPartyLocation ? 'location_set' : 'dm_note',
+    actor: { userId: req.user!.userId },
+    visibility: body.isCurrentPartyLocation ? 'public' : 'dm_only',
+    originatedVia: 'dm_direct',
+    summary: body.isCurrentPartyLocation
+      ? `Party arrived at ${body.name}.`
+      : `DM created location: ${body.name}`,
+    data: { locationId: location.locationId },
+    refs: [{ entityType: 'location', entityId: location.locationId, label: body.name }],
+  });
+
   res.status(201).json(location);
 });
+
+// POST /v1/campaigns/:campaignId/locations/:locationId/set-current
+// (before generic /:locationId routes so paths like .../set-current are not captured by nested routers)
+router.post('/:locationId/set-current', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, locationId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const action = WorldActionSchema.parse({
+    kind: 'set_current_location',
+    payload: { locationId },
+  });
+  const result = await applyAction(action, {
+    campaignId,
+    actorUserId: req.user!.userId,
+    originatedVia: 'dm_direct',
+  });
+  await publish(campaignId, 'location.set_current', {
+    campaignId,
+    locationId,
+    eventId: result.event.eventId,
+  });
+  res.json({ locationId, eventId: result.event.eventId });
+});
+
+// Location details nested under /locations/:locationId/details/...
+router.use('/:locationId', locationDetailsNestedRouter);
 
 // GET /v1/campaigns/:campaignId/locations/:locationId
 router.get('/:locationId', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -93,16 +151,52 @@ router.patch('/:locationId', requireAuth, async (req: AuthRequest, res: Response
   if (sets.length === 1) throw new AppError(400, 'No fields to update');
 
   values.push(locationId, campaignId);
-  const { rows: [location] } = await query(
+  const { rows: [location] } = await query<{
+    locationId: string;
+    name: string;
+    description: string | null;
+    notes: string | null;
+    dmNotes: string | null;
+    isCurrentPartyLocation: boolean;
+  }>(
     `UPDATE locations SET ${sets.join(', ')}
      WHERE id = $${i} AND campaign_id = $${i + 1}
-     RETURNING id AS "locationId", name, is_current_party_location AS "isCurrentPartyLocation"`,
+     RETURNING id AS "locationId", name, description, notes,
+               dm_notes AS "dmNotes",
+               is_current_party_location AS "isCurrentPartyLocation"`,
     values
   );
   if (!location) throw new AppError(404, 'Location not found');
 
+  indexLocation({
+    campaignId,
+    locationId: location.locationId,
+    name: location.name,
+    description: location.description,
+    notes: location.notes,
+    dmNotes: location.dmNotes,
+    isCurrent: location.isCurrentPartyLocation,
+  });
+
   await publish(campaignId, 'world.location_updated', { locationId, ...body });
-  res.json(location);
+
+  await emitTimelineEvent({
+    campaignId,
+    category: 'adventuring',
+    eventType: 'dm_note',
+    actor: { userId: req.user!.userId },
+    visibility: 'dm_only',
+    originatedVia: 'dm_direct',
+    summary: `DM updated location: ${location.name}`,
+    data: { locationId, fields: Object.keys(body) },
+    refs: [{ entityType: 'location', entityId: location.locationId, label: location.name }],
+  });
+
+  res.json({
+    locationId: location.locationId,
+    name: location.name,
+    isCurrentPartyLocation: location.isCurrentPartyLocation,
+  });
 });
 
 // DELETE /v1/campaigns/:campaignId/locations/:locationId
@@ -110,6 +204,7 @@ router.delete('/:locationId', requireAuth, async (req: AuthRequest, res: Respons
   const { campaignId, locationId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
   await query(`DELETE FROM locations WHERE id = $1 AND campaign_id = $2`, [locationId, campaignId]);
+  removeLocation(locationId);
   res.status(204).send();
 });
 

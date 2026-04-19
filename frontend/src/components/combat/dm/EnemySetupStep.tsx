@@ -1,10 +1,13 @@
 'use client';
 
 import { useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { EnemyRosterSearch, type EnemyData } from './EnemyRosterSearch';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { enemies as enemiesApi } from '@/lib/api';
+import { queryKeys } from '@/lib/queryClient';
 import { Plus, X, ChevronDown, ChevronUp } from 'lucide-react';
 
 const DAMAGE_TYPES = [
@@ -15,12 +18,13 @@ const DAMAGE_TYPES = [
 type DamageType = typeof DAMAGE_TYPES[number];
 
 interface EnemySetupStepProps {
+  campaignId: string;
   enemies: EnemyData[];
   onChange: (enemies: EnemyData[]) => void;
 }
 
 // A blank enemy template for the custom form
-function blankEnemy(): EnemyData {
+export function blankEnemy(): EnemyData {
   return {
     name: '',
     hpMax: 10,
@@ -33,16 +37,18 @@ function blankEnemy(): EnemyData {
     damageImmunities: [],
     damageVulnerabilities: [],
     legendaryResistance: 0,
+    profile: {},
+    perceptionDc: null,
   };
 }
 
-interface EnemyFormProps {
+export interface EnemyFormProps {
   initial?: EnemyData;
   onConfirm: (enemy: EnemyData) => void;
   onCancel: () => void;
 }
 
-function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
+export function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
   const [form, setForm] = useState<EnemyData>(initial ?? blankEnemy());
   const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -221,9 +227,13 @@ function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
   );
 }
 
-export function EnemySetupStep({ enemies, onChange }: EnemySetupStepProps) {
+export function EnemySetupStep({ campaignId, enemies, onChange }: EnemySetupStepProps) {
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const { data: savedEnemies } = useQuery({
+    queryKey: queryKeys.enemies.list(campaignId),
+    queryFn: () => enemiesApi.list(campaignId),
+  });
 
   function addEnemy(enemy: EnemyData) {
     onChange([...enemies, enemy]);
@@ -238,6 +248,38 @@ export function EnemySetupStep({ enemies, onChange }: EnemySetupStepProps) {
     setEditingIndex(null);
   }
 
+  function fromSaved(enemy: {
+    name: string;
+    hpMax: number;
+    ac: number;
+    initiativeModifier: number;
+    speed?: string | null;
+    creatureType?: string | null;
+    cr?: string | null;
+    damageResistances: string[];
+    damageImmunities: string[];
+    damageVulnerabilities: string[];
+    legendaryResistance: number;
+    profile?: Record<string, unknown>;
+    perceptionDc?: number | null;
+  }): EnemyData {
+    return {
+      name: enemy.name,
+      hpMax: enemy.hpMax,
+      ac: enemy.ac,
+      initiativeModifier: enemy.initiativeModifier,
+      speed: enemy.speed ?? '',
+      creatureType: enemy.creatureType ?? '',
+      cr: enemy.cr ?? '',
+      damageResistances: enemy.damageResistances ?? [],
+      damageImmunities: enemy.damageImmunities ?? [],
+      damageVulnerabilities: enemy.damageVulnerabilities ?? [],
+      legendaryResistance: enemy.legendaryResistance ?? 0,
+      profile: enemy.profile ?? {},
+      perceptionDc: enemy.perceptionDc ?? null,
+    };
+  }
+
   return (
     <div className="space-y-4">
       {/* SRD search */}
@@ -247,10 +289,31 @@ export function EnemySetupStep({ enemies, onChange }: EnemySetupStepProps) {
         }}
       />
 
-      {/* Saved roster placeholder */}
-      <div className="rounded-lg border border-dashed border-zinc-700 p-3 text-center">
-        <p className="text-xs text-muted-foreground">Saved roster — coming soon</p>
-      </div>
+      {/* Saved roster */}
+      {!!savedEnemies?.length && (
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+            Saved Roster
+          </p>
+          {savedEnemies.map((saved) => (
+            <div
+              key={saved.enemyId}
+              className="flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2"
+            >
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium text-foreground truncate">{saved.name}</p>
+                <p className="text-xs text-muted-foreground">
+                  HP {saved.hpMax} • AC {saved.ac} • Init {saved.initiativeModifier >= 0 ? '+' : ''}
+                  {saved.initiativeModifier}
+                </p>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => addEnemy(fromSaved(saved))}>
+                Add
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Custom enemy form */}
       {showCustomForm ? (

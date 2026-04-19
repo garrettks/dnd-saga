@@ -5,6 +5,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { characters, rest, CharacterDetail, RestPlayerProgress } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
 import { HpBar } from '@/components/combat/HpBar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -33,12 +34,14 @@ function getHitDieMax(hitDie: string): number {
   return isNaN(face) ? 8 : face;
 }
 
-function conModifier(con: number): number {
+function conModifier(con: number | null | undefined): number | null {
+  if (typeof con !== 'number' || Number.isNaN(con)) return null;
   return Math.floor((con - 10) / 2);
 }
 
-function formatConMod(con: number): string {
+function formatConMod(con: number | null | undefined): string {
   const mod = conModifier(con);
+  if (mod === null) return '— CON';
   return mod >= 0 ? `+${mod} CON` : `${mod} CON`;
 }
 
@@ -57,11 +60,22 @@ export function ShortRestPlayerCard({
   initialProgress,
 }: ShortRestPlayerCardProps) {
   const queryClient = useQueryClient();
+  const currentUserId = useDndStore((s) => s.currentUser?.userId);
   const [rollInput, setRollInput] = useState<string>('');
-  const [isReady, setIsReady] = useState(initialProgress?.isReady ?? false);
-  const [hitDiceSpentLocal, setHitDiceSpentLocal] = useState(
-    initialProgress?.hitDiceSpent ?? 0,
-  );
+
+  // Derive ready / hit-dice-spent state directly from the parent's
+  // /rest/active query data so that the DM (and the player themselves) see
+  // updates as soon as the query refreshes — both via realtime invalidation
+  // and the 10s poll. Using useState here would freeze the value at mount.
+  const isReady = initialProgress?.isReady ?? false;
+  const hitDiceSpent = initialProgress?.hitDiceSpent ?? 0;
+
+  // The /rest/ready and /rest/hit-dice endpoints record actions against the
+  // authenticated user, so the action controls only make sense on the
+  // current viewer's own card. Without this, clicking "I'm Done" on someone
+  // else's card silently marks the viewer ready and the target card never
+  // updates.
+  const isMine = !!currentUserId && initialProgress?.userId === currentUserId;
 
   const {
     data: character,
@@ -78,10 +92,12 @@ export function ShortRestPlayerCard({
       return rest.spendHitDice(campaignId, { characterId, diceType, rollResult });
     },
     onSuccess: () => {
-      setHitDiceSpentLocal((prev) => prev + 1);
       setRollInput('');
       queryClient.invalidateQueries({
         queryKey: queryKeys.characters.detail(campaignId, characterId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
       });
     },
   });
@@ -89,7 +105,9 @@ export function ShortRestPlayerCard({
   const readyMutation = useMutation({
     mutationFn: () => rest.markReady(campaignId),
     onSuccess: () => {
-      setIsReady(true);
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
+      });
     },
   });
 
@@ -121,7 +139,7 @@ export function ShortRestPlayerCard({
   const hitDie = HIT_DIE_BY_CLASS[character.class] ?? 'd8';
   const hitDieMax = getHitDieMax(hitDie);
   const totalHitDice = character.level;
-  const hitDiceRemaining = Math.max(0, totalHitDice - hitDiceSpentLocal);
+  const hitDiceRemaining = Math.max(0, totalHitDice - hitDiceSpent);
   const rollValue = parseInt(rollInput, 10);
   const rollIsValid =
     !isNaN(rollValue) && rollValue >= 1 && rollValue <= hitDieMax;
@@ -162,7 +180,7 @@ export function ShortRestPlayerCard({
           <span className="text-muted-foreground">{formatConMod(character.con)}</span>
         </div>
 
-        {!isReady && !isDm && (
+        {!isReady && isMine && (
           <div className="space-y-3">
             {hitDiceRemaining > 0 && (
               <div className="space-y-2">
@@ -221,7 +239,7 @@ export function ShortRestPlayerCard({
           </div>
         )}
 
-        {isDm && (
+        {!isMine && (
           <p className="text-xs text-muted-foreground italic">
             {isReady ? 'Player is done resting.' : 'Waiting for player to finish...'}
           </p>

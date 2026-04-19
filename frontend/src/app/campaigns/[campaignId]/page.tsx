@@ -1,17 +1,18 @@
 'use client';
 
 import { useState } from 'react';
-import { useParams } from 'next/navigation';
+import Link from 'next/link';
+import { useParams, useRouter } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { motion, AnimatePresence } from 'framer-motion';
+import { Play } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { CampaignHeader } from '@/components/campaign/CampaignHeader';
 import { SessionHistoryList } from '@/components/campaign/SessionHistoryList';
 import { StartSessionDialog } from '@/components/campaign/StartSessionDialog';
 import { CampaignCompletePanel } from '@/components/campaign/CampaignCompletePanel';
-import { BottomNav } from '@/components/campaign/BottomNav';
-import { CombatView } from '@/components/combat/CombatView';
 import { EndSessionButton } from '@/components/sessions/EndSessionButton';
+import { GuidedPromptCard } from '@/components/campaign/GuidedPromptCard';
 import { campaigns, sessions } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
@@ -19,9 +20,10 @@ import type { CampaignDetail, Session } from '@/lib/api';
 
 export default function CampaignHomePage() {
   const params = useParams();
+  const router = useRouter();
   const campaignId = params.campaignId as string;
   const [dialogOpen, setDialogOpen] = useState(false);
-  const campaignMode = useDndStore((s) => s.campaignMode);
+  const currentUser = useDndStore((s) => s.currentUser);
 
   const { data: campaign } = useQuery<CampaignDetail>({
     queryKey: queryKeys.campaigns.detail(campaignId),
@@ -39,32 +41,23 @@ export default function CampaignHomePage() {
 
   const isDm = campaign.role === 'dm';
   const hasActiveSession = campaign.activeSessionId !== null;
+  const myMember = campaign.members.find((m) => m.userId === currentUser?.userId);
+  const playerMissingCharacter = !isDm && !myMember?.characterId;
   const campaignWithStatus = campaign as CampaignDetail & { status?: string };
   const isComplete = campaignWithStatus.status === 'complete';
 
-  // Combat view takes over the main content area during combat
-  if (campaignMode === 'combat') {
-    return (
-      <main className="flex-1 flex flex-col overflow-hidden">
-        <CombatView />
-        <BottomNav campaignId={campaignId} role={campaign.role} />
-      </main>
-    );
-  }
-
-  // Find the active session details for the End Session button
   const activeSession = sessionList?.find(
     (s) => s.sessionId === campaign.activeSessionId
   ) ?? null;
+
+  const gameplayPath = `/campaigns/${campaignId}/gameplay`;
 
   return (
     <main className="flex-1 flex flex-col pb-20">
       <CampaignHeader campaign={campaign} />
 
-      {/* Campaign complete panel */}
       {isComplete && <CampaignCompletePanel campaign={campaign} />}
 
-      {/* Active session banner */}
       <AnimatePresence>
         {hasActiveSession && !isComplete && (
           <motion.div
@@ -84,7 +77,19 @@ export default function CampaignHomePage() {
         )}
       </AnimatePresence>
 
-      {/* DM-only: End Session button (only when there is an active session) */}
+      {hasActiveSession && !isComplete && (
+        <div className="px-4 mt-4">
+          <Button
+            onClick={() => router.push(gameplayPath)}
+            className="w-full"
+            size="lg"
+          >
+            <Play size={16} className="mr-2" />
+            Open Gameplay
+          </Button>
+        </div>
+      )}
+
       {isDm && hasActiveSession && !isComplete && campaign.activeSessionId && (
         <div className="px-4 mt-4">
           <EndSessionButton
@@ -95,9 +100,14 @@ export default function CampaignHomePage() {
         </div>
       )}
 
-      {/* DM-only: Start Session button (only when no active session) */}
       {isDm && !hasActiveSession && !isComplete && (
-        <div className="px-4 mt-6">
+        <div className="px-4 mt-6 space-y-3">
+          <GuidedPromptCard
+            title="Next step: start your session"
+            description="When your table is ready, begin a session to activate adventuring, rest, and combat tools."
+            ctaLabel="Start Session"
+            onClick={() => setDialogOpen(true)}
+          />
           <Button
             onClick={() => setDialogOpen(true)}
             className="w-full"
@@ -107,6 +117,26 @@ export default function CampaignHomePage() {
           </Button>
         </div>
       )}
+
+      {playerMissingCharacter && (
+        <div className="px-4 mt-6">
+          <GuidedPromptCard
+            title="Link your character"
+            description="Open Character to sync your D&D Beyond sheet before the next session."
+            ctaLabel="Go to Character"
+            href={`/campaigns/${campaignId}/character`}
+          />
+        </div>
+      )}
+
+      <div className="px-4 mt-6">
+        <Link
+          href={`/campaigns/${campaignId}/timeline`}
+          className="text-xs font-medium text-primary hover:text-primary/90"
+        >
+          Open Timeline
+        </Link>
+      </div>
 
       <SessionHistoryList
         campaignId={campaignId}
@@ -122,8 +152,6 @@ export default function CampaignHomePage() {
           onOpenChange={setDialogOpen}
         />
       )}
-
-      <BottomNav campaignId={campaignId} role={campaign.role} />
     </main>
   );
 }

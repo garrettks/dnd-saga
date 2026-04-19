@@ -7,7 +7,6 @@ import type { CampaignDetail } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
 import { Skeleton } from '@/components/ui/skeleton';
-import { BottomNav } from '@/components/campaign/BottomNav';
 import { CombatStatsPanel } from '@/components/stats/CombatStatsPanel';
 import { CampaignCharts } from '@/components/stats/CampaignCharts';
 import { ShieldOff } from 'lucide-react';
@@ -46,7 +45,6 @@ export default function StatsPage() {
       <main className="flex-1 p-4 pb-24 flex flex-col items-center justify-center gap-2 text-center">
         <ShieldOff size={36} className="text-muted-foreground opacity-40" />
         <p className="text-sm text-muted-foreground">This page is DM only.</p>
-        <BottomNav campaignId={campaignId} role="player" />
       </main>
     );
   }
@@ -73,8 +71,6 @@ export default function StatsPage() {
           <CampaignCharts campaignId={campaignId} />
         </TabsContent>
       </Tabs>
-
-      <BottomNav campaignId={campaignId} role="dm" />
     </main>
   );
 }

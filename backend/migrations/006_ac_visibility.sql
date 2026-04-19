@@ -1,0 +1,2 @@
+ALTER TABLE encounter_combatants
+  ADD COLUMN IF NOT EXISTS ac_visible BOOLEAN NOT NULL DEFAULT FALSE;

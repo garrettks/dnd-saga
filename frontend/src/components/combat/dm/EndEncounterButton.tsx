@@ -34,7 +34,7 @@ export function EndEncounterButton({ campaignId, encounterId }: EndEncounterButt
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
-      setMode('exploration', null);
+      setMode('adventuring', null);
       setConfirmOpen(false);
     },
   });

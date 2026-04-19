@@ -48,13 +48,24 @@ class AppSyncProvider implements RealtimeProvider {
       return;
     }
 
-    // TODO: Implement AppSync Events API publish
-    // await fetch(`${endpoint}/event`, {
-    //   method: 'POST',
-    //   headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
-    //   body: JSON.stringify({ channel: `/default/${campaignId}`, events: [JSON.stringify({ event: eventType, payload })] }),
-    // });
-    console.log(`[AppSync] campaign=${campaignId} event=${eventType}`, payload);
+    const normalized = endpoint.replace(/\/$/, '');
+    const body = {
+      channel: `/default/${campaignId}`,
+      events: [JSON.stringify({ event: eventType, payload })],
+    };
+
+    const res = await fetch(`${normalized}/event`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`AppSync publish failed (${res.status}) ${text}`);
+    }
   }
 }
 

@@ -26,13 +26,10 @@ services:
       timeout: 5s
       retries: 5
 
-  ollama:
-    image: ollama/ollama
-    ports:
-      - "11434:11434"
-    volumes:
-      - ollama_data:/root/.ollama
+  # Ollama runs natively on macOS (brew services start ollama) so it can use
+  # the Apple Metal GPU. Docker Desktop on Mac cannot pass the GPU through,
+  # which makes containerized Ollama CPU-only and ~5–10× slower.
+  # Backend connects via http://localhost:11434.
 
 volumes:
   postgres_data:
-  ollama_data:

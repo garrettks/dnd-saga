@@ -2,21 +2,25 @@
 
 import { useState } from 'react';
 import { useParams } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { campaigns } from '@/lib/api';
 import type { CampaignDetail } from '@/lib/api';
-import { queryKeys } from '@/lib/queryClient';
+import { queryClient, queryKeys } from '@/lib/queryClient';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
-import { BottomNav } from '@/components/campaign/BottomNav';
 import { MemberManagement } from '@/components/settings/MemberManagement';
 import { InviteCodePanel } from '@/components/settings/InviteCodePanel';
 import { SavedEnemyRoster } from '@/components/settings/SavedEnemyRoster';
-import { ShieldOff, Flag } from 'lucide-react';
+import { ProfileDdbSettings } from '@/components/settings/ProfileDdbSettings';
+import { ShieldOff, Flag, LogOut } from 'lucide-react';
+import { useAuth } from '@/hooks/useAuth';
+import { useDndStore } from '@/store';
 
 export default function SettingsPage() {
   const params = useParams();
   const campaignId = params.campaignId as string;
+  const { signOut, isLoading: isSigningOut } = useAuth();
+  const currentUser = useDndStore((s) => s.currentUser);
 
   // Local invite code state — seeded from query, can be updated optimistically
   const [localInviteCode, setLocalInviteCode] = useState<string | null | undefined>(
@@ -32,6 +36,20 @@ export default function SettingsPage() {
         setLocalInviteCode(data.inviteCode);
       }
       return data;
+    },
+  });
+
+  const completeMutation = useMutation({
+    mutationFn: async (action: 'complete' | 'reopen') => {
+      if (action === 'reopen') {
+        await campaigns.reopen(campaignId);
+        return;
+      }
+      await campaigns.complete(campaignId);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.list() });
     },
   });
 
@@ -57,34 +75,86 @@ export default function SettingsPage() {
     );
   }
 
-  if (campaign.role !== 'dm') {
-    return (
-      <main className="flex-1 p-4 pb-24 flex flex-col items-center justify-center gap-2 text-center">
-        <ShieldOff size={36} className="text-muted-foreground opacity-40" />
-        <p className="text-sm text-muted-foreground">This page is DM only.</p>
-        <BottomNav campaignId={campaignId} role="player" />
-      </main>
-    );
-  }
+  const isDm = campaign.role === 'dm';
 
   // Resolved invite code: prefer local override over server value
   const resolvedInviteCode =
     localInviteCode !== undefined ? localInviteCode : campaign.inviteCode;
+  const isComplete = campaign.status === 'complete';
 
   return (
     <main className="flex-1 p-4 pb-24 overflow-y-auto">
       <h1 className="text-lg font-bold text-foreground mb-6">Settings</h1>
 
-      {/* Section: Members */}
       <section className="mb-8">
+        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+          Account
+        </p>
+        <div className="rounded-xl border border-border p-4 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-foreground truncate">
+              {currentUser?.displayName ?? 'Signed in'}
+            </p>
+            {currentUser?.email && (
+              <p className="text-xs text-muted-foreground truncate">{currentUser.email}</p>
+            )}
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => { void signOut(); }}
+            disabled={isSigningOut}
+            className="shrink-0"
+          >
+            <LogOut size={14} className="mr-1.5" />
+            {isSigningOut ? 'Signing out…' : 'Sign out'}
+          </Button>
+        </div>
+      </section>
+
+      {!isDm && (
+        <section className="mb-8">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+            Character
+          </p>
+          <ProfileDdbSettings
+            campaignId={campaignId}
+            syncToCampaign
+            hasLinkedCharacter={Boolean(
+              campaign.members.find((m) => m.userId === currentUser?.userId)?.characterId
+            )}
+          />
+        </section>
+      )}
+
+      {isDm && (
+        <section className="mb-8">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+            Profile
+          </p>
+          <ProfileDdbSettings />
+        </section>
+      )}
+
+      {!isDm && (
+        <section className="mb-8 rounded-xl border border-border p-4 text-sm text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <ShieldOff size={14} className="opacity-60" />
+            DM-only campaign administration is hidden for players.
+          </div>
+        </section>
+      )}
+
+      {/* Section: Members */}
+      {isDm && <section className="mb-8">
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
           Members
         </p>
         <MemberManagement campaignId={campaignId} />
-      </section>
+      </section>}
 
       {/* Section: Invite Code */}
-      <section className="mb-8">
+      {isDm && <section className="mb-8">
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
           Invite Code
         </p>
@@ -93,18 +163,18 @@ export default function SettingsPage() {
           inviteCode={resolvedInviteCode}
           onCodeChange={setLocalInviteCode}
         />
-      </section>
+      </section>}
 
       {/* Section: Saved Enemy Roster */}
-      <section className="mb-8">
+      {isDm && <section className="mb-8">
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
           Enemy Roster
         </p>
-        <SavedEnemyRoster />
-      </section>
+        <SavedEnemyRoster campaignId={campaignId} />
+      </section>}
 
       {/* Section: Danger Zone */}
-      <section className="mb-8">
+      {isDm && <section className="mb-8">
         <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
           Danger Zone
         </p>
@@ -114,7 +184,9 @@ export default function SettingsPage() {
             <div className="flex-1">
               <p className="text-sm font-medium text-foreground">Mark Campaign Complete</p>
               <p className="text-xs text-muted-foreground mt-0.5">
-                Campaign completion toggle — coming in a future update.
+                {isComplete
+                  ? 'This campaign is currently complete. Reopen to resume play.'
+                  : 'Complete the campaign when the adventure has concluded.'}
               </p>
             </div>
           </div>
@@ -122,15 +194,17 @@ export default function SettingsPage() {
             variant="outline"
             size="sm"
             className="border-red-800 text-red-400 hover:bg-red-950 hover:text-red-300 w-full"
-            disabled
-            title="Campaign completion toggle — coming in a future update"
+            disabled={completeMutation.isPending}
+            onClick={() => completeMutation.mutate(isComplete ? 'reopen' : 'complete')}
           >
-            Mark Campaign Complete
+            {completeMutation.isPending
+              ? 'Updating…'
+              : isComplete
+                ? 'Reopen Campaign'
+                : 'Mark Campaign Complete'}
           </Button>
         </div>
-      </section>
-
-      <BottomNav campaignId={campaignId} role="dm" />
+      </section>}
     </main>
   );
 }

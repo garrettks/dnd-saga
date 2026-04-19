@@ -6,35 +6,99 @@ import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
+import { emitTimelineEvent } from '../services/timeline';
 
 const router = Router({ mergeParams: true });
+
+// Returns the active rest_events row for the campaign. If the campaign is in
+// rest mode but no rest_events row exists yet (e.g. the rest was started by
+// older code that only flipped campaigns.current_mode), this lazily creates
+// one from the campaign's current rest_type. Throws 404 if the campaign is
+// not in rest mode at all.
+async function getOrCreateActiveRest(campaignId: string): Promise<{
+  id: string;
+  restType: 'short' | 'long';
+  status: 'active';
+  startedAt: string;
+}> {
+  const { rows: [existing] } = await query<{
+    id: string;
+    restType: 'short' | 'long';
+    status: 'active';
+    startedAt: string;
+  }>(
+    `SELECT id, rest_type AS "restType", status, started_at AS "startedAt"
+       FROM rest_events
+      WHERE campaign_id = $1 AND status = 'active'
+      ORDER BY started_at DESC
+      LIMIT 1`,
+    [campaignId]
+  );
+  if (existing) return existing;
+
+  const { rows: [campaign] } = await query<{
+    currentMode: string | null;
+    restType: 'short' | 'long' | null;
+    activeSessionId: string | null;
+  }>(
+    `SELECT current_mode AS "currentMode",
+            rest_type AS "restType",
+            active_session_id AS "activeSessionId"
+       FROM campaigns WHERE id = $1`,
+    [campaignId]
+  );
+
+  if (!campaign || campaign.currentMode !== 'rest' || !campaign.restType) {
+    throw new AppError(404, 'No active rest');
+  }
+
+  const { rows: [created] } = await query<{
+    id: string;
+    restType: 'short' | 'long';
+    status: 'active';
+    startedAt: string;
+  }>(
+    `INSERT INTO rest_events (campaign_id, session_id, rest_type, status)
+     VALUES ($1, $2, $3, 'active')
+     RETURNING id, rest_type AS "restType", status, started_at AS "startedAt"`,
+    [campaignId, campaign.activeSessionId ?? null, campaign.restType]
+  );
+  return created;
+}
 
 // GET /v1/campaigns/:campaignId/rest/active
 router.get('/active', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'any');
 
-  const { rows: [rest] } = await query(
-    `SELECT r.id AS "restId", r.rest_type AS "restType", r.status, r.started_at AS "startedAt"
-     FROM rest_events r WHERE r.campaign_id = $1 AND r.status = 'active' ORDER BY r.started_at DESC LIMIT 1`,
-    [campaignId]
-  );
-  if (!rest) throw new AppError(404, 'No active rest');
+  const rest = await getOrCreateActiveRest(campaignId);
 
+  // One row per player member — ready if they have any ready marker, with
+  // their spends aggregated. Anchor on campaign_members so we always include
+  // players who haven't done anything yet, and so a player who spent a hit
+  // die before clicking "I'm Done" doesn't show up as two separate progress
+  // rows (one not-ready spend row, one ready marker row).
   const { rows: progress } = await query(
-    `SELECT h.character_id AS "characterId", u.id AS "userId",
-            h.is_ready AS "isReady",
+    `SELECT cm.character_id AS "characterId",
+            cm.user_id      AS "userId",
+            COALESCE(BOOL_OR(h.is_ready), FALSE) AS "isReady",
             COALESCE(SUM(h.hp_recovered), 0)::int AS "hpRecovered",
             COUNT(h.id) FILTER (WHERE h.hp_recovered IS NOT NULL)::int AS "hitDiceSpent"
-     FROM hit_dice_spends h
-     JOIN characters ch ON h.character_id = ch.id
-     JOIN users u ON h.user_id = u.id
-     WHERE h.rest_event_id = $1
-     GROUP BY h.character_id, u.id, h.is_ready`,
-    [rest.restId]
+       FROM campaign_members cm
+       LEFT JOIN hit_dice_spends h
+         ON h.rest_event_id = $1 AND h.user_id = cm.user_id
+      WHERE cm.campaign_id = $2 AND cm.role = 'player'
+      GROUP BY cm.character_id, cm.user_id`,
+    [rest.id, campaignId]
   );
 
-  res.json({ ...rest, playerProgress: progress });
+  res.json({
+    restId: rest.id,
+    restType: rest.restType,
+    status: rest.status,
+    startedAt: rest.startedAt,
+    playerProgress: progress,
+  });
 });
 
 // POST /v1/campaigns/:campaignId/rest/hit-dice
@@ -48,12 +112,7 @@ router.post('/hit-dice', requireAuth, async (req: AuthRequest, res: Response) =>
     rollResult: z.number().int().min(1),
   }).parse(req.body);
 
-  // Get active rest
-  const { rows: [rest] } = await query(
-    `SELECT id FROM rest_events WHERE campaign_id = $1 AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
-    [campaignId]
-  );
-  if (!rest) throw new AppError(404, 'No active short rest');
+  const rest = await getOrCreateActiveRest(campaignId);
 
   // Get character CON modifier and current HP
   const { rows: [character] } = await query(
@@ -85,6 +144,25 @@ router.post('/hit-dice', requireAuth, async (req: AuthRequest, res: Response) =>
     hpCurrent: newHp,
   });
 
+  // Hit-die spends are visible to the whole table — they're how the party
+  // gauges resource pressure during a short rest.
+  await emitTimelineEvent({
+    campaignId,
+    category: 'adventuring',
+    eventType: 'hp_adjusted',
+    actor: { userId: req.user!.userId, characterId: body.characterId },
+    visibility: 'public',
+    originatedVia: 'player_action',
+    summary: `Spent ${body.diceType}, recovered ${hpRecovered} HP.`,
+    data: {
+      diceType: body.diceType,
+      rollResult: body.rollResult,
+      hpRecovered,
+      hpAfter: newHp,
+    },
+    refs: [{ entityType: 'character', entityId: body.characterId }],
+  });
+
   res.json({ hpRecovered, hpCurrent: newHp, hpMax: character.hpMax });
 });
 
@@ -93,19 +171,30 @@ router.post('/ready', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'any');
 
-  const { rows: [rest] } = await query(
-    `SELECT id FROM rest_events WHERE campaign_id = $1 AND status = 'active' ORDER BY started_at DESC LIMIT 1`,
-    [campaignId]
-  );
-  if (!rest) throw new AppError(404, 'No active rest');
+  const rest = await getOrCreateActiveRest(campaignId);
 
-  // Mark player ready (upsert their latest spend row or insert a ready marker)
+  // Resolve the player's character in this campaign for bookkeeping. We try
+  // the campaign_members link first, then fall back to characters.owner_user_id
+  // so a player without an explicit membership link still gets their character
+  // recorded on the ready marker. character_id may legitimately be NULL here
+  // (e.g. DM marking themselves ready, or no character linked yet) — the
+  // partial unique index handles dedup, and character_id is nullable as of
+  // migration 019.
+  const { rows: [link] } = await query<{ characterId: string | null }>(
+    `SELECT COALESCE(cm.character_id, ch.id) AS "characterId"
+       FROM campaign_members cm
+       LEFT JOIN characters ch
+         ON ch.campaign_id = cm.campaign_id AND ch.owner_user_id = cm.user_id
+      WHERE cm.campaign_id = $1 AND cm.user_id = $2
+      LIMIT 1`,
+    [campaignId, req.user!.userId]
+  );
+
   await query(
     `INSERT INTO hit_dice_spends (rest_event_id, character_id, user_id, is_ready)
-     SELECT $1, cm.character_id, $2, true
-     FROM campaign_members cm WHERE cm.campaign_id = $3 AND cm.user_id = $2
-     ON CONFLICT DO NOTHING`,
-    [rest.id, req.user!.userId, campaignId]
+     VALUES ($1, $2, $3, TRUE)
+     ON CONFLICT (rest_event_id, user_id) WHERE is_ready = TRUE DO NOTHING`,
+    [rest.id, link?.characterId ?? null, req.user!.userId]
   );
 
   // Check if all members are ready
@@ -125,7 +214,14 @@ router.post('/ready', requireAuth, async (req: AuthRequest, res: Response) => {
     allPlayersReady,
   });
 
-  // TODO: If allPlayersReady, publish all_players_ready DM alert
+  if (allPlayersReady) {
+    await publish(campaignId, 'rest.all_players_ready', {
+      campaignId,
+      restId: rest.id,
+      readyCount: readyCheck.readyCount,
+      totalMembers: readyCheck.totalMembers,
+    });
+  }
 
   res.json({ userId: req.user!.userId, isReady: true, allPlayersReady });
 });

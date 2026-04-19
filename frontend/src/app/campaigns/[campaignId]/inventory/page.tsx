@@ -3,14 +3,13 @@
 import { useParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Button } from '@/components/ui/button';
 import { PersonalInventory } from '@/components/inventory/PersonalInventory';
 import { CurrencyPanel } from '@/components/inventory/CurrencyPanel';
-import { BottomNav } from '@/components/campaign/BottomNav';
 import { campaigns } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import type { CampaignDetail } from '@/lib/api';
+import { PlayerCharacterLinkCard } from '@/components/settings/PlayerCharacterLinkCard';
 
 export default function InventoryPage() {
   const params = useParams();
@@ -53,12 +52,13 @@ export default function InventoryPage() {
   const characterId = myMember?.characterId;
 
   if (!characterId) {
+    const isDm = myMember?.role === 'dm';
     return (
       <main className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center pb-20">
         <p className="text-sm text-muted-foreground">
-          No character linked to your account in this campaign.
+          {isDm ? 'DM inventory is managed through campaign tools.' : 'No character linked to your account in this campaign.'}
         </p>
-        <BottomNav campaignId={campaignId} role={campaign.role} />
+        {!isDm && <PlayerCharacterLinkCard campaignId={campaignId} />}
       </main>
     );
   }
@@ -74,8 +74,6 @@ export default function InventoryPage() {
       <div className="border-t border-border mt-2">
         <CurrencyPanel campaignId={campaignId} characterId={characterId} />
       </div>
-
-      <BottomNav campaignId={campaignId} role={campaign.role} />
     </main>
   );
 }

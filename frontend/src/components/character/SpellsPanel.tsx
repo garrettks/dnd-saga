@@ -139,6 +139,7 @@ export function SpellsPanel({ campaignId, characterId }: SpellsPanelProps) {
   const spells = (character.spells ?? []) as Spell[];
   const spellSlots = character.spellSlots ?? {};
   const spellSlotsMax = character.spellSlotsMax ?? {};
+  const spellcasting = character.spellcasting ?? [];
   const grouped = groupByLevel(spells);
 
   // Sort levels: 0 (cantrips) first, then 1..9
@@ -155,6 +156,27 @@ export function SpellsPanel({ campaignId, characterId }: SpellsPanelProps) {
   return (
     <>
       <div className="space-y-6 p-4">
+        {spellcasting.length > 0 && (
+          <section className="rounded-lg border border-border p-3">
+            <h3 className="text-sm font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+              Spellcasting
+            </h3>
+            <div className="space-y-2">
+              {spellcasting.map((entry) => (
+                <div
+                  key={entry.className}
+                  className="rounded-md border border-border px-3 py-2 text-sm"
+                >
+                  <p className="font-medium text-foreground">{entry.className}</p>
+                  <p className="text-xs text-muted-foreground">
+                    Ability: {entry.ability.toUpperCase()} · Spell Save DC {entry.saveDc} · Spell Attack +{entry.attackBonus}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
         {levels.map((level) => {
           const levelSpells = grouped.get(level) ?? [];
           const current = spellSlots[String(level)] ?? 0;
@@ -180,7 +202,7 @@ export function SpellsPanel({ campaignId, characterId }: SpellsPanelProps) {
 
               <ul className="space-y-0.5">
                 {levelSpells.map((spell, idx) => (
-                  <li key={spell.slug ?? `${level}-${idx}`}>
+                  <li key={`${level}-${idx}-${spell.slug ?? spell.name}`}>
                     <button
                       onClick={() =>
                         spell.slug

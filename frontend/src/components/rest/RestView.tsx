@@ -110,12 +110,18 @@ export function RestView({ isDm }: RestViewProps) {
     );
   }
 
+  // Players only see their own card on the rest screen — they shouldn't be
+  // able to view (let alone act on) other party members' rest state. The DM
+  // still sees the full roster via DmRestProgress above.
   const playerCharacterIds = (() => {
     if (!characterList) return [];
-    if (playerProgress.length > 0) {
-      return playerProgress.map((p) => p.characterId);
-    }
-    return characterList.map((c) => c.characterId);
+    const all = playerProgress.length > 0
+      ? playerProgress.map((p) => ({ characterId: p.characterId, userId: p.userId }))
+      : characterList.map((c) => ({ characterId: c.characterId, userId: c.ownerId }));
+    if (isDm) return all.map((c) => c.characterId);
+    return all
+      .filter((c) => c.userId === currentUser.userId)
+      .map((c) => c.characterId);
   })();
 
   return (

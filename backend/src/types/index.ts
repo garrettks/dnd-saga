@@ -11,6 +11,6 @@ export interface AuthRequest extends Request {
 }
 
 export type CampaignRole = 'dm' | 'player';
-export type CampaignMode = 'exploration' | 'combat' | 'rest';
+export type CampaignMode = 'adventuring' | 'combat' | 'rest';
 export type RestType = 'short' | 'long';
 export type CombatantType = 'player_character' | 'enemy' | 'npc';

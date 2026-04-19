@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { rules } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
@@ -28,6 +28,8 @@ export interface EnemyData {
   damageImmunities: string[];
   damageVulnerabilities: string[];
   legendaryResistance?: number;
+  profile?: Record<string, unknown>;
+  perceptionDc?: number | null;
 }
 
 interface SrdResult {
@@ -37,13 +39,39 @@ interface SrdResult {
   type?: string;
   hit_points?: number;
   armor_class?: number | { value: number }[];
+  speed?: string;
+  damage_resistances?: unknown;
+  damage_immunities?: unknown;
+  damage_vulnerabilities?: unknown;
+  profile?: Record<string, unknown>;
+  perception_dc?: number | null;
   [key: string]: unknown;
+}
+
+interface RulesSearchResponse {
+  results?: unknown;
 }
 
 function parseAc(ac: SrdResult['armor_class']): number {
   if (typeof ac === 'number') return ac;
   if (Array.isArray(ac) && ac.length > 0) return ac[0].value ?? 0;
   return 10;
+}
+
+function extractResults(payload: RulesSearchResponse | undefined): SrdResult[] {
+  const topLevel = payload?.results;
+  if (Array.isArray(topLevel)) {
+    return topLevel.filter((r): r is SrdResult => typeof r === 'object' && r !== null);
+  }
+
+  if (topLevel && typeof topLevel === 'object') {
+    const nested = (topLevel as { results?: unknown }).results;
+    if (Array.isArray(nested)) {
+      return nested.filter((r): r is SrdResult => typeof r === 'object' && r !== null);
+    }
+  }
+
+  return [];
 }
 
 interface EnemyRosterSearchProps {
@@ -55,20 +83,21 @@ export function EnemyRosterSearch({ onAdd }: EnemyRosterSearchProps) {
   const [debouncedQuery, setDebouncedQuery] = useState('');
 
   // Debounce: update debouncedQuery 300ms after typing stops
-  const handleInput = useCallback((value: string) => {
-    setSearchQuery(value);
-    const timer = setTimeout(() => setDebouncedQuery(value), 300);
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery);
+    }, 300);
     return () => clearTimeout(timer);
-  }, []);
+  }, [searchQuery]);
 
-  const { data, isLoading, isError } = useQuery({
-    queryKey: queryKeys.rules.search(debouncedQuery),
-    queryFn: () => rules.search(debouncedQuery),
+  const { data, isLoading, isError } = useQuery<RulesSearchResponse>({
+    queryKey: queryKeys.rules.monstersSearch(debouncedQuery),
+    queryFn: () => rules.monstersSearch(debouncedQuery),
     enabled: debouncedQuery.trim().length >= 2,
     staleTime: 60_000,
   });
 
-  const results = (data?.results ?? []) as SrdResult[];
+  const results = extractResults(data);
 
   function handleAdd(result: SrdResult) {
     const enemy: EnemyData = {
@@ -76,12 +105,20 @@ export function EnemyRosterSearch({ onAdd }: EnemyRosterSearchProps) {
       hpMax: typeof result.hit_points === 'number' ? result.hit_points : 10,
       ac: parseAc(result.armor_class),
       initiativeModifier: 0,
-      speed: undefined,
+      speed: typeof result.speed === 'string' ? result.speed : undefined,
       creatureType: result.type ?? undefined,
       cr: result.cr ?? undefined,
-      damageResistances: [],
-      damageImmunities: [],
-      damageVulnerabilities: [],
+      damageResistances: Array.isArray(result.damage_resistances)
+        ? result.damage_resistances.filter((v): v is string => typeof v === 'string')
+        : [],
+      damageImmunities: Array.isArray(result.damage_immunities)
+        ? result.damage_immunities.filter((v): v is string => typeof v === 'string')
+        : [],
+      damageVulnerabilities: Array.isArray(result.damage_vulnerabilities)
+        ? result.damage_vulnerabilities.filter((v): v is string => typeof v === 'string')
+        : [],
+      profile: result.profile && typeof result.profile === 'object' ? result.profile : {},
+      perceptionDc: typeof result.perception_dc === 'number' ? result.perception_dc : null,
     };
     onAdd(enemy);
   }
@@ -91,11 +128,14 @@ export function EnemyRosterSearch({ onAdd }: EnemyRosterSearchProps) {
       <p className="text-xs text-muted-foreground font-medium uppercase tracking-wide">
         Search SRD Library
       </p>
-      <Command className="rounded-lg border border-zinc-700 bg-zinc-900">
+      <Command
+        className="rounded-lg border border-zinc-700 bg-zinc-900"
+        shouldFilter={false}
+      >
         <CommandInput
-          placeholder="Search monsters by name or CR…"
+          placeholder="Search monsters by name…"
           value={searchQuery}
-          onValueChange={handleInput}
+          onValueChange={setSearchQuery}
         />
         <CommandList>
           {debouncedQuery.trim().length < 2 ? (
@@ -120,8 +160,8 @@ export function EnemyRosterSearch({ onAdd }: EnemyRosterSearchProps) {
             <CommandGroup heading="SRD Monsters">
               {results.slice(0, 20).map((result, idx) => (
                 <CommandItem
-                  key={result.slug ?? idx}
-                  value={result.name ?? String(idx)}
+                  key={`${result.slug ?? 'result'}-${result.name ?? 'unknown'}-${idx}`}
+                  value={typeof result.name === 'string' ? result.name : String(idx)}
                   onSelect={() => handleAdd(result)}
                   className="flex items-center justify-between cursor-pointer"
                 >

@@ -18,7 +18,9 @@ import {
   DialogDescription,
   DialogFooter,
 } from '@/components/ui/dialog';
-import { Users, UserMinus, AlertCircle } from 'lucide-react';
+import { Users, UserMinus, AlertCircle, Link2, RefreshCw } from 'lucide-react';
+import { ImportCharacterDialog } from './ImportCharacterDialog';
+import { characters } from '@/lib/api';
 
 interface Props {
   campaignId: string;
@@ -27,6 +29,7 @@ interface Props {
 export function MemberManagement({ campaignId }: Props) {
   const currentUser = useDndStore((s) => s.currentUser);
   const [confirmUserId, setConfirmUserId] = useState<string | null>(null);
+  const [importUserId, setImportUserId] = useState<string | null>(null);
 
   const { data, isLoading, isError } = useQuery<Member[]>({
     queryKey: queryKeys.campaigns.members(campaignId),
@@ -37,12 +40,15 @@ export function MemberManagement({ campaignId }: Props) {
     mutationFn: (userId: string) => members.remove(campaignId, userId),
     onSuccess: () => {
       setConfirmUserId(null);
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.campaigns.members(campaignId),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.campaigns.detail(campaignId),
-      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.members(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+    },
+  });
+
+  const syncMutation = useMutation({
+    mutationFn: (characterId: string) => characters.sync(campaignId, characterId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.members(campaignId) });
     },
   });
 
@@ -108,17 +114,49 @@ export function MemberManagement({ campaignId }: Props) {
                 )}
               </div>
 
-              {canRemove && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="text-red-400 hover:text-red-300 hover:bg-red-950 shrink-0"
-                  onClick={() => setConfirmUserId(member.userId)}
-                >
-                  <UserMinus size={14} className="mr-1" />
-                  Remove
-                </Button>
-              )}
+              <div className="flex items-center gap-1 shrink-0">
+                {member.role !== 'dm' && (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="text-muted-foreground hover:text-foreground"
+                      onClick={() => setImportUserId(member.userId)}
+                      title={member.characterName ? 'Re-link character URL' : 'Link D&D Beyond character'}
+                    >
+                      <Link2 size={14} className="mr-1" />
+                      {member.characterName ? 'Re-link' : 'Link'}
+                    </Button>
+                    {member.characterId && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="text-muted-foreground hover:text-foreground"
+                        onClick={() => syncMutation.mutate(member.characterId!)}
+                        disabled={syncMutation.isPending}
+                        title="Sync latest data from D&D Beyond"
+                      >
+                        <RefreshCw
+                          size={14}
+                          className={`mr-1 ${syncMutation.isPending ? 'animate-spin' : ''}`}
+                        />
+                        Sync
+                      </Button>
+                    )}
+                  </>
+                )}
+                {canRemove && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="text-red-400 hover:text-red-300 hover:bg-red-950"
+                    onClick={() => setConfirmUserId(member.userId)}
+                  >
+                    <UserMinus size={14} className="mr-1" />
+                    Remove
+                  </Button>
+                )}
+              </div>
             </Card>
           );
         })}
@@ -166,6 +204,20 @@ export function MemberManagement({ campaignId }: Props) {
       {removeMutation.isError && (
         <p className="text-xs text-red-400 mt-1">Failed to remove member. Try again.</p>
       )}
+
+      {importUserId && (() => {
+        const m = data?.find((m) => m.userId === importUserId);
+        if (!m) return null;
+        return (
+          <ImportCharacterDialog
+            campaignId={campaignId}
+            userId={importUserId}
+            displayName={m.displayName}
+            open={true}
+            onOpenChange={(open) => { if (!open) setImportUserId(null); }}
+          />
+        );
+      })()}
     </>
   );
 }

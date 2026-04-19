@@ -1,0 +1,89 @@
+'use client';
+
+import { X } from 'lucide-react';
+import {
+  Dialog,
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { CharacterAdvisorPanel } from '@/components/character/CharacterAdvisorPanel';
+
+export interface AssistantFullscreenModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  campaignId: string;
+  role: 'dm' | 'player';
+  characterId: string | null;
+  characterName: string | null;
+}
+
+export function AssistantFullscreenModal({
+  open,
+  onOpenChange,
+  campaignId,
+  role,
+  characterId,
+  characterName,
+}: AssistantFullscreenModalProps) {
+  const isDm = role === 'dm';
+  const canOpenCharacterAdvisor = role === 'player' && !!characterId;
+  const title = isDm ? 'DM tools' : 'Character Assistant';
+  const description = isDm
+    ? 'Campaign Q&A and narration will live here in an upcoming update.'
+    : canOpenCharacterAdvisor
+      ? `Rules help and personal sheet tweaks for ${characterName ?? 'your character'} — not shared world canon.`
+      : 'Link a character to use the assistant.';
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent
+        className={[
+          '[&>button]:hidden',
+          'fixed inset-0 z-[70] h-[100dvh] w-screen max-w-none',
+          'translate-x-0 translate-y-0 left-0 top-0',
+          'rounded-none border-0 p-0',
+          'flex flex-col',
+        ].join(' ')}
+      >
+        <DialogHeader className="shrink-0 border-b border-border px-4 py-3 text-left">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <DialogTitle className="text-base">{title}</DialogTitle>
+              <DialogDescription className="text-xs">{description}</DialogDescription>
+            </div>
+            <DialogClose className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
+              <X className="h-4 w-4" />
+              <span className="sr-only">Close assistant</span>
+            </DialogClose>
+          </div>
+        </DialogHeader>
+
+        <div className="min-h-0 flex-1">
+          {isDm ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-muted-foreground">
+              <p>DM Ask / Narrate is not wired in this build yet.</p>
+              <p className="text-xs">Use the campaign Timeline and gameplay screen in the next release.</p>
+            </div>
+          ) : canOpenCharacterAdvisor ? (
+            <CharacterAdvisorPanel
+              campaignId={campaignId}
+              characterId={characterId}
+              characterName={characterName ?? 'Character'}
+              className="flex h-full min-h-0 flex-col"
+            />
+          ) : (
+            <div className="flex h-full items-center justify-center px-6 text-center">
+              <p className="text-sm text-muted-foreground">
+                No character is linked to your account in this campaign yet. Ask your DM to link one
+                in campaign settings.
+              </p>
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

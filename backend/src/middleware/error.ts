@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
 import { ZodError } from 'zod';
+import { ChatProviderError } from '../services/chat';
 
 export class AppError extends Error {
   constructor(
@@ -27,6 +28,11 @@ export function errorHandler(
   }
 
   if (err instanceof AppError) {
+    res.status(err.statusCode).json({ error: err.message });
+    return;
+  }
+
+  if (err instanceof ChatProviderError) {
     res.status(err.statusCode).json({ error: err.message });
     return;
   }

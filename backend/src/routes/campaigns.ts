@@ -6,13 +6,13 @@ import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
 import { query, getClient } from '../db/client';
 import { publish } from '../events';
+import { emitTimelineEvent } from '../services/timeline';
 
 // Sub-routers (each handles /:campaignId/... requests)
 import membersRouter from './members';
 import charactersRouter from './characters';
 import characterPersonalRouter from './characterPersonal';
 import sessionsRouter from './sessions';
-import scribeRouter from './scribe';
 import npcsRouter from './npcs';
 import locationsRouter from './locations';
 import questsRouter from './quests';
@@ -22,6 +22,14 @@ import encountersRouter from './encounters';
 import combatStatsRouter from './combatStats';
 import restRouter from './rest';
 import alertsRouter from './alerts';
+import enemiesRouter from './enemies';
+import timelineRouter from './timeline';
+import locationDetailsRouter from './locationDetails';
+import interactionScenesRouter from './interactionScenes';
+import skillCheckRequestsRouter from './skillCheckRequests';
+import dmAdjustRouter from './dmAdjust';
+import partyRouter from './party';
+import dmAiRouter from './dmAi';
 
 const router = Router();
 
@@ -60,6 +68,17 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
        c.description,
        cm.role,
        c.current_mode   AS "currentMode",
+       c.status,
+       COALESCE(
+         c.active_session_id,
+         (
+           SELECT s.id
+           FROM sessions s
+           WHERE s.campaign_id = c.id AND s.status = 'active'
+           ORDER BY s.started_at DESC
+           LIMIT 1
+         )
+       ) AS "activeSessionId",
        COUNT(cm2.user_id)::int AS "memberCount",
        c.created_at     AS "createdAt"
      FROM campaigns c
@@ -89,7 +108,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
 
     const { rows: [campaign] } = await client.query(
       `INSERT INTO campaigns (name, description, invite_code, invite_code_active, current_mode)
-       VALUES ($1, $2, $3, true, 'exploration')
+       VALUES ($1, $2, $3, true, 'adventuring')
        RETURNING id AS "campaignId", name, description,
                  invite_code AS "inviteCode", current_mode AS "currentMode"`,
       [body.name, body.description ?? null, inviteCode]
@@ -153,9 +172,22 @@ router.get('/:campaignId', requireAuth, async (req: AuthRequest, res: Response) 
        c.id                AS "campaignId",
        c.name,
        c.description,
+       cm.role,
        c.current_mode      AS "currentMode",
+       c.rest_type         AS "restType",
+       c.status,
+       c.campaign_summary  AS "campaignSummary",
        c.active_encounter_id AS "activeEncounterId",
-       c.active_session_id   AS "activeSessionId",
+       COALESCE(
+         c.active_session_id,
+         (
+           SELECT s.id
+           FROM sessions s
+           WHERE s.campaign_id = c.id AND s.status = 'active'
+           ORDER BY s.started_at DESC
+           LIMIT 1
+         )
+       ) AS "activeSessionId",
        CASE WHEN cm.role = 'dm' THEN c.invite_code ELSE NULL END AS "inviteCode",
        c.created_at        AS "createdAt"
      FROM campaigns c
@@ -210,6 +242,44 @@ router.patch('/:campaignId', requireAuth, async (req: AuthRequest, res: Response
   res.json(campaign);
 });
 
+// POST /v1/campaigns/:campaignId/complete
+router.post('/:campaignId/complete', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'dm');
+
+  const { rows: [campaign] } = await query(
+    `UPDATE campaigns
+     SET status = 'complete',
+         current_mode = 'adventuring',
+         active_session_id = NULL,
+         active_encounter_id = NULL,
+         campaign_summary = COALESCE(campaign_summary, 'Campaign marked complete.'),
+         campaign_summary_generated_at = COALESCE(campaign_summary_generated_at, NOW()),
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING id AS "campaignId", status, campaign_summary AS "campaignSummary"`,
+    [campaignId]
+  );
+  res.json(campaign);
+});
+
+// POST /v1/campaigns/:campaignId/reopen
+router.post('/:campaignId/reopen', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'dm');
+
+  const { rows: [campaign] } = await query(
+    `UPDATE campaigns
+     SET status = 'active', updated_at = NOW()
+     WHERE id = $1
+     RETURNING id AS "campaignId", status`,
+    [campaignId]
+  );
+  res.json(campaign);
+});
+
 // DELETE /v1/campaigns/:campaignId
 router.delete('/:campaignId', requireAuth, async (req: AuthRequest, res: Response) => {
   const { userId } = req.user!;
@@ -247,7 +317,7 @@ router.delete('/:campaignId/invite', requireAuth, async (req: AuthRequest, res: 
 });
 
 const ModeSchema = z.object({
-  mode: z.enum(['exploration', 'combat', 'rest']),
+  mode: z.enum(['adventuring', 'combat', 'rest']),
   restType: z.enum(['short', 'long']).optional(),
 });
 
@@ -263,17 +333,102 @@ router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Resp
   const { rows: [campaign] } = await query(
     `UPDATE campaigns SET current_mode = $1, rest_type = $2, updated_at = NOW()
      WHERE id = $3
-     RETURNING id AS "campaignId", current_mode AS "currentMode", active_encounter_id AS "activeEncounterId"`,
+     RETURNING id AS "campaignId", current_mode AS "currentMode",
+               active_encounter_id AS "activeEncounterId",
+               active_session_id AS "activeSessionId"`,
     [mode, restType ?? null, campaignId]
   );
 
+  // Keep rest_events in sync with the mode flag. Entering rest mode opens a
+  // new active rest_event (the rest routes key off this row); leaving rest
+  // mode closes any still-active rest. Without this the rest endpoints all
+  // 404 with "No active rest" because the rest_events row never existed.
+  if (mode === 'rest' && restType) {
+    // Avoid stacking: close any prior active rest first.
+    await query(
+      `UPDATE rest_events SET status = 'completed', ended_at = NOW()
+        WHERE campaign_id = $1 AND status = 'active'`,
+      [campaignId]
+    );
+    await query(
+      `INSERT INTO rest_events (campaign_id, session_id, rest_type, status)
+       VALUES ($1, $2, $3, 'active')`,
+      [campaignId, campaign.activeSessionId ?? null, restType]
+    );
+  } else {
+    await query(
+      `UPDATE rest_events SET status = 'completed', ended_at = NOW()
+        WHERE campaign_id = $1 AND status = 'active'`,
+      [campaignId]
+    );
+  }
+
   await publish(campaignId, 'campaign.mode_changed', {
+    campaignId,
     mode,
+    encounterId: campaign.activeEncounterId,
     activeEncounterId: campaign.activeEncounterId,
     restType,
   });
 
+  if (mode === 'rest' && restType) {
+    await emitTimelineEvent({
+      campaignId,
+      category: 'adventuring',
+      eventType: restType === 'short' ? 'short_rest' : 'long_rest',
+      actor: { userId },
+      visibility: 'public',
+      originatedVia: 'dm_direct',
+      summary: `${restType === 'short' ? 'Short' : 'Long'} rest started.`,
+      data: { restType, phase: 'started' },
+    });
+  }
+
   res.json(campaign);
+});
+
+// ---------------------------------------------------------------------------
+// DM dice prompt launcher (works outside of combat)
+// ---------------------------------------------------------------------------
+
+const DicePromptBroadcastSchema = z.object({
+  targetUserIds: z.array(z.string().uuid()).min(1),
+  type: z.enum(['check', 'save', 'custom']),
+  label: z.string().min(1).max(80),
+  dice: z.string().regex(/^\d*d\d+([+-]\d+)?$/i, 'Expected dice like 1d20+3'),
+  advantage: z.enum(['none', 'advantage', 'disadvantage']).optional(),
+  meta: z.record(z.unknown()).optional(),
+});
+
+// POST /v1/campaigns/:campaignId/dice-prompts
+router.post('/:campaignId/dice-prompts', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'dm');
+
+  const body = DicePromptBroadcastSchema.parse(req.body);
+
+  const { rows: members } = await query<{ userId: string }>(
+    `SELECT user_id AS "userId" FROM campaign_members WHERE campaign_id = $1`,
+    [campaignId]
+  );
+  const allowed = new Set(members.map((m) => m.userId));
+  const targets = body.targetUserIds.filter((id) => allowed.has(id));
+  if (targets.length === 0) throw new AppError(400, 'No valid targets in this campaign');
+
+  for (const targetUserId of targets) {
+    await publish(campaignId, 'dice.prompt', {
+      campaignId,
+      targetUserId,
+      type: body.type,
+      label: body.label,
+      dice: body.dice,
+      advantage: body.advantage ?? 'none',
+      meta: body.meta ?? {},
+    });
+  }
+
+  res.status(201).json({ campaignId, targets: targets.length });
 });
 
 // ---------------------------------------------------------------------------
@@ -286,7 +441,6 @@ router.use('/:campaignId/characters', charactersRouter);
 // Personal character sub-routes: must be mounted at the specific :characterId level
 router.use('/:campaignId/characters/:characterId', characterPersonalRouter);
 router.use('/:campaignId/sessions', sessionsRouter);
-router.use('/:campaignId/scribe', scribeRouter);
 router.use('/:campaignId/npcs', npcsRouter);
 router.use('/:campaignId/locations', locationsRouter);
 router.use('/:campaignId/quests', questsRouter);
@@ -296,5 +450,13 @@ router.use('/:campaignId/encounters', encountersRouter);
 router.use('/:campaignId/stats', combatStatsRouter);
 router.use('/:campaignId/rest', restRouter);
 router.use('/:campaignId/alerts', alertsRouter);
+router.use('/:campaignId/enemies', enemiesRouter);
+router.use('/:campaignId/timeline', timelineRouter);
+router.use('/:campaignId/location-details', locationDetailsRouter);
+router.use('/:campaignId/interaction-scenes', interactionScenesRouter);
+router.use('/:campaignId/skill-check-requests', skillCheckRequestsRouter);
+router.use('/:campaignId/adjust', dmAdjustRouter);
+router.use('/:campaignId/party', partyRouter);
+router.use('/:campaignId/dm-ai', dmAiRouter);
 
 export default router;

@@ -3,7 +3,7 @@
 import { queryClient } from './queryClient';
 import { queryKeys } from './queryClient';
 import { useDndStore } from '@/store';
-import type { DicePrompt } from '@/store';
+import type { DicePrompt, OpportunityAttackOffer } from '@/store';
 
 // ---- Types ------------------------------------------------------------------
 
@@ -18,16 +18,24 @@ interface AppSyncEvent {
 
 function dispatch(ev: AppSyncEvent) {
   const store = useDndStore.getState();
+  const campaignId = (ev.payload.campaignId as string) ?? ev.channel;
 
   switch (ev.event) {
     // Campaign mode changed
     case 'campaign.mode_changed': {
       store.setMode(
-        (ev.payload.mode as 'exploration' | 'combat' | 'rest') ?? null,
-        (ev.payload.encounterId as string) ?? null,
+        (ev.payload.mode as 'adventuring' | 'combat' | 'rest') ?? null,
+        (ev.payload.encounterId as string) ?? (ev.payload.activeEncounterId as string) ?? null,
       );
       queryClient.invalidateQueries({
-        queryKey: queryKeys.campaigns.detail(ev.payload.campaignId as string),
+        queryKey: queryKeys.campaigns.detail(campaignId),
+      });
+      // Mode changes start/end/switch rest events, so the cached
+      // /rest/active payload is stale. Without this, players see the
+      // previous rest type (or a stale "no active rest") after the DM
+      // toggles modes, until the next 10s poll.
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
       });
       break;
     }
@@ -35,22 +43,130 @@ function dispatch(ev: AppSyncEvent) {
     // Turn advanced in encounter
     case 'encounter.turn_advanced': {
       store.advanceTurn(
-        ev.payload.combatantId as string,
-        ev.payload.round as number,
+        ((ev.payload.combatantId as string) ?? (ev.payload.currentTurnCombatantId as string)),
+        ((ev.payload.round as number) ?? (ev.payload.currentRound as number)),
       );
       break;
     }
 
-    // Combatant HP / death saves / concentration changed
-    case 'combatant.hp_updated':
-    case 'encounter.attack_missed':
-    case 'combatant.death_save_succeeded':
-    case 'combatant.death_save_failed':
-    case 'combatant.died':
-    case 'combatant.concentration_changed': {
+    // Phase transition — rolling_initiative → active → ended. We update the
+    // store synchronously so the UI doesn't have to wait for the encounter
+    // detail refetch to re-route into the turn view.
+    case 'encounter.phase_changed': {
+      store.setEncounterPhase(
+        (ev.payload.phase as 'rolling_initiative' | 'active' | 'ended') ?? null,
+        (ev.payload.currentTurnCombatantId as string) ?? null,
+      );
+      if (ev.payload.phase === 'active' && typeof ev.payload.currentRound === 'number') {
+        store.advanceTurn(
+          (ev.payload.currentTurnCombatantId as string),
+          ev.payload.currentRound as number,
+        );
+      }
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(
-          ev.payload.campaignId as string,
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'encounter.initiative_set': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'encounter.transient_effect_changed':
+    case 'encounter.spell_cast':
+    case 'encounter.item_used': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'character.inventory_updated': {
+      const characterId = ev.payload.characterId as string | undefined;
+      if (characterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, characterId),
+        });
+      }
+      break;
+    }
+
+    // Combatant state changes that should refresh the active encounter view.
+    case 'combatant.hp_updated':
+    case 'encounter.attack_missed':
+    case 'encounter.ac_visibility_changed':
+    case 'combatant.death_save_started':
+    case 'combatant.death_save_recorded':
+    case 'combatant.defeated':
+    case 'combatant.stats_updated':
+    case 'combatant.condition_applied':
+    case 'combatant.condition_removed':
+    case 'combatant.action_taken':
+    case 'combatant.concentration_changed':
+    case 'combatant.concentration_check_required': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+    case 'encounter.engagement_changed': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'encounter.opportunity_offered': {
+      const offer: OpportunityAttackOffer = {
+        encounterId: ev.payload.encounterId as string,
+        threatenerId: ev.payload.threatenerId as string,
+        moverId: ev.payload.moverId as string,
+        controllerUserId: (ev.payload.controllerUserId as string) ?? null,
+        isEnemyReaction: Boolean(ev.payload.isEnemyReaction),
+      };
+      if (offer.controllerUserId === store.currentUser?.userId) {
+        store.pushOpportunityOffer(offer);
+      }
+      break;
+    }
+
+    case 'encounter.opportunity_resolved': {
+      store.dismissOpportunityOffer(
+        ev.payload.threatenerId as string,
+        ev.payload.moverId as string,
+      );
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'encounter.enemy_revealed': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
           ev.payload.encounterId as string,
         ),
       });
@@ -61,9 +177,31 @@ function dispatch(ev: AppSyncEvent) {
     case 'character.resources_updated': {
       queryClient.invalidateQueries({
         queryKey: queryKeys.characters.detail(
-          ev.payload.campaignId as string,
+          campaignId,
           ev.payload.characterId as string,
         ),
+      });
+      break;
+    }
+
+    // Rest progress events — keep the DM's progress card and the player
+    // cards in sync as players spend hit dice or click "I'm Done".
+    case 'rest.hit_dice_spent': {
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
+      });
+      const characterId = ev.payload.characterId as string | undefined;
+      if (characterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, characterId),
+        });
+      }
+      break;
+    }
+    case 'rest.player_ready':
+    case 'rest.all_players_ready': {
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
       });
       break;
     }
@@ -71,11 +209,11 @@ function dispatch(ev: AppSyncEvent) {
     // Session lifecycle
     case 'session.ended': {
       queryClient.invalidateQueries({
-        queryKey: queryKeys.sessions.all(ev.payload.campaignId as string),
+        queryKey: queryKeys.sessions.list(campaignId),
       });
       store.setCampaignContext({
-        campaignId: ev.payload.campaignId as string,
-        mode: 'exploration',
+        campaignId,
+        mode: 'adventuring',
         sessionId: null,
       });
       break;
@@ -83,7 +221,13 @@ function dispatch(ev: AppSyncEvent) {
     case 'session.summary_ready': {
       queryClient.invalidateQueries({
         queryKey: queryKeys.sessions.detail(
-          ev.payload.campaignId as string,
+          campaignId,
+          ev.payload.sessionId as string,
+        ),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.sessions.summary(
+          campaignId,
           ev.payload.sessionId as string,
         ),
       });
@@ -92,38 +236,135 @@ function dispatch(ev: AppSyncEvent) {
 
     // Dice prompt from DM
     case 'dice.prompt': {
-      store.setDicePrompt(ev.payload as unknown as DicePrompt);
+      const prompt = ev.payload as unknown as DicePrompt;
+      if (prompt.targetUserId && prompt.targetUserId !== store.currentUser?.userId) {
+        break;
+      }
+      store.setDicePrompt(prompt);
       break;
     }
 
-    // Scribe keeper assignment
-    case 'scribe.keeper_changed': {
-      store.setScribeKeeper((ev.payload.userId as string) ?? null);
+    // Structured campaign timeline
+    case 'timeline.event_created': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      break;
+    }
+    case 'timeline.event_updated':
+    case 'timeline.event_visibility_changed': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      break;
+    }
+
+    // Locations + authored details
+    case 'location.set_current': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.locations.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      break;
+    }
+    case 'location.detail_updated':
+    case 'location.detail_deleted':
+    case 'location.detail_revealed':
+    case 'location.detail_added': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.locationDetails.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.locations.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.quests.all(campaignId) });
+      break;
+    }
+
+    // Interaction scenes
+    case 'scene.started': {
+      store.setActiveSceneId((ev.payload.sceneId as string) ?? null);
+      queryClient.invalidateQueries({ queryKey: queryKeys.interactionScenes.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      break;
+    }
+    case 'scene.note_added':
+    case 'scene.ended': {
+      if (ev.event === 'scene.ended') {
+        store.setActiveSceneId(null);
+      }
+      queryClient.invalidateQueries({ queryKey: queryKeys.interactionScenes.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      break;
+    }
+
+    // Skill checks (structured Run Check flow)
+    case 'skill_check.requested': {
+      useDndStore.setState((s) => ({
+        pendingCheckRequestCount: s.pendingCheckRequestCount + 1,
+      }));
+      queryClient.invalidateQueries({ queryKey: queryKeys.skillCheckRequests.all(campaignId) });
+      break;
+    }
+    case 'skill_check.started':
+    case 'skill_check.result_submitted':
+    case 'skill_check.resolved': {
+      if (ev.event === 'skill_check.resolved') {
+        useDndStore.setState((s) => ({
+          pendingCheckRequestCount: Math.max(0, s.pendingCheckRequestCount - 1),
+        }));
+      }
+      queryClient.invalidateQueries({ queryKey: queryKeys.skillCheckRequests.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.locationDetails.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      break;
+    }
+
+    // DM AI narration drafts
+    case 'dm_draft.proposal_added': {
+      const draftId = ev.payload.draftId as string | undefined;
+      if (draftId) useDndStore.getState().setDmDraftId(draftId);
+      queryClient.invalidateQueries({ queryKey: queryKeys.dmAi.draft(campaignId, draftId ?? null) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.dmAi.all(campaignId) });
+      break;
+    }
+    case 'dm_draft.proposal_updated':
+    case 'dm_draft.applied': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.dmAi.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.npcs.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.locations.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.quests.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.factions.all(campaignId) });
+      break;
+    }
+
+    // Plan §6 — optional future publishers (no-ops if never emitted)
+    case 'disposition.changed':
+    case 'npc.introduced': {
+      queryClient.invalidateQueries({ queryKey: queryKeys.npcs.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
       break;
     }
 
     // World entity updates
     case 'world.npc_updated': {
       queryClient.invalidateQueries({
-        queryKey: queryKeys.npcs.all(ev.payload.campaignId as string),
+        queryKey: queryKeys.npcs.all(campaignId),
       });
       break;
     }
     case 'world.location_updated': {
       queryClient.invalidateQueries({
-        queryKey: queryKeys.locations.all(ev.payload.campaignId as string),
+        queryKey: queryKeys.locations.all(campaignId),
       });
       break;
     }
     case 'world.quest_updated': {
       queryClient.invalidateQueries({
-        queryKey: queryKeys.quests.all(ev.payload.campaignId as string),
+        queryKey: queryKeys.quests.all(campaignId),
       });
       break;
     }
     case 'world.faction_updated': {
       queryClient.invalidateQueries({
-        queryKey: queryKeys.factions.all(ev.payload.campaignId as string),
+        queryKey: queryKeys.factions.all(campaignId),
       });
       break;
     }

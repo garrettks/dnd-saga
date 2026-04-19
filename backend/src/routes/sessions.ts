@@ -3,9 +3,11 @@ import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
-import { query } from '../db/client';
+import { query, getClient } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
+import { indexSessionSummary } from '../services/campaignEmbeddingWrites';
+import { createChatProvider } from '../services/chat';
 
 const router = Router({ mergeParams: true });
 
@@ -37,13 +39,29 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   if (active) throw new AppError(409, 'A session is already active');
 
   const body = CreateSessionSchema.parse(req.body);
-  const { rows: [session] } = await query(
-    `INSERT INTO sessions (campaign_id, started_by, name, status)
-     VALUES ($1, $2, $3, 'active')
-     RETURNING id AS "sessionId", campaign_id AS "campaignId", started_at AS "startedAt", status`,
-    [campaignId, req.user!.userId, body.name ?? null]
-  );
-  res.status(201).json(session);
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const { rows: [session] } = await client.query(
+      `INSERT INTO sessions (campaign_id, started_by, name, status)
+       VALUES ($1, $2, $3, 'active')
+       RETURNING id AS "sessionId", campaign_id AS "campaignId", started_at AS "startedAt", status`,
+      [campaignId, req.user!.userId, body.name ?? null]
+    );
+    await client.query(
+      `UPDATE campaigns
+       SET active_session_id = $1, current_mode = 'adventuring', updated_at = NOW()
+       WHERE id = $2`,
+      [session.sessionId, campaignId]
+    );
+    await client.query('COMMIT');
+    res.status(201).json(session);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 // GET /v1/campaigns/:campaignId/sessions/:sessionId
@@ -70,18 +88,88 @@ router.post('/:sessionId/end', requireAuth, async (req: AuthRequest, res: Respon
   const { campaignId, sessionId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'any');
 
-  const { rows: [session] } = await query(
-    `UPDATE sessions SET status = 'ended', ended_at = NOW()
-     WHERE id = $1 AND campaign_id = $2 AND status = 'active'
-     RETURNING id AS "sessionId", ended_at AS "endedAt", status`,
-    [sessionId, campaignId]
-  );
-  if (!session) throw new AppError(404, 'Active session not found');
+  const client = await getClient();
+  let session: { sessionId: string; endedAt: string; status: string } | undefined;
+  try {
+    await client.query('BEGIN');
+    const { rows: [ended] } = await client.query(
+      `UPDATE sessions SET status = 'ended', ended_at = NOW()
+       WHERE id = $1 AND campaign_id = $2 AND status = 'active'
+       RETURNING id AS "sessionId", ended_at AS "endedAt", status`,
+      [sessionId, campaignId]
+    );
+    if (!ended) throw new AppError(404, 'Active session not found');
+    session = ended;
 
-  await publish(campaignId, 'session.ended', { sessionId, endedAt: session.endedAt });
-  // TODO: Trigger async AI summary generation Lambda
+    await client.query(
+      `UPDATE campaigns
+       SET active_session_id = NULL,
+           active_encounter_id = NULL,
+           current_mode = 'adventuring',
+           updated_at = NOW()
+       WHERE id = $1`,
+      [campaignId]
+    );
 
-  res.json({ ...session, summaryPending: true });
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await publish(campaignId, 'session.ended', { campaignId, sessionId, endedAt: session!.endedAt });
+
+  // Phase 1: synthesize a placeholder recap from the structured timeline. The
+  // legacy scribe_entries / session_events fan-in is gone; the rich AI recap
+  // pipeline lands in Phase 6 (post-session summary) and will replace this.
+  setImmediate(async () => {
+    try {
+      const { rows: events } = await query<{ summary: string }>(
+        `SELECT summary
+           FROM campaign_timeline_events
+          WHERE session_id = $1
+            AND visibility = 'public'
+          ORDER BY occurred_at ASC
+          LIMIT 200`,
+        [sessionId]
+      );
+
+      const joined = events
+        .map((e) => `- ${e.summary}`)
+        .join('\n')
+        .slice(0, 4000);
+
+      const generatedSummary = joined
+        ? `Session highlights (raw timeline):\n${joined}`
+        : 'Session ended. AI-synthesized recap is pending (see Phase 6).';
+
+      await query(
+        `UPDATE sessions
+         SET summary = $1, summary_generated_at = NOW()
+         WHERE id = $2`,
+        [generatedSummary, sessionId]
+      );
+
+      const { rows: [sessionNameRow] } = await query<{ name: string | null }>(
+        `SELECT name FROM sessions WHERE id = $1`,
+        [sessionId]
+      );
+      indexSessionSummary({
+        campaignId,
+        sessionId,
+        name: sessionNameRow?.name ?? null,
+        summary: generatedSummary,
+      });
+
+      await publish(campaignId, 'session.summary_ready', { campaignId, sessionId });
+    } catch (err) {
+      console.error('session summary generation failed', err);
+    }
+  });
+
+  res.json({ ...session!, summaryPending: true });
 });
 
 // GET /v1/campaigns/:campaignId/sessions/:sessionId/summary
@@ -100,15 +188,145 @@ router.get('/:sessionId/summary', requireAuth, async (req: AuthRequest, res: Res
   res.json({ sessionId, summary: session.summary, generatedAt: session.generatedAt });
 });
 
+// POST /v1/campaigns/:campaignId/sessions/:sessionId/recap
+router.post('/:sessionId/recap', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, sessionId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+
+  const [eventsRes, scenesRes, dispositionsRes, questsRes] = await Promise.all([
+    query<{ summary: string; category: string; eventType: string; occurredAt: string }>(
+      `SELECT summary, category, event_type AS "eventType", occurred_at AS "occurredAt"
+         FROM campaign_timeline_events
+        WHERE campaign_id = $1
+          AND session_id = $2
+          AND visibility = 'public'
+        ORDER BY occurred_at ASC`,
+      [campaignId, sessionId]
+    ),
+    query<{ name: string; finalSummary: string | null }>(
+      `SELECT name, final_summary AS "finalSummary"
+         FROM interaction_scenes
+        WHERE campaign_id = $1
+          AND session_id = $2
+        ORDER BY started_at ASC`,
+      [campaignId, sessionId]
+    ),
+    query<{ npcName: string; disposition: string; updatedAt: string }>(
+      `SELECT n.name AS "npcName",
+              d.disposition,
+              d.updated_at AS "updatedAt"
+         FROM npc_dispositions d
+         JOIN npcs n ON n.id = d.npc_id
+        WHERE n.campaign_id = $1
+        ORDER BY d.updated_at DESC
+        LIMIT 30`,
+      [campaignId]
+    ),
+    query<{ title: string; status: string }>(
+      `SELECT title, status
+         FROM quests
+        WHERE campaign_id = $1
+        ORDER BY updated_at DESC
+        LIMIT 30`,
+      [campaignId]
+    ),
+  ]);
+
+  const context = [
+    'Public timeline events:',
+    ...eventsRes.rows.map((e) => `- [${e.category}/${e.eventType}] ${e.summary}`),
+    '',
+    'Interaction scenes:',
+    ...scenesRes.rows.map((s) => `- ${s.name}${s.finalSummary ? `: ${s.finalSummary}` : ''}`),
+    '',
+    'Recent NPC disposition updates:',
+    ...dispositionsRes.rows.map((d) => `- ${d.npcName}: ${d.disposition}`),
+    '',
+    'Recent quest statuses:',
+    ...questsRes.rows.map((q) => `- ${q.title}: ${q.status}`),
+  ].join('\n');
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+  const writeEvent = (event: Record<string, unknown>) => {
+    res.write(JSON.stringify(event) + '\n');
+  };
+
+  let recapText = '';
+  try {
+    await createChatProvider().chat(
+      [
+        {
+          role: 'system',
+          content: [
+            'You are generating a D&D session recap for the DM.',
+            'Write concise, vivid prose in 2-5 short paragraphs.',
+            'Include notable events, scene outcomes, disposition changes, quest movement, and loot/currency changes when present.',
+            'Do not invent facts not grounded in context.',
+          ].join('\n'),
+        },
+        { role: 'user', content: context },
+      ],
+      (chunk) => {
+        recapText += chunk;
+        writeEvent({ type: 'chunk', text: chunk });
+      },
+      { label: 'session-recap' }
+    );
+
+    const finalSummary = recapText.trim() || 'No recap generated.';
+    await query(
+      `UPDATE sessions
+          SET summary = $1,
+              summary_generated_at = NOW()
+        WHERE id = $2 AND campaign_id = $3`,
+      [finalSummary, sessionId, campaignId]
+    );
+    indexSessionSummary({
+      campaignId,
+      sessionId,
+      name: null,
+      summary: finalSummary,
+    });
+    await publish(campaignId, 'session.summary_ready', { campaignId, sessionId });
+    writeEvent({ type: 'done' });
+  } catch (err) {
+    writeEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : 'Failed to generate recap',
+    });
+  } finally {
+    res.end();
+  }
+});
+
 // GET /v1/campaigns/:campaignId/sessions/:sessionId/events
+//
+// Now reads from the structured timeline (replacing session_events). Returns
+// the public-visibility slice unless the caller is the DM.
 router.get('/:sessionId/events', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, sessionId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'any');
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
 
   const { rows } = await query(
-    `SELECT id AS "eventId", event_type AS "eventType", event_data AS "eventData",
-            scribe_entry_id AS "scribeEntryId", created_at AS "createdAt"
-     FROM session_events WHERE session_id = $1 ORDER BY created_at ASC`,
+    `SELECT id AS "eventId",
+            category,
+            event_type AS "eventType",
+            visibility,
+            actor_user_id AS "actorUserId",
+            actor_character_id AS "actorCharacterId",
+            actor_combatant_id AS "actorCombatantId",
+            originated_via AS "originatedVia",
+            summary,
+            event_data AS "eventData",
+            occurred_at AS "occurredAt"
+       FROM campaign_timeline_events
+      WHERE session_id = $1
+        ${role === 'dm' ? '' : "AND visibility = 'public'"}
+      ORDER BY occurred_at ASC`,
     [sessionId]
   );
   res.json(rows);
@@ -127,36 +345,6 @@ router.get('/:sessionId/stats', requireAuth, async (req: AuthRequest, res: Respo
   );
   // Stats may not exist yet if no encounters have ended
   res.json(stats ?? { sessionId, encounterCount: 0, perCharacter: [], totals: {} });
-});
-
-// POST /v1/campaigns/:campaignId/sessions/:sessionId/scribe
-router.post('/:sessionId/scribe', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { campaignId, sessionId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'any');
-
-  const { text } = z.object({ text: z.string().min(1) }).parse(req.body);
-  const { rows: [entry] } = await query(
-    `INSERT INTO scribe_entries (campaign_id, session_id, submitted_by, raw_text, status)
-     VALUES ($1, $2, $3, $4, 'processing')
-     RETURNING id AS "entryId", status`,
-    [campaignId, sessionId, req.user!.userId, text]
-  );
-  // TODO: Trigger async AI parsing Lambda
-  res.status(202).json(entry);
-});
-
-// GET /v1/campaigns/:campaignId/sessions/:sessionId/scribe
-router.get('/:sessionId/scribe', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { campaignId, sessionId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'any');
-
-  const { rows } = await query(
-    `SELECT id AS "entryId", raw_text AS "text", status, submitted_by AS "submittedBy",
-            submitted_at AS "submittedAt", parsed_json AS "parsedEvents"
-     FROM scribe_entries WHERE session_id = $1 ORDER BY submitted_at ASC`,
-    [sessionId]
-  );
-  res.json(rows);
 });
 
 export default router;

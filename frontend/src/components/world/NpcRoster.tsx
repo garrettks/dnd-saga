@@ -1,22 +1,15 @@
 'use client';
 
 import { useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { npcs, locations } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
 import { EntityDrawer } from '@/components/timeline/EntityDrawer';
-import { Plus } from 'lucide-react';
+import { NpcEditor } from '@/components/world/NpcEditor';
+import { Plus, Swords } from 'lucide-react';
 
 interface Props {
   campaignId: string;
@@ -29,17 +22,9 @@ function statusVariant(status: string): 'secondary' | 'outline' | 'destructive' 
   return 'secondary';
 }
 
-interface AddNpcForm {
-  name: string;
-  status: string;
-}
-
 export function NpcRoster({ campaignId, isDM }: Props) {
-  const queryClient = useQueryClient();
   const [drawerNpcId, setDrawerNpcId] = useState<string | null>(null);
-  const [showAddDialog, setShowAddDialog] = useState(false);
-  const [form, setForm] = useState<AddNpcForm>({ name: '', status: 'alive' });
-  const [submitting, setSubmitting] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   const { data: npcList, isLoading, isError } = useQuery({
     queryKey: queryKeys.npcs.list(campaignId),
@@ -50,19 +35,6 @@ export function NpcRoster({ campaignId, isDM }: Props) {
     queryKey: queryKeys.locations.list(campaignId),
     queryFn: () => locations.list(campaignId),
   });
-
-  async function handleAddNpc() {
-    if (!form.name.trim()) return;
-    setSubmitting(true);
-    try {
-      await npcs.create(campaignId, { name: form.name.trim(), status: form.status });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
-      setShowAddDialog(false);
-      setForm({ name: '', status: 'alive' });
-    } finally {
-      setSubmitting(false);
-    }
-  }
 
   if (isLoading) {
     return (
@@ -85,7 +57,7 @@ export function NpcRoster({ campaignId, isDM }: Props) {
       <div className="flex items-center justify-between">
         <p className="text-sm font-medium text-muted-foreground">{sorted.length} NPCs</p>
         {isDM && (
-          <Button size="sm" variant="outline" onClick={() => setShowAddDialog(true)}>
+          <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
             <Plus className="h-4 w-4 mr-1" />
             Add NPC
           </Button>
@@ -114,6 +86,9 @@ export function NpcRoster({ campaignId, isDM }: Props) {
                   <p className="text-xs text-muted-foreground truncate mt-0.5">{locationName}</p>
                 )}
               </div>
+              {npc.hasStatBlock && (
+                <Swords size={14} className="text-destructive/80 shrink-0" aria-label="Has stat block" />
+              )}
               <Badge variant={statusVariant(npc.status)} className="shrink-0 text-xs">
                 {npc.status}
               </Badge>
@@ -133,43 +108,13 @@ export function NpcRoster({ campaignId, isDM }: Props) {
         />
       )}
 
-      <Dialog open={showAddDialog} onOpenChange={setShowAddDialog}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Add NPC</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3">
-            <div>
-              <label className="text-sm font-medium mb-1 block">Name</label>
-              <Input
-                placeholder="NPC name"
-                value={form.name}
-                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="text-sm font-medium mb-1 block">Status</label>
-              <select
-                value={form.status}
-                onChange={(e) => setForm((f) => ({ ...f, status: e.target.value }))}
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-              >
-                <option value="alive">Alive</option>
-                <option value="unknown">Unknown</option>
-                <option value="deceased">Deceased</option>
-              </select>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAddDialog(false)}>
-              Cancel
-            </Button>
-            <Button onClick={handleAddNpc} disabled={submitting || !form.name.trim()}>
-              {submitting ? 'Adding…' : 'Add NPC'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {isDM && (
+        <NpcEditor
+          campaignId={campaignId}
+          open={editorOpen}
+          onOpenChange={setEditorOpen}
+        />
+      )}
     </div>
   );
 }

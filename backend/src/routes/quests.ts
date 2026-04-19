@@ -6,6 +6,44 @@ import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
+import { indexQuest, removeQuest } from '../services/campaignEmbeddingWrites';
+import { emitTimelineEvent } from '../services/timeline';
+
+async function reindexQuest(campaignId: string, questId: string): Promise<void> {
+  const { rows: [q] } = await query<{
+    questId: string;
+    title: string;
+    status: string;
+    description: string | null;
+  }>(
+    `SELECT id AS "questId", title, status, description
+       FROM quests WHERE id = $1 AND campaign_id = $2`,
+    [questId, campaignId]
+  );
+  if (!q) return;
+
+  const { rows: objectives } = await query<{ description: string; status: string }>(
+    `SELECT description, status FROM quest_objectives
+      WHERE quest_id = $1 ORDER BY sort_order`,
+    [questId]
+  );
+
+  const objectiveText = objectives
+    .map((o) => `  • (${o.status}) ${o.description}`)
+    .join('\n');
+
+  const composedDescription = [q.description, objectiveText]
+    .filter(Boolean)
+    .join('\n');
+
+  indexQuest({
+    campaignId,
+    questId: q.questId,
+    title: q.title,
+    status: q.status,
+    description: composedDescription || null,
+  });
+}
 
 const router = Router({ mergeParams: true });
 
@@ -38,11 +76,32 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   await assertRole(req.user!.userId, campaignId, 'dm');
 
   const body = QuestSchema.parse(req.body);
-  const { rows: [quest] } = await query(
+  const { rows: [quest] } = await query<{ questId: string; title: string; status: string }>(
     `INSERT INTO quests (campaign_id, title, description, status, giver_npc_id)
      VALUES ($1,$2,$3,$4,$5) RETURNING id AS "questId", title, status`,
     [campaignId, body.title, body.description ?? null, body.status ?? 'active', body.giverNpcId ?? null]
   );
+
+  indexQuest({
+    campaignId,
+    questId: quest.questId,
+    title: quest.title,
+    status: quest.status,
+    description: body.description ?? null,
+  });
+
+  await emitTimelineEvent({
+    campaignId,
+    category: 'adventuring',
+    eventType: 'quest_introduced',
+    actor: { userId: req.user!.userId },
+    visibility: 'public',
+    originatedVia: 'dm_direct',
+    summary: `New quest: ${body.title}`,
+    data: { questId: quest.questId, status: quest.status },
+    refs: [{ entityType: 'quest', entityId: quest.questId, label: body.title }],
+  });
+
   res.status(201).json(quest);
 });
 
@@ -99,7 +158,32 @@ router.patch('/:questId', requireAuth, async (req: AuthRequest, res: Response) =
   );
   if (!quest) throw new AppError(404, 'Quest not found');
 
+  await reindexQuest(campaignId, questId);
+
   await publish(campaignId, 'world.quest_updated', { questId, ...body });
+
+  // Quest status transitions and edits are tracked as quest_updated events.
+  // We rely on the `data.status` field downstream to distinguish progressed
+  // vs completed/failed/abandoned in the UI.
+  const status = body.status;
+  const isStatusChange = status !== undefined;
+  const visibility = isStatusChange ? 'public' : 'dm_only';
+  await emitTimelineEvent({
+    campaignId,
+    category: 'adventuring',
+    eventType: isStatusChange ? 'quest_updated' : 'dm_note',
+    actor: { userId: req.user!.userId },
+    visibility,
+    originatedVia: 'dm_direct',
+    summary: isStatusChange
+      ? status === 'completed' || status === 'failed' || status === 'abandoned'
+        ? `Quest ${status}: ${quest.title}`
+        : `Quest progressed: ${quest.title}`
+      : `DM updated quest: ${quest.title}`,
+    data: { questId, status: quest.status, fields: Object.keys(body) },
+    refs: [{ entityType: 'quest', entityId: quest.questId, label: quest.title }],
+  });
+
   res.json(quest);
 });
 
@@ -108,6 +192,7 @@ router.delete('/:questId', requireAuth, async (req: AuthRequest, res: Response) 
   const { campaignId, questId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
   await query(`DELETE FROM quests WHERE id = $1 AND campaign_id = $2`, [questId, campaignId]);
+  removeQuest(questId);
   res.status(204).send();
 });
 
@@ -128,6 +213,7 @@ router.post('/:questId/objectives', requireAuth, async (req: AuthRequest, res: R
      VALUES ($1,$2,$3,$4) RETURNING id AS "objectiveId", description, status`,
     [questId, body.description, body.status ?? 'pending', body.order ?? 0]
   );
+  await reindexQuest(campaignId, questId);
   res.status(201).json(obj);
 });
 
@@ -161,14 +247,32 @@ router.patch('/:questId/objectives/:objectiveId', requireAuth, async (req: AuthR
   );
   if (!obj) throw new AppError(404, 'Objective not found');
 
+  await reindexQuest(campaignId, questId);
+
   await publish(campaignId, 'world.quest_updated', { questId, objectiveId, ...body });
+
+  if (body.status === 'completed' || body.status === 'failed') {
+    await emitTimelineEvent({
+      campaignId,
+      category: 'adventuring',
+      eventType: 'quest_updated',
+      actor: { userId: req.user!.userId },
+      visibility: 'public',
+      originatedVia: 'dm_direct',
+      summary: `Objective ${body.status}: ${obj.description}`,
+      data: { questId, objectiveId, objectiveStatus: body.status },
+      refs: [{ entityType: 'quest', entityId: questId }],
+    });
+  }
+
   res.json(obj);
 });
 
 // DELETE /v1/campaigns/:campaignId/quests/:questId/objectives/:objectiveId
 router.delete('/:questId/objectives/:objectiveId', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { objectiveId } = req.params;
+  const { campaignId, questId, objectiveId } = req.params;
   await query(`DELETE FROM quest_objectives WHERE id = $1`, [objectiveId]);
+  await reindexQuest(campaignId, questId);
   res.status(204).send();
 });
 

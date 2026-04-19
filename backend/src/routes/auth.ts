@@ -6,8 +6,12 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { v4 as uuidv4 } from 'uuid';
 import { z } from 'zod';
+import { AppError } from '../middleware/error';
 
 const router = Router();
+const ProfileSchema = z.object({
+  defaultDdbUrl: z.string().url().max(500).nullable().optional(),
+});
 
 // POST /v1/auth/profile
 // Called by the Cognito post-confirmation Lambda trigger.
@@ -26,12 +30,120 @@ router.post('/profile', async (req: Request, res: Response) => {
 
 // GET /v1/auth/me
 router.get('/me', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { rows: [user] } = await query(
-    `SELECT id AS "userId", email, display_name AS "displayName", avatar_url AS "avatarUrl", created_at AS "createdAt"
+  try {
+    const { rows: [user] } = await query(
+      `SELECT id AS "userId", email, display_name AS "displayName",
+              avatar_url AS "avatarUrl", default_ddb_url AS "defaultDdbUrl",
+              created_at AS "createdAt"
+       FROM users WHERE id = $1`,
+      [req.user!.userId]
+    );
+    res.json(user);
+    return;
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code !== '42703') throw err;
+  }
+
+  // Backward-compatible fallback when default_ddb_url migration has not yet been applied.
+  const { rows: [legacyUser] } = await query(
+    `SELECT id AS "userId", email, display_name AS "displayName",
+            avatar_url AS "avatarUrl", created_at AS "createdAt"
      FROM users WHERE id = $1`,
     [req.user!.userId]
   );
-  res.json(user);
+  res.json({ ...legacyUser, defaultDdbUrl: null });
+});
+
+// GET /v1/auth/me/profile
+router.get('/me/profile', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const { rows: [profile] } = await query(
+      `SELECT id AS "userId", email, display_name AS "displayName",
+              default_ddb_url AS "defaultDdbUrl", avatar_url AS "avatarUrl"
+       FROM users
+       WHERE id = $1`,
+      [req.user!.userId]
+    );
+    res.json(profile);
+    return;
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code !== '42703') throw err;
+  }
+
+  const { rows: [legacyProfile] } = await query(
+    `SELECT id AS "userId", email, display_name AS "displayName", avatar_url AS "avatarUrl"
+     FROM users
+     WHERE id = $1`,
+    [req.user!.userId]
+  );
+  res.json({ ...legacyProfile, defaultDdbUrl: null });
+});
+
+// PATCH /v1/auth/me/profile
+router.patch('/me/profile', requireAuth, async (req: AuthRequest, res: Response) => {
+  const body = ProfileSchema.parse(req.body);
+  try {
+    const { rows: [profile] } = await query(
+      `UPDATE users
+       SET default_ddb_url = $1, updated_at = NOW()
+       WHERE id = $2
+       RETURNING id AS "userId", email, display_name AS "displayName",
+                 default_ddb_url AS "defaultDdbUrl", avatar_url AS "avatarUrl"`,
+      [body.defaultDdbUrl ?? null, req.user!.userId]
+    );
+    res.json(profile);
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === '42703') {
+      throw new AppError(503, 'Profile URL storage is unavailable until migration 008_user_default_ddb_url.sql is applied.');
+    }
+    throw err;
+  }
+});
+
+// GET /v1/auth/me/importable-characters
+//
+// Lists the requesting user's own characters across every campaign they
+// own, used by character-link dialogs to offer "import inventory from a
+// previous campaign". Only characters with non-empty inventory are useful
+// for import; we still return the full list so the UI can render zero-item
+// rows as disabled if needed.
+//
+// Optional ?excludeCampaignId=<uuid> filters out the campaign the link
+// dialog is currently targeting (you can't usefully import from yourself).
+router.get('/me/importable-characters', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = req.user!.userId;
+  const exclude = typeof req.query.excludeCampaignId === 'string' ? req.query.excludeCampaignId : null;
+
+  const { rows } = await query<{
+    characterId: string;
+    campaignId: string;
+    campaignName: string;
+    name: string;
+    class: string;
+    level: number;
+    itemCount: number;
+    lastSyncedAt: string | null;
+  }>(
+    `SELECT c.id              AS "characterId",
+            c.campaign_id     AS "campaignId",
+            ca.name           AS "campaignName",
+            c.name,
+            c.class,
+            c.level,
+            COALESCE(jsonb_array_length(c.inventory), 0) AS "itemCount",
+            c.last_synced_at  AS "lastSyncedAt"
+       FROM characters c
+       JOIN campaigns ca ON ca.id = c.campaign_id
+      WHERE c.owner_user_id = $1
+        AND ($2::uuid IS NULL OR c.campaign_id <> $2::uuid)
+      ORDER BY ca.created_at DESC, c.updated_at DESC`,
+    [userId, exclude]
+  );
+
+  res.json(rows);
 });
 
 // ---------------------------------------------------------------------------

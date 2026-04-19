@@ -1,0 +1,362 @@
+import { Router, Response } from 'express';
+import { z } from 'zod';
+import { requireAuth } from '../middleware/auth';
+import { AppError } from '../middleware/error';
+import { AuthRequest } from '../types';
+import { query } from '../db/client';
+import { assertRole } from './campaigns';
+import { createChatProvider } from '../services/chat';
+import { buildCampaignContext } from '../services/campaignContext';
+import { clampHistory } from '../services/chatContext';
+import { bulkApply, WorldActionSchema } from '../services/worldActions';
+import {
+  getOrCreateOpenDraft,
+  runDmNarrationExtract,
+} from '../services/dmNarrationExtract';
+import { publish } from '../events';
+
+const router = Router({ mergeParams: true });
+
+const ChatTurnSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().min(1).max(4000),
+});
+
+const AskSchema = z.object({
+  message: z.string().min(1).max(4000).optional(),
+  question: z.string().min(1).max(4000).optional(),
+  conversationHistory: z.array(ChatTurnSchema).max(40).optional(),
+}).refine((v) => Boolean(v.message ?? v.question), {
+  message: 'message is required',
+});
+
+const NarrateSchema = z.object({
+  message: z.string().min(1).max(4000).optional(),
+  question: z.string().min(1).max(4000).optional(),
+  conversationHistory: z.array(ChatTurnSchema).max(40).optional(),
+  sessionId: z.string().uuid().optional(),
+  sceneId: z.string().uuid().nullable().optional(),
+}).refine((v) => Boolean(v.message ?? v.question), {
+  message: 'message is required',
+});
+
+async function loadDraftWithProposals(campaignId: string, dmUserId: string, draftId: string) {
+  const { rows: [draft] } = await query<{
+    id: string;
+    campaignId: string;
+    dmUserId: string;
+    sessionId: string | null;
+    sceneId: string | null;
+    status: string;
+    chatHistory: unknown;
+    createdAt: string;
+    appliedAt: string | null;
+  }>(
+    `SELECT id,
+            campaign_id AS "campaignId",
+            dm_user_id AS "dmUserId",
+            session_id AS "sessionId",
+            scene_id AS "sceneId",
+            status,
+            chat_history AS "chatHistory",
+            created_at AS "createdAt",
+            applied_at AS "appliedAt"
+       FROM dm_narration_drafts
+      WHERE id = $1 AND campaign_id = $2 AND dm_user_id = $3`,
+    [draftId, campaignId, dmUserId]
+  );
+  if (!draft) throw new AppError(404, 'Draft not found');
+
+  const { rows: proposals } = await query<{
+    id: string;
+    kind: string;
+    payload: unknown;
+    summary: string;
+    proposedRefs: unknown;
+    unresolvedRefs: unknown;
+    orderIndex: number;
+    status: string;
+    error: string | null;
+    createdAt: string;
+  }>(
+    `SELECT id, kind, payload, summary,
+            proposed_refs AS "proposedRefs",
+            unresolved_refs AS "unresolvedRefs",
+            order_index AS "orderIndex",
+            status, error, created_at AS "createdAt"
+       FROM dm_draft_proposals
+      WHERE draft_id = $1
+      ORDER BY order_index ASC, created_at ASC`,
+    [draftId]
+  );
+
+  return { draft, proposals };
+}
+
+// POST /v1/campaigns/:campaignId/dm-ai/ask
+router.post('/ask', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  const body = AskSchema.parse(req.body ?? {});
+  const message = (body.message ?? body.question ?? '').trim();
+  const history = clampHistory(body.conversationHistory ?? [], {
+    maxTurns: 12,
+    maxChars: 5000,
+  });
+
+  const context = await buildCampaignContext(campaignId, {
+    includeDm: true,
+    question: message,
+  });
+  const systemPrompt = [
+    'You are the DM campaign assistant for a D&D game.',
+    'Answer clearly and concisely using the campaign context. Prefer concrete names and IDs from context.',
+    'Never fabricate canon; if the context is missing detail, say that plainly.',
+    '',
+    '--- CAMPAIGN CONTEXT ---',
+    context.text,
+    '--- END CAMPAIGN CONTEXT ---',
+  ].join('\n');
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeEvent = (event: Record<string, unknown>) => {
+    res.write(JSON.stringify(event) + '\n');
+  };
+
+  try {
+    await createChatProvider().chat(
+      [
+        { role: 'system', content: systemPrompt },
+        ...history.map((t) => ({ role: t.role, content: t.content })),
+        { role: 'user', content: message },
+      ],
+      (chunk) => writeEvent({ type: 'chunk', text: chunk }),
+      { label: 'dm-ask' }
+    );
+    writeEvent({ type: 'done' });
+  } catch (err) {
+    writeEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : 'DM Ask failed',
+    });
+  } finally {
+    res.end();
+  }
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/narrate
+router.post('/narrate', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  const body = NarrateSchema.parse(req.body ?? {});
+  const message = (body.message ?? body.question ?? '').trim();
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeEvent = (event: Record<string, unknown>) => {
+    res.write(JSON.stringify(event) + '\n');
+  };
+
+  try {
+    const result = await runDmNarrationExtract(
+      {
+        campaignId,
+        dmUserId,
+        message,
+        conversationHistory: body.conversationHistory ?? [],
+        sessionId: body.sessionId ?? null,
+        sceneId: body.sceneId ?? null,
+      },
+      (chunk) => writeEvent({ type: 'chunk', text: chunk })
+    );
+    writeEvent({ type: 'draft', draftId: result.draftId, proposalCount: result.proposalCount });
+    writeEvent({ type: 'done' });
+  } catch (err) {
+    writeEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : 'DM narrate failed',
+    });
+  } finally {
+    res.end();
+  }
+});
+
+// GET /v1/campaigns/:campaignId/dm-ai/drafts
+router.get('/drafts', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const { rows: [row] } = await query<{ id: string }>(
+    `SELECT id
+       FROM dm_narration_drafts
+      WHERE campaign_id = $1 AND dm_user_id = $2 AND status = 'open'
+      ORDER BY created_at DESC
+      LIMIT 1`,
+    [campaignId, dmUserId]
+  );
+  if (!row) {
+    res.json({ draft: null, proposals: [] });
+    return;
+  }
+  res.json(await loadDraftWithProposals(campaignId, dmUserId, row.id));
+});
+
+// GET /v1/campaigns/:campaignId/dm-ai/drafts/:draftId
+router.get('/drafts/:draftId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  res.json(await loadDraftWithProposals(campaignId, dmUserId, draftId));
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/drafts
+router.post('/drafts', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  const body = z.object({
+    sessionId: z.string().uuid().optional(),
+    sceneId: z.string().uuid().nullable().optional(),
+  }).parse(req.body ?? {});
+  const draft = await getOrCreateOpenDraft(
+    campaignId,
+    dmUserId,
+    body.sessionId ?? null,
+    body.sceneId ?? null
+  );
+  res.status(201).json(draft);
+});
+
+// DELETE /v1/campaigns/:campaignId/dm-ai/drafts/:draftId
+router.delete('/drafts/:draftId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  const { rowCount } = await query(
+    `UPDATE dm_narration_drafts
+        SET status = 'discarded'
+      WHERE id = $1 AND campaign_id = $2 AND dm_user_id = $3 AND status = 'open'`,
+    [draftId, campaignId, dmUserId]
+  );
+  if (!rowCount) throw new AppError(404, 'Open draft not found');
+  res.status(204).send();
+});
+
+// PATCH /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/proposals/:proposalId
+router.patch('/drafts/:draftId/proposals/:proposalId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId, proposalId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  const body = z.object({
+    payload: z.unknown().optional(),
+    summary: z.string().min(1).max(500).optional(),
+  }).parse(req.body ?? {});
+
+  const { rows: [proposal] } = await query<{ kind: string }>(
+    `SELECT p.kind
+       FROM dm_draft_proposals p
+       JOIN dm_narration_drafts d ON d.id = p.draft_id
+      WHERE p.id = $1 AND p.draft_id = $2
+        AND d.campaign_id = $3 AND d.dm_user_id = $4`,
+    [proposalId, draftId, campaignId, dmUserId]
+  );
+  if (!proposal) throw new AppError(404, 'Proposal not found');
+
+  if (body.payload !== undefined) {
+    WorldActionSchema.parse({ kind: proposal.kind, payload: body.payload });
+  }
+
+  const sets: string[] = [`status = 'edited'`];
+  const values: unknown[] = [];
+  let i = 1;
+  if (body.payload !== undefined) {
+    sets.push(`payload = $${i++}::jsonb`);
+    values.push(JSON.stringify(body.payload));
+  }
+  if (body.summary !== undefined) {
+    sets.push(`summary = $${i++}`);
+    values.push(body.summary);
+  }
+  values.push(proposalId);
+  const { rows: [updated] } = await query(
+    `UPDATE dm_draft_proposals
+        SET ${sets.join(', ')}
+      WHERE id = $${i}
+      RETURNING id, kind, payload, summary, status, order_index AS "orderIndex"`,
+    values
+  );
+  await publish(campaignId, 'dm_draft.proposal_updated', {
+    campaignId,
+    draftId,
+    proposalId,
+  });
+  res.json(updated);
+});
+
+// DELETE /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/proposals/:proposalId
+router.delete('/drafts/:draftId/proposals/:proposalId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId, proposalId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const { rowCount } = await query(
+    `UPDATE dm_draft_proposals p
+        SET status = 'dismissed'
+       FROM dm_narration_drafts d
+      WHERE p.id = $1
+        AND p.draft_id = $2
+        AND d.id = p.draft_id
+        AND d.campaign_id = $3
+        AND d.dm_user_id = $4`,
+    [proposalId, draftId, campaignId, dmUserId]
+  );
+  if (!rowCount) throw new AppError(404, 'Proposal not found');
+  res.status(204).send();
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/apply
+router.post('/drafts/:draftId/apply', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const { rows: [draft] } = await query<{
+    sessionId: string | null;
+    sceneId: string | null;
+  }>(
+    `SELECT session_id AS "sessionId", scene_id AS "sceneId"
+       FROM dm_narration_drafts
+      WHERE id = $1 AND campaign_id = $2 AND dm_user_id = $3`,
+    [draftId, campaignId, dmUserId]
+  );
+  if (!draft) throw new AppError(404, 'Draft not found');
+
+  const outcomes = await bulkApply(draftId, {
+    campaignId,
+    sessionId: draft.sessionId,
+    sceneId: draft.sceneId,
+    actorUserId: dmUserId,
+    originatedVia: 'dm_ai_narrate',
+  });
+
+  await publish(campaignId, 'dm_draft.applied', {
+    campaignId,
+    draftId,
+    outcomes,
+  });
+
+  res.json({ draftId, outcomes });
+});
+
+export default router;

@@ -23,7 +23,6 @@ interface Props {
 
 export function StartSessionDialog({ campaignId, members, open, onOpenChange }: Props) {
   const [sessionName, setSessionName] = useState('');
-  const [scribeKeeperId, setScribeKeeperId] = useState('');
 
   const mutation = useMutation({
     mutationFn: () => sessions.create(campaignId, sessionName.trim() || undefined),
@@ -31,7 +30,6 @@ export function StartSessionDialog({ campaignId, members, open, onOpenChange }: 
       queryClient.invalidateQueries({ queryKey: queryKeys.sessions.list(campaignId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
       setSessionName('');
-      setScribeKeeperId('');
       onOpenChange(false);
     },
   });
@@ -40,6 +38,9 @@ export function StartSessionDialog({ campaignId, members, open, onOpenChange }: 
     e.preventDefault();
     mutation.mutate();
   }
+
+  const players = members.filter((m) => m.role === 'player');
+  const unlinkedPlayers = players.filter((m) => !m.characterId);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -51,6 +52,15 @@ export function StartSessionDialog({ campaignId, members, open, onOpenChange }: 
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4 py-2">
+          <div className="rounded-md border border-border bg-muted/40 p-3">
+            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Readiness Check</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {unlinkedPlayers.length === 0
+                ? 'All players have linked characters.'
+                : `${unlinkedPlayers.length} player${unlinkedPlayers.length > 1 ? 's' : ''} still need a linked character.`}
+            </p>
+          </div>
+
           <div className="space-y-1.5">
             <label htmlFor="session-name" className="text-sm font-medium text-foreground">
               Session Name{' '}
@@ -65,26 +75,6 @@ export function StartSessionDialog({ campaignId, members, open, onOpenChange }: 
               disabled={mutation.isPending}
               className="w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="scribe-keeper" className="text-sm font-medium text-foreground">
-              Scribe Keeper
-            </label>
-            <select
-              id="scribe-keeper"
-              value={scribeKeeperId}
-              onChange={(e) => setScribeKeeperId(e.target.value)}
-              disabled={mutation.isPending}
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-            >
-              <option value="">No Scribe Keeper</option>
-              {members.map((member) => (
-                <option key={member.userId} value={member.userId}>
-                  {member.displayName}
-                </option>
-              ))}
-            </select>
           </div>
 
           {mutation.isError && (

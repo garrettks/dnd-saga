@@ -25,7 +25,7 @@ export function CampaignCompletePanel({ campaign }: Props) {
   });
 
   const { mutate: reopenCampaign, isPending } = useMutation({
-    mutationFn: () => campaigns.update(campaignId, {}),
+    mutationFn: () => campaigns.reopen(campaignId),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.campaigns.detail(campaignId),
@@ -57,7 +57,13 @@ export function CampaignCompletePanel({ campaign }: Props) {
               </div>
             )}
 
-            {!summaryLoading && summaryData && (
+            {!summaryLoading && campaign.campaignSummary && (
+              <p className="text-sm leading-relaxed text-muted-foreground">
+                {campaign.campaignSummary}
+              </p>
+            )}
+
+            {!summaryLoading && !campaign.campaignSummary && summaryData && (
               <p className="text-sm leading-relaxed text-muted-foreground">
                 {summaryData.summary}
               </p>

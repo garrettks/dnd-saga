@@ -1,8 +1,9 @@
 'use client';
 
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
 import { rest, campaigns, RestActiveState } from '@/lib/api';
+import { queryKeys } from '@/lib/queryClient';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -13,6 +14,8 @@ interface DmRestProgressProps {
 }
 
 export function DmRestProgress({ campaignId, restType }: DmRestProgressProps) {
+  const queryClient = useQueryClient();
+
   const {
     data: activeRest,
     isLoading,
@@ -30,7 +33,15 @@ export function DmRestProgress({ campaignId, restType }: DmRestProgressProps) {
   });
 
   const endRestMutation = useMutation({
-    mutationFn: () => campaigns.setMode(campaignId, 'exploration'),
+    mutationFn: () => campaigns.setMode(campaignId, 'adventuring'),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.campaigns.detail(campaignId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: ['rest', campaignId, 'active'],
+      });
+    },
   });
 
   if (isLoading) {

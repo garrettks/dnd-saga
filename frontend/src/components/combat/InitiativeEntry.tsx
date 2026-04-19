@@ -7,6 +7,7 @@ import { useDndStore } from '@/store';
 import { queryClient, queryKeys } from '@/lib/queryClient';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
+import { DieIcon } from '@/components/ui/DieIcon';
 import type { DicePrompt } from '@/store';
 
 interface InitiativeEntryProps {
@@ -14,23 +15,38 @@ interface InitiativeEntryProps {
   campaignId: string;
 }
 
-// Parse modifier label from dice string like "1d20+3" → "+3"
-function parseModifier(dice: string): string {
-  const match = dice.match(/[+-]\d+$/);
-  return match ? match[0] : '';
+// Prefer the explicit meta.initiativeModifier populated by the backend
+// prompt; fall back to parsing the dice string ("1d20+3").
+function resolveModifier(prompt: DicePrompt): number {
+  const metaMod = prompt.meta?.['initiativeModifier'];
+  if (typeof metaMod === 'number') return metaMod;
+  const m = prompt.dice.match(/([+-]\d+)$/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function formatModifier(mod: number): string {
+  if (mod === 0) return '+0';
+  return mod > 0 ? `+${mod}` : `${mod}`;
 }
 
 export function InitiativeEntry({ prompt, campaignId }: InitiativeEntryProps) {
   const { setDicePrompt } = useDndStore();
-  const [value, setValue] = useState('');
+  const [d20Text, setD20Text] = useState('');
 
   const encounterId = prompt.encounterId ?? '';
   const combatantId = prompt.combatantId ?? '';
-  const modifier = parseModifier(prompt.dice);
+  const modifier = resolveModifier(prompt);
+
+  const d20 = parseInt(d20Text, 10);
+  const d20Valid = !isNaN(d20) && d20 >= 1 && d20 <= 20;
+  const total = d20Valid ? d20 + modifier : null;
 
   const mutation = useMutation({
-    mutationFn: (initiative: number) =>
-      encounters.setInitiative(campaignId, encounterId, combatantId, initiative),
+    mutationFn: () =>
+      encounters.setInitiative(campaignId, encounterId, combatantId, {
+        d20,
+        modifier,
+      }),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
@@ -41,44 +57,71 @@ export function InitiativeEntry({ prompt, campaignId }: InitiativeEntryProps) {
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const parsed = parseInt(value, 10);
-    if (isNaN(parsed)) return;
-    mutation.mutate(parsed);
+    if (!d20Valid) return;
+    mutation.mutate();
   }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
-      <div className="space-y-1">
+      <div className="flex items-center justify-center pb-2">
+        <DieIcon dice="1d20" size={72} />
+      </div>
+
+      <div className="space-y-2">
         <label className="text-sm font-medium text-foreground">
-          Initiative Total
+          Number shown on your d20
         </label>
-        {modifier && (
-          <p className="text-xs text-muted-foreground">
-            Your modifier is{' '}
-            <span className="font-semibold text-sky-400">{modifier}</span>. Enter
-            your d20 roll plus modifier.
-          </p>
-        )}
         <Input
           type="number"
+          min={1}
+          max={20}
           placeholder="e.g. 14"
-          value={value}
-          onChange={(e) => setValue(e.target.value)}
-          className="text-center text-xl font-bold h-12"
+          value={d20Text}
+          onChange={(e) => setD20Text(e.target.value)}
+          className="text-center text-2xl font-bold h-14"
           autoFocus
+          inputMode="numeric"
         />
+        <p className="text-xs text-muted-foreground text-center">
+          Enter 1–20 — the app adds your bonus for you.
+        </p>
+      </div>
+
+      <div className="rounded-lg border border-border/70 bg-muted/40 px-4 py-3 text-sm">
+        <div className="flex items-center justify-between">
+          <span className="text-muted-foreground">d20 roll</span>
+          <span className="font-mono tabular-nums">{d20Valid ? d20 : '—'}</span>
+        </div>
+        <div className="flex items-center justify-between">
+          <span className="text-muted-foreground">Your bonus</span>
+          <span className="font-mono tabular-nums text-sky-400">
+            {formatModifier(modifier)}
+          </span>
+        </div>
+        <div className="mt-2 flex items-center justify-between border-t border-border/60 pt-2">
+          <span className="font-medium">Initiative total</span>
+          <span className="font-mono tabular-nums text-xl font-semibold">
+            {total !== null ? total : '—'}
+          </span>
+        </div>
       </div>
 
       {mutation.isError && (
-        <p className="text-xs text-red-400">Failed to set initiative. Try again.</p>
+        <p className="text-xs text-red-400">
+          Failed to set initiative. Try again.
+        </p>
       )}
 
       <Button
         type="submit"
         className="w-full"
-        disabled={!value || mutation.isPending}
+        disabled={!d20Valid || mutation.isPending}
       >
-        {mutation.isPending ? 'Setting…' : 'Confirm Initiative'}
+        {mutation.isPending
+          ? 'Submitting…'
+          : total !== null
+          ? `Submit initiative (${total})`
+          : 'Submit initiative'}
       </Button>
     </form>
   );

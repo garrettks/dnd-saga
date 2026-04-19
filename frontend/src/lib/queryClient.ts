@@ -81,11 +81,41 @@ export const queryKeys = {
       ['factions', campaignId, factionId] as const,
   },
 
-  scribe: {
-    session: (campaignId: string, sessionId: string) =>
-      ['scribe', campaignId, sessionId] as const,
-    pending: (campaignId: string) => ['scribe', campaignId, 'pending'] as const,
-    mine: (campaignId: string) => ['scribe', campaignId, 'mine'] as const,
+  enemies: {
+    all: (campaignId: string) => ['enemies', campaignId] as const,
+    list: (campaignId: string) => ['enemies', campaignId, 'list'] as const,
+  },
+
+  timeline: {
+    all: (campaignId: string) => ['timeline', campaignId] as const,
+    list: (campaignId: string) => ['timeline', campaignId, 'list'] as const,
+  },
+
+  locationDetails: {
+    all: (campaignId: string) => ['locationDetails', campaignId] as const,
+    list: (campaignId: string, locationId: string) =>
+      ['locationDetails', campaignId, locationId, 'list'] as const,
+  },
+
+  interactionScenes: {
+    all: (campaignId: string) => ['interactionScenes', campaignId] as const,
+    list: (campaignId: string) => ['interactionScenes', campaignId, 'list'] as const,
+  },
+
+  skillCheckRequests: {
+    all: (campaignId: string) => ['skillCheckRequests', campaignId] as const,
+    list: (campaignId: string, status?: string) =>
+      ['skillCheckRequests', campaignId, 'list', status ?? 'all'] as const,
+  },
+
+  dmAi: {
+    all: (campaignId: string) => ['dmAi', campaignId] as const,
+    draft: (campaignId: string, draftId: string | null) =>
+      ['dmAi', campaignId, 'draft', draftId ?? 'current'] as const,
+  },
+
+  party: {
+    passives: (campaignId: string) => ['party', campaignId, 'passives'] as const,
   },
 
   alerts: {
@@ -94,6 +124,7 @@ export const queryKeys = {
 
   rules: {
     search: (q: string) => ['rules', 'search', q] as const,
+    monstersSearch: (q: string) => ['rules', 'search', 'monsters', q] as const,
     spells: (params?: Record<string, string>) => ['rules', 'spells', params] as const,
     spell: (slug: string) => ['rules', 'spells', slug] as const,
     conditions: () => ['rules', 'conditions'] as const,

@@ -6,6 +6,34 @@ import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
+import { indexFaction, removeFaction } from '../services/campaignEmbeddingWrites';
+import { emitTimelineEvent } from '../services/timeline';
+
+async function reindexFaction(campaignId: string, factionId: string): Promise<void> {
+  const { rows: [f] } = await query<{
+    factionId: string;
+    name: string;
+    description: string | null;
+    standingValue: number;
+    standingLabel: string | null;
+  }>(
+    `SELECT id AS "factionId", name, description,
+            standing_value AS "standingValue",
+            standing_label AS "standingLabel"
+       FROM factions WHERE id = $1 AND campaign_id = $2`,
+    [factionId, campaignId]
+  );
+  if (f) {
+    indexFaction({
+      campaignId,
+      factionId: f.factionId,
+      name: f.name,
+      description: f.description,
+      standingLabel: f.standingLabel,
+      standingValue: f.standingValue,
+    });
+  }
+}
 
 const router = Router({ mergeParams: true });
 
@@ -44,11 +72,24 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
 
   const body = FactionSchema.parse(req.body);
   const value = body.standingValue ?? 0;
-  const { rows: [faction] } = await query(
+  const { rows: [faction] } = await query<{
+    factionId: string;
+    name: string;
+    standingValue: number;
+    standingLabel: string;
+  }>(
     `INSERT INTO factions (campaign_id, name, description, standing_value, standing_label)
      VALUES ($1,$2,$3,$4,$5) RETURNING id AS "factionId", name, standing_value AS "standingValue", standing_label AS "standingLabel"`,
     [campaignId, body.name, body.description ?? null, value, standingLabel(value)]
   );
+  indexFaction({
+    campaignId,
+    factionId: faction.factionId,
+    name: faction.name,
+    description: body.description ?? null,
+    standingLabel: faction.standingLabel,
+    standingValue: faction.standingValue,
+  });
   res.status(201).json(faction);
 });
 
@@ -101,6 +142,8 @@ router.patch('/:factionId', requireAuth, async (req: AuthRequest, res: Response)
   );
   if (!faction) throw new AppError(404, 'Faction not found');
 
+  await reindexFaction(campaignId, factionId);
+
   await publish(campaignId, 'world.faction_updated', { factionId, ...body });
   res.json(faction);
 });
@@ -126,8 +169,27 @@ router.patch('/:factionId/standing', requireAuth, async (req: AuthRequest, res: 
   );
   if (!faction) throw new AppError(404, 'Faction not found');
 
+  await reindexFaction(campaignId, factionId);
+
   await publish(campaignId, 'world.faction_standing_updated', {
     factionId, standingValue, standingLabel: label,
+  });
+
+  // Standings drive interaction outcomes for the entire party — always public.
+  const { rows: [meta] } = await query<{ name: string }>(
+    `SELECT name FROM factions WHERE id = $1`,
+    [factionId]
+  );
+  await emitTimelineEvent({
+    campaignId,
+    category: 'interaction',
+    eventType: 'faction_changed',
+    actor: { userId: req.user!.userId },
+    visibility: 'public',
+    originatedVia: 'dm_direct',
+    summary: `${meta?.name ?? 'Faction'} standing updated to ${label} (${standingValue}).`,
+    data: { factionId, standingValue, standingLabel: label },
+    refs: [{ entityType: 'faction', entityId: factionId, label: meta?.name }],
   });
 
   res.json(faction);
@@ -138,6 +200,7 @@ router.delete('/:factionId', requireAuth, async (req: AuthRequest, res: Response
   const { campaignId, factionId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
   await query(`DELETE FROM factions WHERE id = $1 AND campaign_id = $2`, [factionId, campaignId]);
+  removeFaction(factionId);
   res.status(204).send();
 });
 

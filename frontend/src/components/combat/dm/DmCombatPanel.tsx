@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
@@ -8,9 +8,12 @@ import { useDndStore } from '@/store';
 import { TurnOrderList } from '@/components/combat/TurnOrderList';
 import { DmCombatantRow } from './DmCombatantRow';
 import { EndEncounterButton } from './EndEncounterButton';
+import { RollInitiativePanel } from './RollInitiativePanel';
+import { DmEnemyActionPanel } from './DmEnemyActionPanel';
+import { PlayerTurnActions } from '@/components/combat/PlayerTurnActions';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
-import { Swords, SkipForward } from 'lucide-react';
+import { Swords, SkipForward, PlayCircle } from 'lucide-react';
 import type { EncounterDetail } from '@/components/combat/CombatView';
 
 interface DmCombatPanelProps {
@@ -19,22 +22,9 @@ interface DmCombatPanelProps {
 }
 
 export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
-  const { currentTurnCombatantId, advanceTurn } = useDndStore();
-
-  // Per-combatant AC visibility overrides (local state only — no dedicated endpoint yet)
-  const [acVisibleOverrides, setAcVisibleOverrides] = useState<Record<string, boolean>>({});
-
-  function toggleAcVisible(combatantId: string) {
-    setAcVisibleOverrides((prev) => ({
-      ...prev,
-      [combatantId]: !prev[combatantId],
-    }));
-  }
-
-  function getAcVisible(combatantId: string, serverValue: boolean) {
-    if (combatantId in acVisibleOverrides) return acVisibleOverrides[combatantId];
-    return serverValue;
-  }
+  const advanceTurn = useDndStore((s) => s.advanceTurn);
+  const currentUserId = useDndStore((s) => s.currentUser?.userId ?? null);
+  const [pcActionSheetOpen, setPcActionSheetOpen] = useState(false);
 
   // Load encounter data
   const { data: encounter, isLoading, isError } = useQuery<EncounterDetail>({
@@ -43,19 +33,23 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
     refetchInterval: 5_000,
   });
 
-  // Keep Zustand turn state in sync with server
+  // Keep Zustand turn state in sync with server. Runs in an effect so we
+  // don't write to the store during render (which triggers React's warning
+  // about updating other subscribed components mid-render, e.g. TopModeBanner).
   const serverTurnId = encounter?.currentTurnCombatantId;
   const serverRound = encounter?.currentRound;
   const storeTurnId = useDndStore((s) => s.currentTurnCombatantId);
   const storeRound = useDndStore((s) => s.currentRound);
 
-  if (
-    serverTurnId &&
-    serverRound !== undefined &&
-    (serverTurnId !== storeTurnId || serverRound !== storeRound)
-  ) {
-    advanceTurn(serverTurnId, serverRound);
-  }
+  useEffect(() => {
+    if (
+      serverTurnId &&
+      serverRound !== undefined &&
+      (serverTurnId !== storeTurnId || serverRound !== storeRound)
+    ) {
+      advanceTurn(serverTurnId, serverRound);
+    }
+  }, [serverTurnId, serverRound, storeTurnId, storeRound, advanceTurn]);
 
   // Next turn mutation
   const nextTurnMutation = useMutation({
@@ -65,6 +59,16 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
       if (result.currentTurnCombatantId && result.currentRound !== undefined) {
         advanceTurn(result.currentTurnCombatantId, result.currentRound);
       }
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+      });
+    },
+  });
+
+  const acVisibilityMutation = useMutation({
+    mutationFn: (args: { combatantId: string; acVisible: boolean }) =>
+      encounters.setAcVisibility(campaignId, encounterId, args.combatantId, args.acVisible),
+    onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
@@ -93,11 +97,30 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
     );
   }
 
-  const enemies = encounter.combatants.filter((c) => c.type === 'enemy');
+  const phase = encounter.phase ?? 'active';
+  const isRolling = phase === 'rolling_initiative';
+  const combatantRows = encounter.combatants.filter((c) => c.type === 'enemy' || c.type === 'player_character' || c.type === 'npc');
+  const players = encounter.combatants
+    .filter((combatant) => combatant.type !== 'enemy' && combatant.userId)
+    .map((combatant) => ({
+      userId: combatant.userId as string,
+      name: combatant.name,
+    }));
   const activeCombatant = encounter.combatants.find(
-    (c) => c.combatantId === currentTurnCombatantId
+    (c) => c.combatantId === encounter.currentTurnCombatantId
   );
-  const isEnemyTurn = activeCombatant?.type === 'enemy';
+  const isEnemyTurn =
+    phase === 'active' &&
+    (activeCombatant?.type === 'enemy' || activeCombatant?.type === 'npc');
+  // In a solo-DM scenario the DM also owns some player characters. When
+  // one of those PCs is the active combatant we surface the same action
+  // UI that a normal player would see so the DM can actually take their
+  // turn without leaving this panel.
+  const isOwnedPcTurn =
+    phase === 'active' &&
+    activeCombatant?.type === 'player_character' &&
+    !!currentUserId &&
+    activeCombatant?.userId === currentUserId;
 
   return (
     <div className="flex flex-col gap-4 p-4 pb-24">
@@ -119,50 +142,118 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
         </div>
       </div>
 
-      {/* Shared turn order (Phase 7 component) */}
-      <section>
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
-          Turn Order
-        </p>
-        <TurnOrderList
+      {isRolling && (
+        <RollInitiativePanel
           campaignId={campaignId}
           encounterId={encounterId}
-          combatants={encounter.combatants}
+          encounter={encounter}
         />
-      </section>
+      )}
 
-      {/* End Turn button — only shown when it's an enemy's turn */}
-      {isEnemyTurn && (
+      {/* Shared turn order (hidden during rolling phase since initiative panel
+          already shows the equivalent roster). */}
+      {!isRolling && (
+        <section>
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+            Turn Order
+          </p>
+          <TurnOrderList
+            campaignId={campaignId}
+            encounterId={encounterId}
+            combatants={encounter.combatants}
+          />
+        </section>
+      )}
+
+      {/* Active enemy/NPC turn: DM-facing action panel (attack, end turn…) */}
+      {isEnemyTurn && activeCombatant && (
+        <DmEnemyActionPanel
+          campaignId={campaignId}
+          encounterId={encounterId}
+          combatant={activeCombatant}
+          combatants={encounter.combatants}
+          onEndTurn={() => nextTurnMutation.mutate()}
+          endingTurn={nextTurnMutation.isPending}
+        />
+      )}
+
+      {/* DM-controlled PC turn: reuse the player-facing action UI so the
+          DM can roll attacks, cast spells, and use items without
+          switching views. */}
+      {isOwnedPcTurn && activeCombatant && (
+        <section className="rounded-xl border border-emerald-900/60 bg-emerald-950/20 p-3 space-y-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-300">
+              <PlayCircle size={16} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+                Your Turn
+              </p>
+              <p className="truncate text-sm font-semibold text-foreground">
+                {activeCombatant.name}
+              </p>
+              {activeCombatant.hpCurrent !== null && activeCombatant.hpMax !== null && (
+                <p className="text-xs text-muted-foreground">
+                  HP {activeCombatant.hpCurrent}/{activeCombatant.hpMax}
+                  {activeCombatant.hpTemp > 0 ? ` (+${activeCombatant.hpTemp} temp)` : ''}
+                </p>
+              )}
+            </div>
+          </div>
+          <Button
+            className="w-full bg-emerald-600 text-white hover:bg-emerald-500"
+            onClick={() => setPcActionSheetOpen(true)}
+          >
+            Take Action…
+          </Button>
+          <PlayerTurnActions
+            campaignId={campaignId}
+            encounterId={encounterId}
+            combatant={activeCombatant}
+            combatants={encounter.combatants}
+            open={pcActionSheetOpen}
+            onOpenChange={setPcActionSheetOpen}
+          />
+        </section>
+      )}
+
+      {/* Fallback End Turn button if the action panel is collapsed */}
+      {isEnemyTurn && !activeCombatant && (
         <Button
           className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
           onClick={() => nextTurnMutation.mutate()}
           disabled={nextTurnMutation.isPending}
         >
           <SkipForward size={14} className="mr-1.5" />
-          {nextTurnMutation.isPending
-            ? 'Advancing…'
-            : `End ${activeCombatant?.name ?? 'Enemy'}'s Turn`}
+          {nextTurnMutation.isPending ? 'Advancing…' : 'End Turn'}
         </Button>
       )}
       {nextTurnMutation.isError && (
         <p className="text-xs text-red-400 text-center">Failed to advance turn.</p>
       )}
 
-      {/* DM-only enemy controls */}
-      {enemies.length > 0 && (
+      {/* DM combatant controls — hidden during rolling phase */}
+      {!isRolling && combatantRows.length > 0 && (
         <section>
           <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
-            Enemy Controls
+            Combatant Controls
           </p>
           <div className="space-y-2">
-            {enemies.map((combatant) => (
+            {combatantRows.map((combatant) => (
               <DmCombatantRow
                 key={combatant.combatantId}
                 combatant={combatant}
                 campaignId={campaignId}
                 encounterId={encounterId}
-                acVisible={getAcVisible(combatant.combatantId, combatant.acVisible)}
-                onToggleAcVisible={toggleAcVisible}
+                players={players}
+                acVisible={combatant.acVisible}
+                onToggleAcVisible={(combatantId) =>
+                  acVisibilityMutation.mutate({
+                    combatantId,
+                    acVisible: !combatant.acVisible,
+                  })
+                }
               />
             ))}
           </div>

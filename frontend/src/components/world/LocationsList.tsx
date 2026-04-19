@@ -1,32 +1,20 @@
 'use client';
 
 import { useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { locations } from '@/lib/api';
 import type { Location } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from '@/components/ui/dialog';
-import { Input } from '@/components/ui/input';
 import { EntityDrawer } from '@/components/timeline/EntityDrawer';
+import { LocationEditor } from '@/components/world/LocationEditor';
 import { MapPin, Plus } from 'lucide-react';
 
 interface Props {
   campaignId: string;
   isDM: boolean;
-}
-
-interface AddLocationForm {
-  name: string;
-  parentLocationId: string;
 }
 
 function LocationRow({
@@ -70,7 +58,6 @@ function buildTree(list: Location[]): { location: Location; depth: number }[] {
 
   addChildren(null, 0);
 
-  // Append any nodes not reachable from root (orphaned parents)
   const seen = new Set(result.map((r) => r.location.locationId));
   for (const loc of list) {
     if (!seen.has(loc.locationId)) {
@@ -82,32 +69,13 @@ function buildTree(list: Location[]): { location: Location; depth: number }[] {
 }
 
 export function LocationsList({ campaignId, isDM }: Props) {
-  const queryClient = useQueryClient();
   const [drawerLocId, setDrawerLocId] = useState<string | null>(null);
-  const [showAddDialog, setShowAddDialog] = useState(false);
-  const [form, setForm] = useState<AddLocationForm>({ name: '', parentLocationId: '' });
-  const [submitting, setSubmitting] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
 
   const { data: locationList, isLoading, isError } = useQuery({
     queryKey: queryKeys.locations.list(campaignId),
     queryFn: () => locations.list(campaignId),
   });
-
-  async function handleAddLocation() {
-    if (!form.name.trim()) return;
-    setSubmitting(true);
-    try {
-      await locations.create(campaignId, {
-        name: form.name.trim(),
-        parentLocationId: form.parentLocationId || null,
-      });
-      await queryClient.invalidateQueries({ queryKey: queryKeys.locations.list(campaignId) });
-      setShowAddDialog(false);
-      setForm({ name: '', parentLocationId: '' });
-    } finally {
-      setSubmitting(false);
-    }
-  }
 
   if (isLoading) {
     return (
@@ -132,7 +100,7 @@ export function LocationsList({ campaignId, isDM }: Props) {
           {(locationList ?? []).length} locations
         </p>
         {isDM && (
-          <Button size="sm" variant="outline" onClick={() => setShowAddDialog(true)}>
+          <Button size="sm" variant="outline" onClick={() => setEditorOpen(true)}>
             <Plus className="h-4 w-4 mr-1" />
             Add Location
           </Button>
@@ -167,46 +135,13 @@ export function LocationsList({ campaignId, isDM }: Props) {
         />
       )}
 
-      <Dialog open={showAddDialog} onOpenChange={setShowAddDialog}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Add Location</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3">
-            <div>
-              <label className="text-sm font-medium mb-1 block">Name</label>
-              <Input
-                placeholder="Location name"
-                value={form.name}
-                onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
-              />
-            </div>
-            <div>
-              <label className="text-sm font-medium mb-1 block">Parent Location (optional)</label>
-              <select
-                value={form.parentLocationId}
-                onChange={(e) => setForm((f) => ({ ...f, parentLocationId: e.target.value }))}
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
-              >
-                <option value="">None</option>
-                {(locationList ?? []).map((loc) => (
-                  <option key={loc.locationId} value={loc.locationId}>
-                    {loc.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowAddDialog(false)}>
-              Cancel
-            </Button>
-            <Button onClick={handleAddLocation} disabled={submitting || !form.name.trim()}>
-              {submitting ? 'Adding…' : 'Add Location'}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {isDM && (
+        <LocationEditor
+          campaignId={campaignId}
+          open={editorOpen}
+          onOpenChange={setEditorOpen}
+        />
+      )}
     </div>
   );
 }

@@ -7,15 +7,18 @@ import { queryClient, queryKeys } from '@/lib/queryClient';
 import { HpBar } from '@/components/combat/HpBar';
 import { ConditionIcons } from '@/components/combat/ConditionIcons';
 import { ConditionPicker } from './ConditionPicker';
+import { EditCombatantStatsDialog } from './EditCombatantStatsDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Shield, Eye, EyeOff, X, Plus, Zap } from 'lucide-react';
+import { Input } from '@/components/ui/input';
+import { Shield, Eye, EyeOff, X, Plus, Zap, Sliders } from 'lucide-react';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
 
 interface DmCombatantRowProps {
   combatant: EncounterCombatant;
   campaignId: string;
   encounterId: string;
+  players: Array<{ userId: string; name: string }>;
   acVisible: boolean;
   onToggleAcVisible: (combatantId: string) => void;
 }
@@ -24,10 +27,15 @@ export function DmCombatantRow({
   combatant,
   campaignId,
   encounterId,
+  players,
   acVisible,
   onToggleAcVisible,
 }: DmCombatantRowProps) {
   const [conditionPickerOpen, setConditionPickerOpen] = useState(false);
+  const [editStatsOpen, setEditStatsOpen] = useState(false);
+  const [showRevealPanel, setShowRevealPanel] = useState(false);
+  const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
+  const [dcInput, setDcInput] = useState<string>(String(combatant.perceptionDc ?? 12));
 
   // HP editing state
   const [editingHp, setEditingHp] = useState(false);
@@ -51,7 +59,7 @@ export function DmCombatantRow({
 
   const setInitiativeMutation = useMutation({
     mutationFn: (initiative: number) =>
-      encounters.setInitiative(campaignId, encounterId, combatant.combatantId, initiative),
+      encounters.setInitiative(campaignId, encounterId, combatant.combatantId, { initiative }),
     onSuccess: () => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
@@ -63,6 +71,18 @@ export function DmCombatantRow({
     mutationFn: () =>
       encounters.removeCombatant(campaignId, encounterId, combatant.combatantId),
     onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+      });
+    },
+  });
+
+  const perceptionPromptMutation = useMutation({
+    mutationFn: (args: { userIds: string[]; dc?: number }) =>
+      encounters.perceptionPrompt(campaignId, encounterId, combatant.combatantId, args),
+    onSuccess: () => {
+      setShowRevealPanel(false);
+      setSelectedUserIds([]);
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
@@ -117,6 +137,32 @@ export function DmCombatantRow({
       : 0;
   const [legendaryResistancesUsed, setLegendaryResistancesUsed] = useState(0);
   const lrRemaining = Math.max(0, legendaryResistanceMax - legendaryResistancesUsed);
+  const profile = combatant.profile && typeof combatant.profile === 'object'
+    ? (combatant.profile as Record<string, unknown>)
+    : {};
+  const passivePerception = typeof profile.passivePerception === 'number' ? profile.passivePerception : null;
+  const passiveInsight = typeof profile.passiveInsight === 'number' ? profile.passiveInsight : null;
+  const passiveInvestigation = typeof profile.passiveInvestigation === 'number' ? profile.passiveInvestigation : null;
+  const senses = profile.senses && typeof profile.senses === 'object' ? profile.senses as Record<string, number> : {};
+  const spellcasting = Array.isArray(profile.spellcasting)
+    ? profile.spellcasting as Array<{ className?: string; saveDc?: number; attackBonus?: number }>
+    : [];
+  const revealedCount = Array.isArray(combatant.revealedToUserIds) ? combatant.revealedToUserIds.length : 0;
+
+  function togglePlayer(userId: string) {
+    setSelectedUserIds((prev) =>
+      prev.includes(userId) ? prev.filter((id) => id !== userId) : [...prev, userId]
+    );
+  }
+
+  function sendPerceptionPrompt() {
+    if (selectedUserIds.length === 0) return;
+    const parsedDc = parseInt(dcInput, 10);
+    perceptionPromptMutation.mutate({
+      userIds: selectedUserIds,
+      dc: Number.isNaN(parsedDc) ? undefined : parsedDc,
+    });
+  }
 
   return (
     <div
@@ -135,7 +181,9 @@ export function DmCombatantRow({
           >
             {combatant.name}
           </p>
-          <span className="text-xs text-red-400">Enemy</span>
+          <span className="text-xs text-zinc-400">
+            {combatant.type === 'enemy' ? 'Enemy' : combatant.type === 'player_character' ? 'Player Character' : 'NPC'}
+          </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -167,12 +215,16 @@ export function DmCombatantRow({
 
           {/* AC badge with visibility toggle */}
           <div className="flex items-center gap-0.5">
-            <div className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700">
+            <button
+              title="Edit full stats"
+              onClick={() => setEditStatsOpen(true)}
+              className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 hover:border-amber-500 transition-colors"
+            >
               <Shield size={12} className={acVisible ? 'text-sky-400' : 'text-zinc-600'} />
               <span className={`text-xs font-medium ${acVisible ? 'text-sky-400' : 'text-zinc-600'}`}>
                 {combatant.ac ?? '—'}
               </span>
-            </div>
+            </button>
             <button
               title={acVisible ? 'Hide AC from players' : 'Show AC to players'}
               onClick={() => onToggleAcVisible(combatant.combatantId)}
@@ -181,6 +233,15 @@ export function DmCombatantRow({
               {acVisible ? <Eye size={12} /> : <EyeOff size={12} />}
             </button>
           </div>
+
+          {/* Edit full stats */}
+          <button
+            title="Edit full stats"
+            onClick={() => setEditStatsOpen(true)}
+            className="p-0.5 rounded hover:bg-zinc-800 text-zinc-500 hover:text-amber-400 transition-colors"
+          >
+            <Sliders size={14} />
+          </button>
 
           {/* Remove button */}
           <button
@@ -252,6 +313,108 @@ export function DmCombatantRow({
         </Button>
       </div>
 
+      {(passivePerception != null || passiveInsight != null || passiveInvestigation != null || Object.keys(senses).length > 0) && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900/60 p-2 text-xs text-zinc-300 space-y-1">
+          <p>
+            Passive:
+            {' '}
+            {[
+              passivePerception != null ? `Perception ${passivePerception}` : null,
+              passiveInsight != null ? `Insight ${passiveInsight}` : null,
+              passiveInvestigation != null ? `Investigation ${passiveInvestigation}` : null,
+            ].filter(Boolean).join(' · ')}
+          </p>
+          {Object.entries(senses).filter(([, value]) => typeof value === 'number' && value > 0).length > 0 && (
+            <p>
+              Senses:
+              {' '}
+              {Object.entries(senses)
+                .filter(([, value]) => typeof value === 'number' && value > 0)
+                .map(([name, value]) => `${name} ${value}ft`)
+                .join(', ')}
+            </p>
+          )}
+        </div>
+      )}
+
+      {spellcasting.length > 0 && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900/60 p-2 text-xs text-zinc-300 space-y-1">
+          <p className="font-medium text-zinc-200">Spell Save DC / Attack</p>
+          {spellcasting.map((entry, idx) => (
+            <p key={`${entry.className ?? 'caster'}-${idx}`}>
+              {(entry.className ?? 'Caster')}:
+              {' '}
+              DC {entry.saveDc ?? '—'}
+              {' · '}
+              +{entry.attackBonus ?? '—'}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {/* Perception reveal controls */}
+      {combatant.type === 'enemy' && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900/60 p-2 space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-medium text-zinc-300">Perception Reveal</span>
+          {revealedCount > 0 && (
+            <Badge className="bg-emerald-900/50 text-emerald-300 border-emerald-700 text-[10px] px-1.5 py-0">
+              revealed to {revealedCount}
+            </Badge>
+          )}
+        </div>
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-full h-7 text-xs"
+          onClick={() => setShowRevealPanel((prev) => !prev)}
+        >
+          {showRevealPanel ? 'Close Prompt Setup' : 'Send Perception Check'}
+        </Button>
+        {showRevealPanel && (
+          <div className="space-y-2 rounded-md border border-zinc-700 p-2">
+            <div>
+              <p className="text-[11px] text-muted-foreground mb-1">Players</p>
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {players.map((player) => (
+                  <label key={player.userId} className="flex items-center gap-2 text-xs text-foreground">
+                    <input
+                      type="checkbox"
+                      checked={selectedUserIds.includes(player.userId)}
+                      onChange={() => togglePlayer(player.userId)}
+                    />
+                    <span>{player.name}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div>
+              <p className="text-[11px] text-muted-foreground mb-1">DC</p>
+              <Input
+                type="number"
+                min={1}
+                max={40}
+                value={dcInput}
+                onChange={(e) => setDcInput(e.target.value)}
+                className="h-7 text-xs"
+              />
+            </div>
+            <Button
+              size="sm"
+              className="w-full h-7 text-xs"
+              onClick={sendPerceptionPrompt}
+              disabled={selectedUserIds.length === 0 || perceptionPromptMutation.isPending}
+            >
+              {perceptionPromptMutation.isPending ? 'Sending…' : 'Send Prompt'}
+            </Button>
+            {perceptionPromptMutation.isError && (
+              <p className="text-xs text-red-400">Failed to send prompt.</p>
+            )}
+          </div>
+        )}
+        </div>
+      )}
+
       {/* Legendary Resistance counter */}
       {legendaryResistanceMax > 0 && (
         <div className="flex items-center gap-2">
@@ -302,6 +465,13 @@ export function DmCombatantRow({
         </div>
       )}
 
+      <details className="rounded-md border border-zinc-700 bg-zinc-950/60 p-2">
+        <summary className="cursor-pointer text-xs text-zinc-300">Profile</summary>
+        <pre className="mt-2 text-[11px] text-zinc-300 whitespace-pre-wrap break-words">
+          {JSON.stringify(profile, null, 2)}
+        </pre>
+      </details>
+
       {removeCombatantMutation.isError && (
         <p className="text-xs text-red-400">Failed to remove combatant.</p>
       )}
@@ -313,6 +483,14 @@ export function DmCombatantRow({
         encounterId={encounterId}
         combatantId={combatant.combatantId}
         activeConditions={combatant.conditions}
+      />
+
+      <EditCombatantStatsDialog
+        open={editStatsOpen}
+        onOpenChange={setEditStatsOpen}
+        campaignId={campaignId}
+        encounterId={encounterId}
+        combatant={combatant}
       />
     </div>
   );

@@ -70,6 +70,8 @@ export function StartEncounterDialog({
         damageImmunities: e.damageImmunities,
         damageVulnerabilities: e.damageVulnerabilities,
         legendaryResistance: e.legendaryResistance,
+        profile: e.profile ?? {},
+        perceptionDc: e.perceptionDc ?? null,
       }));
       return encounters.create(campaignId, {
         name: resolvedName(),
@@ -185,7 +187,7 @@ export function StartEncounterDialog({
         )}
 
         {step === 'enemies' && (
-          <EnemySetupStep enemies={enemies} onChange={setEnemies} />
+          <EnemySetupStep campaignId={campaignId} enemies={enemies} onChange={setEnemies} />
         )}
 
         {createMutation.isError && (

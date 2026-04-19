@@ -13,14 +13,28 @@ import 'dotenv/config';
 import { Pool } from 'pg';
 import { createEmbeddingProvider } from '../src/services/embedding';
 
-const DND_API = 'https://dnd5eapi.co/api/2024';
+const DND_API = 'https://www.dnd5eapi.co/api/2014';
 
 const ENTITY_TYPES: Array<{ path: string; type: string }> = [
-  { path: '/spells',     type: 'spell' },
-  { path: '/conditions', type: 'condition' },
-  { path: '/feats',      type: 'feat' },
-  { path: '/equipment',  type: 'equipment' },
-  { path: '/classes',    type: 'class' },
+  { path: '/spells',            type: 'spell' },
+  { path: '/conditions',        type: 'condition' },
+  { path: '/feats',             type: 'feat' },
+  { path: '/equipment',         type: 'equipment' },
+  { path: '/magic-items',       type: 'magic-item' },
+  { path: '/classes',           type: 'class' },
+  { path: '/subclasses',        type: 'subclass' },
+  { path: '/races',             type: 'race' },
+  { path: '/subraces',          type: 'subrace' },
+  { path: '/backgrounds',       type: 'background' },
+  { path: '/monsters',          type: 'monster' },
+  { path: '/features',          type: 'feature' },
+  { path: '/traits',            type: 'trait' },
+  { path: '/skills',            type: 'skill' },
+  { path: '/rules',             type: 'rule' },
+  { path: '/rule-sections',     type: 'rule-section' },
+  { path: '/weapon-properties', type: 'weapon-property' },
+  { path: '/damage-types',      type: 'damage-type' },
+  { path: '/languages',         type: 'language' },
 ];
 
 const db = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -38,6 +52,10 @@ interface ApiDetail {
   [key: string]: unknown;
 }
 
+// mxbai-embed-large has a 512-token context window. BERT-based tokenizers split
+// dice notation, numbers, and punctuation aggressively, so ~800 chars is a safe limit.
+const MAX_CONTENT_CHARS = 800;
+
 function buildContent(type: string, detail: ApiDetail): string {
   // Flatten the detail object into a readable string for embedding
   const lines: string[] = [`${type.toUpperCase()}: ${detail.name}`];
@@ -52,7 +70,8 @@ function buildContent(type: string, detail: ApiDetail): string {
     }
   }
 
-  return lines.join('\n');
+  const content = lines.join('\n');
+  return content.length > MAX_CONTENT_CHARS ? content.slice(0, MAX_CONTENT_CHARS) : content;
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -69,7 +88,7 @@ async function seedEntityType(path: string, type: string): Promise<void> {
   let done = 0;
   for (const item of list.results) {
     try {
-      const detail = await fetchJson<ApiDetail>(`https://dnd5eapi.co${item.url}`);
+      const detail = await fetchJson<ApiDetail>(`https://www.dnd5eapi.co${item.url}`);
       const content = buildContent(type, detail);
       const embedding = await embedder.embed(content);
 
