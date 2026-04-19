@@ -127,9 +127,12 @@ export function LocationsList({ campaignId, isDM }: Props) {
       {drawerLocId && (
         <EntityDrawer
           campaignId={campaignId}
-          entityType="location"
-          entityId={drawerLocId}
-          open={true}
+          root={
+            drawerLocId
+              ? { entityType: 'location', entityId: drawerLocId, label: null }
+              : null
+          }
+          open={!!drawerLocId}
           onClose={() => setDrawerLocId(null)}
           isDM={isDM}
         />

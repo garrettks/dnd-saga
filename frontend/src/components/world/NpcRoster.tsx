@@ -100,9 +100,12 @@ export function NpcRoster({ campaignId, isDM }: Props) {
       {drawerNpcId && (
         <EntityDrawer
           campaignId={campaignId}
-          entityType="npc"
-          entityId={drawerNpcId}
-          open={true}
+          root={
+            drawerNpcId
+              ? { entityType: 'npc', entityId: drawerNpcId, label: null }
+              : null
+          }
+          open={!!drawerNpcId}
           onClose={() => setDrawerNpcId(null)}
           isDM={isDM}
         />

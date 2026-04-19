@@ -10,6 +10,8 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { CharacterAdvisorPanel } from '@/components/character/CharacterAdvisorPanel';
+import { DmAiPanel } from '@/components/assistant/DmAiPanel';
+import { useDndStore } from '@/store';
 
 export interface AssistantFullscreenModalProps {
   open: boolean;
@@ -30,9 +32,15 @@ export function AssistantFullscreenModal({
 }: AssistantFullscreenModalProps) {
   const isDm = role === 'dm';
   const canOpenCharacterAdvisor = role === 'player' && !!characterId;
-  const title = isDm ? 'DM tools' : 'Character Assistant';
+  const activeSessionId = useDndStore((s) =>
+    s.activeCampaignId === campaignId ? s.activeSessionId : null
+  );
+  const activeSceneId = useDndStore((s) =>
+    s.activeCampaignId === campaignId ? s.activeSceneId : null
+  );
+  const title = isDm ? 'DM AI' : 'Character Assistant';
   const description = isDm
-    ? 'Campaign Q&A and narration will live here in an upcoming update.'
+    ? 'Ask (RAG) or Narrate with structured draft proposals — same tools as the gameplay screen.'
     : canOpenCharacterAdvisor
       ? `Rules help and personal sheet tweaks for ${characterName ?? 'your character'} — not shared world canon.`
       : 'Link a character to use the assistant.';
@@ -61,12 +69,14 @@ export function AssistantFullscreenModal({
           </div>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1">
+        <div className="min-h-0 flex-1 flex flex-col">
           {isDm ? (
-            <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-muted-foreground">
-              <p>DM Ask / Narrate is not wired in this build yet.</p>
-              <p className="text-xs">Use the campaign Timeline and gameplay screen in the next release.</p>
-            </div>
+            <DmAiPanel
+              className="flex-1 min-h-0 border-0 rounded-none"
+              campaignId={campaignId}
+              sessionId={activeSessionId}
+              sceneId={activeSceneId}
+            />
           ) : canOpenCharacterAdvisor ? (
             <CharacterAdvisorPanel
               campaignId={campaignId}

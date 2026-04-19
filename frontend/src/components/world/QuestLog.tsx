@@ -176,9 +176,12 @@ export function QuestLog({ campaignId, isDM }: Props) {
       {drawerQuestId && (
         <EntityDrawer
           campaignId={campaignId}
-          entityType="quest"
-          entityId={drawerQuestId}
-          open={true}
+          root={
+            drawerQuestId
+              ? { entityType: 'quest', entityId: drawerQuestId, label: null }
+              : null
+          }
+          open={!!drawerQuestId}
           onClose={() => setDrawerQuestId(null)}
           isDM={isDM}
         />

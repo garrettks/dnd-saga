@@ -103,6 +103,57 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+// GET /v1/campaigns/:campaignId/interaction-scenes/:sceneId
+router.get('/:sceneId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, sceneId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'any');
+
+  const { rows: [scene] } = await query<{
+    sceneId: string;
+    campaignId: string;
+    sessionId: string | null;
+    locationId: string | null;
+    name: string;
+    status: string;
+    startedAt: string;
+    endedAt: string | null;
+    finalSummary: string | null;
+  }>(
+    `SELECT id AS "sceneId",
+            campaign_id AS "campaignId",
+            session_id AS "sessionId",
+            location_id AS "locationId",
+            name, status,
+            started_at AS "startedAt",
+            ended_at AS "endedAt",
+            final_summary AS "finalSummary"
+       FROM interaction_scenes
+      WHERE id = $1 AND campaign_id = $2`,
+    [sceneId, campaignId]
+  );
+  if (!scene) throw new AppError(404, 'Scene not found');
+
+  const { rows: participants } = await query<{
+    participantType: 'character' | 'npc';
+    participantId: string;
+    name: string;
+  }>(
+    `SELECT p.participant_type AS "participantType",
+            p.participant_id AS "participantId",
+            COALESCE(c.name, n.name, '?') AS name
+       FROM interaction_scene_participants p
+       LEFT JOIN characters c
+         ON p.participant_type = 'character' AND c.id = p.participant_id
+       LEFT JOIN npcs n
+         ON p.participant_type = 'npc' AND n.id = p.participant_id
+      WHERE p.scene_id = $1
+      ORDER BY p.participant_type, name`,
+    [sceneId]
+  );
+
+  res.json({ scene, participants });
+});
+
 // POST /v1/campaigns/:campaignId/interaction-scenes/:sceneId/note
 router.post('/:sceneId/note', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, sceneId } = req.params;

@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
-import { query } from '../db/client';
+import { query, getClient } from '../db/client';
 import { assertRole } from './campaigns';
 import { createChatProvider } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
@@ -302,6 +302,63 @@ router.patch('/drafts/:draftId/proposals/:proposalId', requireAuth, async (req: 
     proposalId,
   });
   res.json(updated);
+});
+
+// PATCH /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/proposal-order
+router.patch('/drafts/:draftId/proposal-order', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const body = z.object({
+    proposalIds: z.array(z.string().uuid()).min(1),
+  }).parse(req.body ?? {});
+
+  const { rows: [draft] } = await query<{ id: string }>(
+    `SELECT d.id
+       FROM dm_narration_drafts d
+      WHERE d.id = $1 AND d.campaign_id = $2 AND d.dm_user_id = $3 AND d.status = 'open'`,
+    [draftId, campaignId, dmUserId]
+  );
+  if (!draft) throw new AppError(404, 'Open draft not found');
+
+  const { rows: existing } = await query<{ id: string }>(
+    `SELECT id FROM dm_draft_proposals WHERE draft_id = $1`,
+    [draftId]
+  );
+  const existingSet = new Set(existing.map((r) => r.id));
+  if (body.proposalIds.length !== existingSet.size) {
+    throw new AppError(400, 'proposalIds must list every proposal on the draft exactly once');
+  }
+  for (const id of body.proposalIds) {
+    if (!existingSet.has(id)) throw new AppError(400, 'Unknown proposal id in ordering');
+  }
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    let ord = 0;
+    for (const proposalId of body.proposalIds) {
+      await client.query(
+        `UPDATE dm_draft_proposals SET order_index = $1 WHERE id = $2 AND draft_id = $3`,
+        [ord++, proposalId, draftId]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  await publish(campaignId, 'dm_draft.proposal_updated', {
+    campaignId,
+    draftId,
+    proposalId: body.proposalIds[0] ?? '',
+  });
+
+  res.status(204).send();
 });
 
 // DELETE /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/proposals/:proposalId

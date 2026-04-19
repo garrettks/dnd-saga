@@ -90,6 +90,61 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   res.json(rows);
 });
 
+// GET /v1/campaigns/:campaignId/skill-check-requests/:requestId
+router.get('/:requestId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, requestId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'any');
+
+  const { rows: [row] } = await query<{
+    requestId: string;
+    sessionId: string | null;
+    requesterUserId: string;
+    targetKind: string;
+    targetId: string | null;
+    skill: string;
+    note: string | null;
+    status: string;
+    dc: number | null;
+    groupCheck: boolean;
+    createdAt: string;
+    resolvedAt: string | null;
+  }>(
+    `SELECT id AS "requestId",
+            session_id AS "sessionId",
+            requester_user_id AS "requesterUserId",
+            target_kind AS "targetKind",
+            target_id AS "targetId",
+            skill, note, status, dc,
+            group_check AS "groupCheck",
+            created_at AS "createdAt",
+            resolved_at AS "resolvedAt"
+       FROM skill_check_requests
+      WHERE id = $1 AND campaign_id = $2`,
+    [requestId, campaignId]
+  );
+  if (!row) throw new AppError(404, 'Skill check request not found');
+
+  const { rows: results } = await query<{
+    characterId: string;
+    characterName: string;
+    total: number;
+    d20: number;
+    passed: boolean;
+    submittedAt: string;
+  }>(
+    `SELECT r.character_id AS "characterId",
+            c.name AS "characterName",
+            r.total, r.d20, r.passed, r.submitted_at AS "submittedAt"
+       FROM skill_check_results r
+       JOIN characters c ON c.id = r.character_id
+      WHERE r.request_id = $1
+      ORDER BY c.name ASC`,
+    [requestId]
+  );
+
+  res.json({ request: row, results });
+});
+
 // PATCH /v1/campaigns/:campaignId/skill-check-requests/:requestId/run
 router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, requestId } = req.params;
@@ -98,6 +153,8 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
     dc: z.number().int().min(1).max(40),
     characterIds: z.array(z.string().uuid()).min(1),
     groupCheck: z.boolean().default(false),
+    /** When true, no dice prompts — results are written from passive Perception / Investigation / Insight only. */
+    resolveWithPassives: z.boolean().optional(),
   }).parse(req.body ?? {});
 
   const { rows: [request] } = await query<{
@@ -113,30 +170,76 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
   );
   if (!request) throw new AppError(404, 'Skill check request not found');
 
-  const { rows: targets } = await query<{ userId: string; characterId: string }>(
-    `SELECT owner_user_id AS "userId", id AS "characterId"
-       FROM characters
-      WHERE campaign_id = $1
-        AND id = ANY($2::uuid[])`,
+  const { rows: targets } = await query<{
+    userId: string;
+    characterId: string;
+    passivePerception: number;
+    passiveInvestigation: number;
+    passiveInsight: number;
+  }>(
+    `SELECT owner_user_id AS "userId",
+            c.id AS "characterId",
+            COALESCE((c.passive_overrides->>'perception')::int, c.passive_perception, 10) AS "passivePerception",
+            COALESCE((c.passive_overrides->>'investigation')::int, c.passive_investigation, 10) AS "passiveInvestigation",
+            COALESCE((c.passive_overrides->>'insight')::int, c.passive_insight, 10) AS "passiveInsight"
+       FROM characters c
+      WHERE c.campaign_id = $1
+        AND c.id = ANY($2::uuid[])`,
     [campaignId, body.characterIds]
   );
   if (targets.length === 0) throw new AppError(400, 'No valid target characters');
 
-  for (const target of targets) {
-    await publish(campaignId, 'dice.prompt', {
-      campaignId,
-      targetUserId: target.userId,
-      type: 'check',
-      label: `${request.skill} check`,
-      dice: '1d20',
-      advantage: 'none',
-      meta: {
+  const skillPassive = (skill: string, t: (typeof targets)[0]): number | null => {
+    if (skill === 'perception') return t.passivePerception;
+    if (skill === 'investigation') return t.passiveInvestigation;
+    if (skill === 'insight') return t.passiveInsight;
+    return null;
+  };
+
+  if (body.resolveWithPassives) {
+    const sk = request.skill;
+    if (!['perception', 'investigation', 'insight'].includes(sk)) {
+      throw new AppError(400, 'Passive resolution is only available for Perception, Investigation, or Insight');
+    }
+    for (const target of targets) {
+      const passive = skillPassive(sk, target);
+      if (passive == null) {
+        throw new AppError(400, 'Passive resolution is only available for Perception, Investigation, or Insight');
+      }
+      const passed = passive >= body.dc;
+      await query(
+        `INSERT INTO skill_check_results (request_id, character_id, total, d20, passed)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (request_id, character_id)
+           DO UPDATE SET total = EXCLUDED.total, d20 = EXCLUDED.d20, passed = EXCLUDED.passed, submitted_at = NOW()`,
+        [requestId, target.characterId, passive, 10, passed]
+      );
+      await publish(campaignId, 'skill_check.result_submitted', {
+        campaignId,
         requestId,
         characterId: target.characterId,
-        skill: request.skill,
-        dc: body.dc,
-      },
-    });
+        total: passive,
+        d20: 10,
+        passed,
+      });
+    }
+  } else {
+    for (const target of targets) {
+      await publish(campaignId, 'dice.prompt', {
+        campaignId,
+        targetUserId: target.userId,
+        type: 'check',
+        label: `${request.skill} check`,
+        dice: '1d20',
+        advantage: 'none',
+        meta: {
+          requestId,
+          characterId: target.characterId,
+          skill: request.skill,
+          dc: body.dc,
+        },
+      });
+    }
   }
 
   await publish(campaignId, 'skill_check.started', {

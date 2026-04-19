@@ -383,6 +383,19 @@ export const members = {
 };
 
 // ---- Characters -------------------------------------------------------------
+/** Persistent out-of-combat conditions (migration 028). */
+export interface CharacterConditionPersistent {
+  id: string;
+  characterId: string;
+  condition: string;
+  source: string | null;
+  notes: string | null;
+  expiresAt: string | null;
+  appliedAt: string;
+  appliedByUserId: string | null;
+  appliedViaEventId: string | null;
+}
+
 export interface CharacterDetail extends Character {
   subclass:          string | null;
   race:              string | null;
@@ -549,6 +562,10 @@ export const characters = {
     }),
   get: (campaignId: string, characterId: string) =>
     apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`),
+  getConditions: (campaignId: string, characterId: string) =>
+    apiFetch<CharacterConditionPersistent[]>(
+      `/campaigns/${campaignId}/characters/${characterId}/conditions`
+    ),
   update: (campaignId: string, characterId: string,
            data: { name?: string; level?: number; hpCurrent?: number; hpTemp?: number; hpMax?: number; ac?: number }) =>
     apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`, {
@@ -745,6 +762,20 @@ export interface SkillCheckRequestRow {
   resolvedAt: string | null;
 }
 
+export interface SkillCheckResultRow {
+  characterId: string;
+  characterName: string;
+  total: number;
+  d20: number;
+  passed: boolean;
+  submittedAt: string;
+}
+
+export interface SkillCheckRequestDetail {
+  request: SkillCheckRequestRow;
+  results: SkillCheckResultRow[];
+}
+
 export interface DmNarrationDraftRow {
   id: string;
   campaignId: string;
@@ -869,9 +900,19 @@ export const locationDetails = {
     ),
 };
 
+export interface InteractionSceneParticipantRow {
+  participantType: 'character' | 'npc';
+  participantId: string;
+  name: string;
+}
+
 export const interactionScenes = {
   list: (campaignId: string) =>
     apiFetch<InteractionSceneRow[]>(`/campaigns/${campaignId}/interaction-scenes`),
+  get: (campaignId: string, sceneId: string) =>
+    apiFetch<{ scene: InteractionSceneRow; participants: InteractionSceneParticipantRow[] }>(
+      `/campaigns/${campaignId}/interaction-scenes/${sceneId}`
+    ),
   create: (
     campaignId: string,
     data: {
@@ -914,6 +955,8 @@ export const skillCheckRequests = {
     const q = status ? `?status=${encodeURIComponent(status)}` : '';
     return apiFetch<SkillCheckRequestRow[]>(`/campaigns/${campaignId}/skill-check-requests${q}`);
   },
+  get: (campaignId: string, requestId: string) =>
+    apiFetch<SkillCheckRequestDetail>(`/campaigns/${campaignId}/skill-check-requests/${requestId}`),
   create: (
     campaignId: string,
     data: {
@@ -931,7 +974,13 @@ export const skillCheckRequests = {
   run: (
     campaignId: string,
     requestId: string,
-    data: { dc: number; characterIds: string[]; groupCheck?: boolean }
+    data: {
+      dc: number;
+      characterIds: string[];
+      groupCheck?: boolean;
+      /** Server resolves using passive scores — no dice prompts (Perception / Investigation / Insight only). */
+      resolveWithPassives?: boolean;
+    }
   ) =>
     apiFetch<{
       requestId: string;
@@ -1055,6 +1104,11 @@ export const dmAi = {
       `/campaigns/${campaignId}/dm-ai/drafts/${draftId}/apply`,
       { method: 'POST' }
     ),
+  reorderProposals: (campaignId: string, draftId: string, proposalIds: string[]) =>
+    apiFetch<void>(`/campaigns/${campaignId}/dm-ai/drafts/${draftId}/proposal-order`, {
+      method: 'PATCH',
+      body: JSON.stringify({ proposalIds }),
+    }),
 };
 
 // ---- Alerts -----------------------------------------------------------------
@@ -1120,6 +1174,11 @@ export const locations = {
     }),
   delete: (campaignId: string, locationId: string) =>
     apiFetch<void>(`/campaigns/${campaignId}/locations/${locationId}`, { method: 'DELETE' }),
+  setCurrent: (campaignId: string, locationId: string) =>
+    apiFetch<{ locationId: string; eventId: string }>(
+      `/campaigns/${campaignId}/locations/${locationId}/set-current`,
+      { method: 'POST' }
+    ),
 };
 
 // ---- Quests -----------------------------------------------------------------

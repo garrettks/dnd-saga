@@ -6,7 +6,7 @@ import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
 import { Button } from '@/components/ui/button';
 import { Compass, Swords, Moon } from 'lucide-react';
-import { campaigns } from '@/lib/api';
+import { campaigns, locations } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import { CombatView } from '@/components/combat/CombatView';
@@ -14,6 +14,12 @@ import { DmCombatPanel } from '@/components/combat/dm/DmCombatPanel';
 import { StartEncounterDialog } from '@/components/combat/dm/StartEncounterDialog';
 import { RestView } from '@/components/rest/RestView';
 import { DmPromptLauncher } from '@/components/campaign/DmPromptLauncher';
+import { LocationCard } from '@/components/campaign/LocationCard';
+import { LocationDetailsPanel } from '@/components/campaign/LocationDetailsPanel';
+import { PendingCheckRequestsCard } from '@/components/campaign/PendingCheckRequestsCard';
+import { ScenesPanel } from '@/components/campaign/ScenesPanel';
+import { DmAdjustPanel } from '@/components/campaign/DmAdjustPanel';
+import { DmAiPanel } from '@/components/assistant/DmAiPanel';
 import type { CampaignDetail } from '@/lib/api';
 
 export default function GameplayPage() {
@@ -21,6 +27,7 @@ export default function GameplayPage() {
   const campaignId = params.campaignId as string;
   const campaignMode = useDndStore((s) => s.campaignMode);
   const activeEncounterId = useDndStore((s) => s.activeEncounterId);
+  const activeSceneId = useDndStore((s) => s.activeSceneId);
   const [encounterDialogOpen, setEncounterDialogOpen] = useState(false);
 
   const { data: campaign } = useQuery<CampaignDetail>({
@@ -29,11 +36,18 @@ export default function GameplayPage() {
     enabled: !!campaignId,
   });
 
+  const { data: locList = [] } = useQuery({
+    queryKey: queryKeys.locations.list(campaignId),
+    queryFn: () => locations.list(campaignId),
+    enabled: !!campaignId && campaign?.role === 'dm',
+  });
+
   if (!campaign) return null;
 
   const isDm = campaign.role === 'dm';
   const hasActiveSession = campaign.activeSessionId !== null;
   const mode = campaignMode ?? campaign.currentMode;
+  const currentLocationId = locList.find((l) => l.isCurrentPartyLocation)?.locationId ?? null;
 
   if (mode === 'combat') {
     const encounterId = activeEncounterId ?? campaign.activeEncounterId;
@@ -61,7 +75,7 @@ export default function GameplayPage() {
   }
 
   return (
-    <main className="flex-1 flex flex-col p-4 space-y-4">
+    <main className="flex-1 flex flex-col p-4 space-y-4 max-w-6xl mx-auto w-full">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-muted-foreground">
           <Compass size={16} />
@@ -88,32 +102,58 @@ export default function GameplayPage() {
 
       {hasActiveSession && (
         <>
-          {isDm && (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="rounded-lg border border-border bg-card p-4 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Swords size={16} className="text-destructive" />
-                  <p className="text-sm font-semibold">Start an encounter</p>
+          {isDm ? (
+            <div className="grid gap-4 lg:grid-cols-2 lg:items-start">
+              <div className="space-y-4 min-w-0">
+                <LocationCard campaignId={campaignId} />
+                <LocationDetailsPanel
+                  campaignId={campaignId}
+                  sessionId={campaign.activeSessionId}
+                />
+                <PendingCheckRequestsCard
+                  campaignId={campaignId}
+                  sessionId={campaign.activeSessionId}
+                  currentLocationId={currentLocationId}
+                />
+                <ScenesPanel
+                  campaignId={campaignId}
+                  sessionId={campaign.activeSessionId}
+                  currentLocationId={currentLocationId}
+                />
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-lg border border-border bg-card p-4 space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Swords size={16} className="text-destructive" />
+                      <p className="text-sm font-semibold">Start an encounter</p>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Roll initiative and enter combat with the party.
+                    </p>
+                    <Button
+                      onClick={() => setEncounterDialogOpen(true)}
+                      className="w-full"
+                      size="sm"
+                    >
+                      Start Encounter
+                    </Button>
+                  </div>
+                  <DmPromptLauncher campaignId={campaignId} members={campaign.members} />
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  Roll initiative and enter combat with the party.
-                </p>
-                <Button
-                  onClick={() => setEncounterDialogOpen(true)}
-                  className="w-full"
-                  size="sm"
-                >
-                  Start Encounter
-                </Button>
+                <DmAdjustPanel campaignId={campaignId} />
               </div>
-              <DmPromptLauncher campaignId={campaignId} members={campaign.members} />
+              <DmAiPanel
+                className="min-h-[520px] lg:sticky lg:top-0"
+                campaignId={campaignId}
+                sessionId={campaign.activeSessionId}
+                sceneId={activeSceneId}
+              />
+            </div>
+          ) : (
+            <div className="rounded-lg border border-border bg-card p-6 text-center text-sm text-muted-foreground">
+              <p>Player gameplay tools ship in the next update.</p>
+              <p className="text-xs mt-2">Use the timeline and character sheet for now.</p>
             </div>
           )}
-
-          <div className="rounded-lg border border-border bg-card overflow-hidden flex-1 min-h-[240px] flex flex-col items-center justify-center px-6 py-10 text-center text-sm text-muted-foreground">
-            <p>Session storytelling tools are being rebuilt around the structured timeline.</p>
-            <p className="text-xs mt-2">The new DM gameplay layout arrives in a following update.</p>
-          </div>
         </>
       )}
 

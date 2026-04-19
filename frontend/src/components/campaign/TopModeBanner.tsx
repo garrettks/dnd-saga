@@ -1,10 +1,11 @@
 'use client';
 
+import { useEffect } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { ChevronLeft, Swords, Compass, Moon } from 'lucide-react';
-import { useMutation } from '@tanstack/react-query';
-import { campaigns } from '@/lib/api';
+import { ChevronLeft, Swords, Compass, Moon, MapPin, Drama } from 'lucide-react';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { campaigns, locations, interactionScenes } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import { Button } from '@/components/ui/button';
@@ -54,12 +55,47 @@ export function TopModeBanner({ campaign }: Props) {
   const campaignId = campaign.campaignId;
   const gameplayPath = `/campaigns/${campaignId}/gameplay`;
   const isOnGameplay = pathname === gameplayPath;
+  const currentUser = useDndStore((s) => s.currentUser);
+  const setActiveSceneId = useDndStore((s) => s.setActiveSceneId);
 
   const mode = campaign.currentMode;
   const meta = MODE_META[mode];
   const Icon = meta.icon;
 
   const currentRound = useDndStore((s) => s.currentRound);
+
+  const { data: locList = [] } = useQuery({
+    queryKey: queryKeys.locations.list(campaignId),
+    queryFn: () => locations.list(campaignId),
+    enabled: mode === 'adventuring',
+  });
+  const currentLocation = locList.find((l) => l.isCurrentPartyLocation) ?? null;
+
+  const { data: scenes = [] } = useQuery({
+    queryKey: queryKeys.interactionScenes.list(campaignId),
+    queryFn: () => interactionScenes.list(campaignId),
+    enabled: mode === 'adventuring',
+  });
+  const activeScene = scenes.find((s) => s.status === 'active') ?? null;
+
+  useEffect(() => {
+    setActiveSceneId(activeScene?.sceneId ?? null);
+  }, [activeScene?.sceneId, setActiveSceneId]);
+
+  const { data: activeSceneDetail } = useQuery({
+    queryKey: activeScene ? ['interactionScene', campaignId, activeScene.sceneId] : ['interactionScene', 'none'],
+    queryFn: () => interactionScenes.get(campaignId, activeScene!.sceneId),
+    enabled: !!activeScene,
+  });
+
+  const currentMember = campaign.members.find((m) => m.userId === currentUser?.userId);
+  const showScenePill =
+    !!activeScene &&
+    (campaign.role === 'dm' ||
+      (!!currentMember?.characterId &&
+        (activeSceneDetail?.participants ?? []).some(
+          (p) => p.participantType === 'character' && p.participantId === currentMember.characterId
+        )));
 
   const modeMutation = useMutation({
     mutationFn: (vars: { mode: 'adventuring' | 'rest'; restType?: 'short' | 'long' }) =>
@@ -129,6 +165,34 @@ export function TopModeBanner({ campaign }: Props) {
                   {campaign.name}
                 </p>
               </div>
+              {mode === 'adventuring' && currentLocation ? (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      router.push(gameplayPath);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full border border-border/80 bg-background/40 px-2 py-0.5 text-[11px] text-foreground hover:bg-accent/60"
+                  >
+                    <MapPin className="h-3 w-3 text-emerald-500" aria-hidden />
+                    <span className="truncate max-w-[200px]">{currentLocation.name}</span>
+                  </button>
+                  {showScenePill ? (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        router.push(gameplayPath);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-950/30 px-2 py-0.5 text-[11px] text-violet-100 hover:bg-violet-950/50"
+                    >
+                      <Drama className="h-3 w-3" aria-hidden />
+                      <span className="truncate max-w-[200px]">Scene: {activeScene.name}</span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               <p className={`mt-0.5 text-xs ${meta.sub} truncate`}>{subLine}</p>
             </div>
           </div>

@@ -118,9 +118,12 @@ export function FactionStandings({ campaignId, isDM }: Props) {
       {drawerFactionId && (
         <EntityDrawer
           campaignId={campaignId}
-          entityType="faction"
-          entityId={drawerFactionId}
-          open={true}
+          root={
+            drawerFactionId
+              ? { entityType: 'faction', entityId: drawerFactionId, label: null }
+              : null
+          }
+          open={!!drawerFactionId}
           onClose={() => setDrawerFactionId(null)}
           isDM={isDM}
         />
