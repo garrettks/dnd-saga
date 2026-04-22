@@ -5,7 +5,6 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Send, Check, X, Loader2, Sparkles } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { MarkdownMessage } from '@/components/ui/MarkdownMessage';
 import {
   characters,
@@ -161,19 +160,6 @@ function MessageBubble({
           <MarkdownMessage content={message.content} streaming={streaming} />
         </div>
       )}
-      {message.citations && message.citations.length > 0 && (
-        <div className="flex flex-wrap gap-1 mr-auto max-w-[85%] px-1">
-          {message.citations.map((citation, i) => (
-            <Badge
-              key={`${citation.entityType}:${citation.name}:${i}`}
-              variant="outline"
-              className="text-[10px] text-muted-foreground border-border cursor-default"
-            >
-              {citation.name}
-            </Badge>
-          ))}
-        </div>
-      )}
     </div>
   );
 }
@@ -221,9 +207,6 @@ function summarizeResult(result: Record<string, unknown> | undefined): string {
   return snippet.length ? ` — ${snippet.join(', ')}` : '';
 }
 
-const RATE_LIMIT = 20;
-const RATE_LIMIT_MESSAGE = "You've reached your Assistant limit for this session";
-
 export function CharacterAdvisorPanel({
   campaignId,
   characterId,
@@ -233,8 +216,6 @@ export function CharacterAdvisorPanel({
   const queryClient = useQueryClient();
   const [history, setHistory] = useState<ConversationMessage[]>([]);
   const [input, setInput] = useState('');
-  const [queryCount, setQueryCount] = useState(0);
-  const [rateLimited, setRateLimited] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingCitations, setStreamingCitations] = useState<Citation[]>([]);
@@ -248,7 +229,6 @@ export function CharacterAdvisorPanel({
     historyRef.current = history;
   }, [history]);
 
-  const isAtLimit = rateLimited || queryCount >= RATE_LIMIT;
   const isPending = isStreaming;
 
   useEffect(() => {
@@ -304,11 +284,12 @@ export function CharacterAdvisorPanel({
     pendingToolResultsRef.current = [];
 
     const digest = buildToolResultsDigest(queued);
-    const nextHistory: ConversationMessage[] = [
-      ...historyRef.current,
-      { role: 'user', content: digest, hidden: true },
-    ];
-    setHistory(nextHistory);
+    const digestEntry: ConversationMessage = { role: 'user', content: digest, hidden: true };
+    // Use functional form so this append composes with any pending status updates
+    // (e.g. proposal transitioning from 'applying' → 'applied') rather than
+    // overwriting them with stale ref data.
+    setHistory((prev) => [...prev, digestEntry]);
+    const nextHistory = [...historyRef.current, digestEntry];
     await runAdvisorRef.current(digest, nextHistory, true);
   }, []);
 
@@ -429,15 +410,11 @@ export function CharacterAdvisorPanel({
             proposals: collectedProposals.length > 0 ? collectedProposals : undefined,
           },
         ]);
-        setQueryCount((c) => c + 1);
         if (streamError) {
           setHistory((prev) => [...prev, { role: 'assistant', content: `_Error: ${streamError}_` }]);
         }
       } catch (err) {
-        if (err instanceof ApiError && err.status === 429) {
-          setRateLimited(true);
-          setHistory((prev) => [...prev, { role: 'assistant', content: RATE_LIMIT_MESSAGE }]);
-        } else if ((err as Error)?.name !== 'AbortError') {
+        if ((err as Error)?.name !== 'AbortError') {
           setHistory((prev) => [
             ...prev,
             {
@@ -466,7 +443,7 @@ export function CharacterAdvisorPanel({
 
   function handleSubmit() {
     const trimmed = input.trim();
-    if (!trimmed || isAtLimit || isPending) return;
+    if (!trimmed || isPending) return;
     const nextHistory: ConversationMessage[] = [...history, { role: 'user' as const, content: trimmed }];
     setHistory(nextHistory);
     setInput('');
@@ -484,7 +461,7 @@ export function CharacterAdvisorPanel({
 
   return (
     <div className={className ?? 'flex flex-col flex-1 min-h-0'}>
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-3">
+      <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3">
         {visibleHistory.length === 0 && !isStreaming && (
           <p className="text-sm text-muted-foreground text-center py-8">
             Try: <em>&ldquo;add two healing potions to my inventory&rdquo;</em> or{' '}
@@ -531,25 +508,17 @@ export function CharacterAdvisorPanel({
         <div ref={bottomRef} />
       </div>
 
-      {isAtLimit && (
-        <div className="shrink-0 px-4 pb-2">
-          <p className="text-xs text-amber-400 bg-amber-950/30 border border-amber-800/50 rounded px-3 py-2 text-center">
-            {RATE_LIMIT_MESSAGE}
-          </p>
-        </div>
-      )}
-
       <div className="shrink-0 border-t border-border px-4 py-4 flex items-end gap-2">
         <textarea
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={isAtLimit ? 'Query limit reached' : `Ask ${characterName}'s assistant...`}
-          disabled={isAtLimit || isPending}
+          placeholder={`Ask ${characterName}'s assistant...`}
+          disabled={isPending}
           rows={2}
           className={[
             'flex-1 resize-none rounded-lg border border-border bg-muted/30',
-            'px-3 py-2 text-sm text-foreground leading-relaxed',
+            'px-3 py-2 text-base text-foreground leading-relaxed',
             'placeholder:text-muted-foreground',
             'focus:outline-none focus:ring-2 focus:ring-ring',
             'min-h-[56px] max-h-[120px]',
@@ -560,7 +529,7 @@ export function CharacterAdvisorPanel({
           type="button"
           size="icon"
           onClick={handleSubmit}
-          disabled={isAtLimit || isPending || !input.trim()}
+          disabled={isPending || !input.trim()}
           className="h-10 w-10 shrink-0"
         >
           <Send className="h-4 w-4" />

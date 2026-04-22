@@ -9,6 +9,7 @@ import { createChatProvider } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
 import { clampHistory } from '../services/chatContext';
 import { bulkApply, WorldActionSchema } from '../services/worldActions';
+import { resolveCharacterByName } from '../services/characterNameResolver';
 import {
   getOrCreateOpenDraft,
   runDmNarrationExtract,
@@ -49,6 +50,7 @@ async function loadDraftWithProposals(campaignId: string, dmUserId: string, draf
     sceneId: string | null;
     status: string;
     chatHistory: unknown;
+    askHistory: unknown;
     createdAt: string;
     appliedAt: string | null;
   }>(
@@ -59,6 +61,7 @@ async function loadDraftWithProposals(campaignId: string, dmUserId: string, draf
             scene_id AS "sceneId",
             status,
             chat_history AS "chatHistory",
+            ask_history AS "askHistory",
             created_at AS "createdAt",
             applied_at AS "appliedAt"
        FROM dm_narration_drafts
@@ -96,27 +99,10 @@ async function loadDraftWithProposals(campaignId: string, dmUserId: string, draf
 // POST /v1/campaigns/:campaignId/dm-ai/ask
 router.post('/ask', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'dm');
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
   const body = AskSchema.parse(req.body ?? {});
   const message = (body.message ?? body.question ?? '').trim();
-  const history = clampHistory(body.conversationHistory ?? [], {
-    maxTurns: 12,
-    maxChars: 5000,
-  });
-
-  const context = await buildCampaignContext(campaignId, {
-    includeDm: true,
-    question: message,
-  });
-  const systemPrompt = [
-    'You are the DM campaign assistant for a D&D game.',
-    'Answer clearly and concisely using the campaign context. Prefer concrete names and IDs from context.',
-    'Never fabricate canon; if the context is missing detail, say that plainly.',
-    '',
-    '--- CAMPAIGN CONTEXT ---',
-    context.text,
-    '--- END CAMPAIGN CONTEXT ---',
-  ].join('\n');
 
   res.status(200);
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -129,16 +115,63 @@ router.post('/ask', requireAuth, async (req: AuthRequest, res: Response) => {
   };
 
   try {
+    // Load persisted ask history from the open draft (get-or-create so the
+    // column is always available even if the DM has never used narrate).
+    const draft = await getOrCreateOpenDraft(campaignId, dmUserId);
+    const { rows: [draftRow] } = await query<{ askHistory: unknown }>(
+      `SELECT ask_history AS "askHistory" FROM dm_narration_drafts WHERE id = $1`,
+      [draft.id]
+    );
+    const rawHistory = Array.isArray(draftRow?.askHistory) ? draftRow.askHistory : [];
+    const history = clampHistory(
+      (rawHistory as { role: string; content: string }[])
+        .filter((t) => t.role === 'user' || t.role === 'assistant')
+        .map((t) => ({ role: t.role as 'user' | 'assistant', content: t.content })),
+      { maxTurns: 12, maxChars: 5000 }
+    );
+
+    writeEvent({ type: 'status', message: 'Building campaign context\u2026' });
+    const context = await buildCampaignContext(campaignId, {
+      includeDm: true,
+      question: message,
+    });
+    const systemPrompt = [
+      'You are the DM campaign assistant for a D&D game.',
+      'Answer clearly and concisely using the campaign context. Prefer concrete names and IDs from context.',
+      'Never fabricate canon; if the context is missing detail, say that plainly.',
+      'Use ENTITY UUIDs from context for any tool or note that references a specific character, NPC, location, faction, or quest.',
+      '',
+      '--- CAMPAIGN CONTEXT ---',
+      context.text,
+      '--- END CAMPAIGN CONTEXT ---',
+    ].join('\n');
+
+    let assistantText = '';
     await createChatProvider().chat(
       [
         { role: 'system', content: systemPrompt },
         ...history.map((t) => ({ role: t.role, content: t.content })),
         { role: 'user', content: message },
       ],
-      (chunk) => writeEvent({ type: 'chunk', text: chunk }),
-      { label: 'dm-ask' }
+      (chunk) => {
+        assistantText += chunk;
+        writeEvent({ type: 'chunk', text: chunk });
+      },
+      { label: 'dm-ask', thinkingBudget: 8000, maxOutputTokens: 2048 }
     );
-    writeEvent({ type: 'done' });
+
+    // Persist the completed turn to the draft so the next request has context.
+    const newHistory = [
+      ...history,
+      { role: 'user' as const, content: message },
+      { role: 'assistant' as const, content: assistantText },
+    ];
+    await query(
+      `UPDATE dm_narration_drafts SET ask_history = $1::jsonb WHERE id = $2`,
+      [JSON.stringify(newHistory), draft.id]
+    );
+
+    writeEvent({ type: 'done', draftId: draft.id });
   } catch (err) {
     writeEvent({
       type: 'error',
@@ -177,9 +210,18 @@ router.post('/narrate', requireAuth, async (req: AuthRequest, res: Response) => 
         sessionId: body.sessionId ?? null,
         sceneId: body.sceneId ?? null,
       },
-      (chunk) => writeEvent({ type: 'chunk', text: chunk })
+      {
+        onChunk: (chunk) => writeEvent({ type: 'chunk', text: chunk }),
+        onStatus: (message) => writeEvent({ type: 'status', message }),
+        onProposal: (proposal) => writeEvent({ type: 'proposal', proposal }),
+      }
     );
-    writeEvent({ type: 'draft', draftId: result.draftId, proposalCount: result.proposalCount });
+    writeEvent({
+      type: 'draft',
+      draftId: result.draftId,
+      proposalCount: result.proposalCount,
+      assistantText: result.assistantText,
+    });
     writeEvent({ type: 'done' });
   } catch (err) {
     writeEvent({
@@ -253,6 +295,65 @@ router.delete('/drafts/:draftId', requireAuth, async (req: AuthRequest, res: Res
   res.status(204).send();
 });
 
+// POST /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/clear-table-log
+// Empties persisted Table log chat + dismisses pending proposals (world data wipes
+// do not remove this; the model would still see old turns via conversationHistory).
+router.post('/drafts/:draftId/clear-table-log', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const { rowCount } = await client.query(
+      `UPDATE dm_narration_drafts
+          SET chat_history = '[]'::jsonb,
+              ask_history = '[]'::jsonb,
+              scene_id = NULL
+        WHERE id = $1 AND campaign_id = $2 AND dm_user_id = $3 AND status = 'open'`,
+      [draftId, campaignId, dmUserId]
+    );
+    if (!rowCount) {
+      await client.query('ROLLBACK');
+      throw new AppError(404, 'Open draft not found');
+    }
+    await client.query(
+      `UPDATE dm_draft_proposals
+          SET status = 'dismissed'
+        WHERE draft_id = $1
+          AND status IN ('pending', 'edited')`,
+      [draftId]
+    );
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK');
+    throw e;
+  } finally {
+    client.release();
+  }
+
+  await publish(campaignId, 'dm_draft.cleared', { campaignId, draftId });
+  res.status(204).send();
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/clear-ask
+router.post('/drafts/:draftId/clear-ask', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, draftId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const { rowCount } = await query(
+    `UPDATE dm_narration_drafts
+        SET ask_history = '[]'::jsonb
+      WHERE id = $1 AND campaign_id = $2 AND dm_user_id = $3 AND status = 'open'`,
+    [draftId, campaignId, dmUserId]
+  );
+  if (!rowCount) throw new AppError(404, 'Open draft not found');
+
+  res.status(204).send();
+});
+
 // PATCH /v1/campaigns/:campaignId/dm-ai/drafts/:draftId/proposals/:proposalId
 router.patch('/drafts/:draftId/proposals/:proposalId', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, draftId, proposalId } = req.params;
@@ -288,12 +389,33 @@ router.patch('/drafts/:draftId/proposals/:proposalId', requireAuth, async (req: 
     sets.push(`summary = $${i++}`);
     values.push(body.summary);
   }
+
+  // For transfer actions, recompute unresolved_refs after any payload patch.
+  if (
+    body.payload !== undefined &&
+    (proposal.kind === 'transfer_currency' || proposal.kind === 'transfer_item')
+  ) {
+    const p = body.payload as Record<string, unknown>;
+    type UnresolvedRef = { field: string; name: string; candidates?: { id: string; name: string }[] };
+    const unresolvedRefs: UnresolvedRef[] = [];
+    for (const field of ['sourceCharacterName', 'targetCharacterName']) {
+      const name = p[field];
+      if (typeof name !== 'string') continue;
+      const res = await resolveCharacterByName(campaignId, name);
+      if (!res || 'candidates' in res) {
+        unresolvedRefs.push({ field, name, candidates: res?.candidates ?? [] });
+      }
+    }
+    sets.push(`unresolved_refs = $${i++}::jsonb`);
+    values.push(JSON.stringify(unresolvedRefs));
+  }
+
   values.push(proposalId);
   const { rows: [updated] } = await query(
     `UPDATE dm_draft_proposals
         SET ${sets.join(', ')}
       WHERE id = $${i}
-      RETURNING id, kind, payload, summary, status, order_index AS "orderIndex"`,
+      RETURNING id, kind, payload, summary, unresolved_refs AS "unresolvedRefs", status, order_index AS "orderIndex"`,
     values
   );
   await publish(campaignId, 'dm_draft.proposal_updated', {

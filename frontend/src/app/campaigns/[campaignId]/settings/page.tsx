@@ -10,7 +10,8 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { MemberManagement } from '@/components/settings/MemberManagement';
 import { InviteCodePanel } from '@/components/settings/InviteCodePanel';
-import { SavedEnemyRoster } from '@/components/settings/SavedEnemyRoster';
+import { NpcRoster } from '@/components/world/NpcRoster';
+import { LocationsList } from '@/components/world/LocationsList';
 import { ProfileDdbSettings } from '@/components/settings/ProfileDdbSettings';
 import { ShieldOff, Flag, LogOut } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
@@ -165,13 +166,25 @@ export default function SettingsPage() {
         />
       </section>}
 
-      {/* Section: Saved Enemy Roster */}
-      {isDm && <section className="mb-8">
-        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
-          Enemy Roster
-        </p>
-        <SavedEnemyRoster campaignId={campaignId} />
-      </section>}
+      {/* Section: World — NPCs & locations (full DM library + visibility) */}
+      {isDm && (
+        <section className="mb-8 space-y-6">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+            World
+          </p>
+          <p className="text-sm text-muted-foreground -mt-2 mb-2">
+            NPCs and locations start hidden from players until you show them in World &amp; Timeline or mark
+            an NPC as traveling with the party. Add combat stats on an NPC to reuse them when building
+            encounters—no separate enemy list.
+          </p>
+          <div className="rounded-xl border border-border p-4 space-y-4">
+            <NpcRoster campaignId={campaignId} isDM />
+          </div>
+          <div className="rounded-xl border border-border p-4 space-y-4">
+            <LocationsList campaignId={campaignId} isDM />
+          </div>
+        </section>
+      )}
 
       {/* Section: Danger Zone */}
       {isDm && <section className="mb-8">

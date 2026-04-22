@@ -12,6 +12,7 @@ import { TurnOrderList } from './TurnOrderList';
 import { PlayerTurnActions } from './PlayerTurnActions';
 import { InitiativeStatusPanel } from './InitiativeStatusPanel';
 import { Swords, PlayCircle, Hourglass, Dices } from 'lucide-react';
+import { CombatLogDrawer } from './CombatLogDrawer';
 
 // Local types — do not import from backend
 export interface EncounterCombatant {
@@ -250,9 +251,9 @@ export function CombatView() {
   const initiativeButtonVisible = needsMyInitiative && !activeDicePrompt;
 
   return (
-    <div className="flex-1 flex flex-col overflow-hidden">
+    <div className="flex-1 flex flex-col overflow-hidden min-h-0">
       {/* Round counter header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800">
+      <div className="flex items-center justify-between px-4 py-3 border-b border-zinc-800 shrink-0">
         <div className="flex items-center gap-2">
           <Swords size={16} className="text-amber-400" />
           <span className="text-sm font-semibold text-amber-400 uppercase tracking-wide">
@@ -266,7 +267,7 @@ export function CombatView() {
           {encounter.name}
         </span>
       </div>
-      <div className="border-b border-zinc-800 px-4 py-2">
+      <div className="border-b border-zinc-800 px-4 py-2 shrink-0">
         <Link
           href={`/campaigns/${activeCampaignId}/timeline`}
           className="text-xs font-medium text-primary hover:text-primary/90"
@@ -276,7 +277,7 @@ export function CombatView() {
       </div>
 
       {/* Turn order / waiting state */}
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 pb-24">
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-3">
         {initiativeButtonVisible && (
           <Button
             onClick={openInitiativePrompt}
@@ -339,6 +340,12 @@ export function CombatView() {
           onOpenChange={setActionSheetOpen}
         />
       )}
+
+      <CombatLogDrawer
+        campaignId={activeCampaignId!}
+        encounterId={activeEncounterId!}
+        encounter={encounter}
+      />
     </div>
   );
 }

@@ -36,13 +36,28 @@ export function ItemDetailDrawer({
   const equipMutation = useMutation({
     mutationFn: (equipped: boolean) =>
       characters.updateInventoryItem(campaignId, characterId, item!.itemId, { equipped }),
-    onSuccess: () => {
+    onMutate: async (equipped: boolean) => {
+      const key = queryKeys.characters.inventory(campaignId, characterId);
+      await queryClient.cancelQueries({ queryKey: key });
+      const previous = queryClient.getQueryData<InventoryItem[]>(key);
+      queryClient.setQueryData<InventoryItem[]>(key, (old) =>
+        old?.map((i) => (i.itemId === item!.itemId ? { ...i, equipped } : i)) ?? old,
+      );
+      return { previous };
+    },
+    onError: (_err, _vars, context) => {
+      if (context?.previous) {
+        queryClient.setQueryData(
+          queryKeys.characters.inventory(campaignId, characterId),
+          context.previous,
+        );
+      }
+      toast({ title: 'Failed to update item', variant: 'destructive' });
+    },
+    onSettled: () => {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.characters.inventory(campaignId, characterId),
       });
-    },
-    onError: () => {
-      toast({ title: 'Failed to update item', variant: 'destructive' });
     },
   });
 
@@ -67,8 +82,14 @@ export function ItemDetailDrawer({
             <div className="min-w-0">
               <SheetTitle className="text-left">{item.name}</SheetTitle>
               <SheetDescription className="text-left">
-                {item.slug ? (
-                  <span className="text-xs text-blue-400">D&D Beyond item</span>
+                {typeof item.source === 'string' && item.source.startsWith('srd-') ? (
+                  <span className="text-xs text-muted-foreground">
+                    SRD-linked{item.slug ? ` · ${item.slug}` : ''}
+                  </span>
+                ) : item.slug ? (
+                  <span className="text-xs text-muted-foreground">
+                    Catalog ref{` · ${item.slug}`}
+                  </span>
                 ) : (
                   <span className="text-xs text-muted-foreground">Manual item</span>
                 )}
@@ -108,7 +129,7 @@ export function ItemDetailDrawer({
         ) : item.slug ? (
           <div className="mb-6 rounded-lg border border-border bg-muted/50 px-4 py-3">
             <p className="text-sm text-muted-foreground">
-              Description available via D&amp;D Beyond (slug: <code className="text-xs">{item.slug}</code>).
+              Matched catalog slug <code className="text-xs">{item.slug}</code>. Use inventory search to pull full SRD stats when editing.
             </p>
           </div>
         ) : null}

@@ -210,7 +210,22 @@ export function RunCheckDialog({
               Group check (half or more must pass)
             </label>
             <div>
-              <p className="text-xs font-medium text-muted-foreground mb-2">Targets</p>
+              <div className="flex items-center justify-between mb-2">
+                <p className="text-xs font-medium text-muted-foreground">Targets</p>
+                {roster.length > 0 && (
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={roster.every((c) => selectedChars.includes(c.characterId))}
+                      onChange={() => {
+                        const allSelected = roster.every((c) => selectedChars.includes(c.characterId));
+                        setSelectedChars(allSelected ? [] : roster.map((c) => c.characterId));
+                      }}
+                    />
+                    All
+                  </label>
+                )}
+              </div>
               <ul className="space-y-1.5 max-h-40 overflow-y-auto">
                 {roster.map((c) => {
                   const passive = passiveForSkill(c.characterId);

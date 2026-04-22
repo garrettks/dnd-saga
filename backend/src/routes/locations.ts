@@ -20,17 +20,22 @@ const LocationSchema = z.object({
   notes: z.string().optional(),
   dmNotes: z.string().optional(),
   isCurrentPartyLocation: z.boolean().optional(),
+  showInWorldRoster: z.boolean().optional(),
 });
 
 // GET /v1/campaigns/:campaignId/locations
 router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'any');
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
+
+  const visibility =
+    role === 'dm' ? '' : ' AND show_in_world_roster = TRUE';
 
   const { rows } = await query(
     `SELECT id AS "locationId", name, parent_location_id AS "parentLocationId",
-            is_current_party_location AS "isCurrentPartyLocation"
-     FROM locations WHERE campaign_id = $1 ORDER BY name`,
+            is_current_party_location AS "isCurrentPartyLocation",
+            show_in_world_roster AS "showInWorldRoster"
+     FROM locations WHERE campaign_id = $1${visibility} ORDER BY name`,
     [campaignId]
   );
   res.json(rows);
@@ -42,12 +47,13 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
   await assertRole(req.user!.userId, campaignId, 'dm');
 
   const body = LocationSchema.parse(req.body);
+  const showWorld = body.showInWorldRoster ?? false;
   const { rows: [location] } = await query<{ locationId: string; name: string }>(
-    `INSERT INTO locations (campaign_id, name, description, parent_location_id, notes, dm_notes, is_current_party_location)
-     VALUES ($1,$2,$3,$4,$5,$6,$7)
+    `INSERT INTO locations (campaign_id, name, description, parent_location_id, notes, dm_notes, is_current_party_location, show_in_world_roster)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
      RETURNING id AS "locationId", name`,
     [campaignId, body.name, body.description ?? null, body.parentLocationId ?? null,
-     body.notes ?? null, body.dmNotes ?? null, body.isCurrentPartyLocation ?? false]
+     body.notes ?? null, body.dmNotes ?? null, body.isCurrentPartyLocation ?? false, showWorld]
   );
 
   indexLocation({
@@ -111,14 +117,24 @@ router.get('/:locationId', requireAuth, async (req: AuthRequest, res: Response) 
   const { campaignId, locationId } = req.params;
   const role = await assertRole(req.user!.userId, campaignId, 'any');
 
-  const { rows: [location] } = await query(
+  const { rows: [location] } = await query<{
+    locationId: string;
+    showInWorldRoster: boolean;
+    dmNotes?: string | null;
+  }>(
     `SELECT id AS "locationId", name, description, parent_location_id AS "parentLocationId",
-            is_current_party_location AS "isCurrentPartyLocation", notes, dm_notes AS "dmNotes"
+            is_current_party_location AS "isCurrentPartyLocation", notes, dm_notes AS "dmNotes",
+            show_in_world_roster AS "showInWorldRoster"
      FROM locations WHERE id = $1 AND campaign_id = $2`,
     [locationId, campaignId]
   );
   if (!location) throw new AppError(404, 'Location not found');
-  if (role !== 'dm') delete location.dmNotes;
+  if (role !== 'dm') {
+    if (!location.showInWorldRoster) {
+      throw new AppError(404, 'Location not found');
+    }
+    delete location.dmNotes;
+  }
   res.json(location);
 });
 
@@ -129,6 +145,7 @@ const LocationPatchSchema = z.object({
   isCurrentPartyLocation: z.boolean().optional(),
   notes:                  z.string().optional(),
   dmNotes:                z.string().optional(),
+  showInWorldRoster:      z.boolean().optional(),
 });
 
 // PATCH /v1/campaigns/:campaignId/locations/:locationId
@@ -147,6 +164,7 @@ router.patch('/:locationId', requireAuth, async (req: AuthRequest, res: Response
   if (body.isCurrentPartyLocation !== undefined) { sets.push(`is_current_party_location = $${i++}`);     values.push(body.isCurrentPartyLocation); }
   if (body.notes                  !== undefined) { sets.push(`notes = $${i++}`);                         values.push(body.notes); }
   if (body.dmNotes                !== undefined) { sets.push(`dm_notes = $${i++}`);                      values.push(body.dmNotes); }
+  if (body.showInWorldRoster      !== undefined) { sets.push(`show_in_world_roster = $${i++}`);         values.push(body.showInWorldRoster); }
 
   if (sets.length === 1) throw new AppError(400, 'No fields to update');
 

@@ -17,7 +17,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { EnemySetupStep } from './EnemySetupStep';
 import type { EnemyData } from './EnemyRosterSearch';
-import { Swords, BookOpen, ChevronLeft } from 'lucide-react';
+import { ChevronLeft } from 'lucide-react';
 
 interface StartEncounterDialogProps {
   open: boolean;
@@ -25,7 +25,6 @@ interface StartEncounterDialogProps {
   campaignId: string;
 }
 
-type Mode = 'narrative' | 'combat';
 type Step = 'setup' | 'enemies';
 
 export function StartEncounterDialog({
@@ -47,7 +46,6 @@ export function StartEncounterDialog({
 
   const [step, setStep] = useState<Step>('setup');
   const [name, setName] = useState('');
-  const [selectedMode, setSelectedMode] = useState<Mode>('combat');
   const [enemies, setEnemies] = useState<EnemyData[]>([]);
 
   function resolvedName() {
@@ -75,14 +73,14 @@ export function StartEncounterDialog({
       }));
       return encounters.create(campaignId, {
         name: resolvedName(),
-        mode: selectedMode,
+        mode: 'combat',
         combatants,
       });
     },
     onSuccess: (data) => {
       const result = data as { encounterId?: string };
       queryClient.invalidateQueries({ queryKey: queryKeys.encounters.all(campaignId) });
-      if (selectedMode === 'combat' && result.encounterId) {
+      if (result.encounterId) {
         setMode('combat', result.encounterId);
       }
       handleClose();
@@ -95,20 +93,15 @@ export function StartEncounterDialog({
     setTimeout(() => {
       setStep('setup');
       setName('');
-      setSelectedMode('combat');
       setEnemies([]);
     }, 200);
   }
 
   function handleNext() {
-    if (selectedMode === 'combat') {
-      setStep('enemies');
-    } else {
-      createMutation.mutate();
-    }
+    setStep('enemies');
   }
 
-  const canBegin = step === 'enemies' || selectedMode === 'narrative';
+  const canBegin = step === 'enemies';
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) handleClose(); }}>
@@ -123,65 +116,25 @@ export function StartEncounterDialog({
                 <ChevronLeft size={16} />
               </button>
             )}
-            {step === 'setup' ? 'Start Encounter' : 'Add Enemies'}
+            {step === 'setup' ? 'Start combat' : 'Add enemies'}
           </DialogTitle>
           <DialogDescription>
             {step === 'setup'
-              ? 'Name this encounter and choose the mode.'
+              ? 'Name this combat. Party members are added automatically; next, add enemies.'
               : 'Add enemies from the SRD or create custom combatants.'}
           </DialogDescription>
         </DialogHeader>
 
         {step === 'setup' && (
           <div className="space-y-4">
-            {/* Encounter name */}
             <div>
-              <label className="text-xs text-muted-foreground font-medium">Encounter Name</label>
+              <label className="text-xs text-muted-foreground font-medium">Encounter name</label>
               <Input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder={defaultName}
                 className="mt-1"
               />
-            </div>
-
-            {/* Mode selection */}
-            <div>
-              <label className="text-xs text-muted-foreground font-medium">Mode</label>
-              <div className="grid grid-cols-2 gap-3 mt-2">
-                <button
-                  onClick={() => setSelectedMode('combat')}
-                  className={`
-                    flex flex-col items-center gap-2 rounded-xl border p-4 transition-colors
-                    ${selectedMode === 'combat'
-                      ? 'border-amber-500 bg-amber-950/50 text-amber-300'
-                      : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
-                    }
-                  `}
-                >
-                  <Swords size={24} />
-                  <div>
-                    <p className="text-sm font-semibold">Combat</p>
-                    <p className="text-xs text-muted-foreground">Initiative + HP tracking</p>
-                  </div>
-                </button>
-                <button
-                  onClick={() => setSelectedMode('narrative')}
-                  className={`
-                    flex flex-col items-center gap-2 rounded-xl border p-4 transition-colors
-                    ${selectedMode === 'narrative'
-                      ? 'border-sky-500 bg-sky-950/50 text-sky-300'
-                      : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
-                    }
-                  `}
-                >
-                  <BookOpen size={24} />
-                  <div>
-                    <p className="text-sm font-semibold">Narrative</p>
-                    <p className="text-xs text-muted-foreground">Roleplay encounter</p>
-                  </div>
-                </button>
-              </div>
             </div>
           </div>
         )}
@@ -205,7 +158,7 @@ export function StartEncounterDialog({
           >
             Cancel
           </Button>
-          {step === 'setup' && selectedMode === 'combat' ? (
+          {step === 'setup' ? (
             <Button size="sm" onClick={handleNext}>
               Next: Add Enemies
             </Button>

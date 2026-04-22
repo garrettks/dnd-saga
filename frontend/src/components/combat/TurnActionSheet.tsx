@@ -1,9 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import { useMutation } from '@tanstack/react-query';
-import { encounters } from '@/lib/api';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import { encounters, characters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -23,8 +24,10 @@ import {
   HelpCircle,
   Target,
   Wand2,
+  Skull,
 } from 'lucide-react';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
+import { DeathSaveTracker } from '@/components/combat/DeathSaveTracker';
 
 interface Props {
   campaignId: string;
@@ -165,13 +168,6 @@ const BONUS_ACTIONS: ActionDef[] = [
     icon: Wand2,
     requires: requiresSpells,
   },
-  {
-    kind: 'bonus_other',
-    label: 'Class Feature',
-    description: 'Rage, Second Wind, Cunning Action, Patient Defense, etc.',
-    slot: 'bonus_action',
-    icon: Zap,
-  },
 ];
 
 function SlotPill({
@@ -209,6 +205,11 @@ export function TurnActionSheet({
   onUseItem,
 }: Props) {
   const [movementFt, setMovementFt] = useState('');
+  const { setDicePrompt } = useDndStore();
+
+  const isDowned =
+    combatant.hpCurrent !== null && combatant.hpCurrent <= 0 && !combatant.isDefeated;
+  const isStabilized = isDowned && combatant.deathSaves.successes >= 3;
 
   const logAction = useMutation({
     mutationFn: (data: Parameters<typeof encounters.logTurnAction>[3]) =>
@@ -226,6 +227,38 @@ export function TurnActionSheet({
   const speedFt = combatant.speedFt ?? 30;
   const movementUsed = combatant.movementUsedFt ?? 0;
   const movementRemaining = Math.max(0, speedFt - movementUsed);
+
+  const charQ = useQuery({
+    queryKey: queryKeys.characters.detail(campaignId, combatant.characterId ?? ''),
+    queryFn: () => characters.get(campaignId, combatant.characterId!),
+    enabled: !!combatant.characterId,
+    staleTime: 10_000,
+  });
+  const spellSlots = charQ.data?.spellSlots ?? null;
+  const spellSlotsMax = charQ.data?.spellSlotsMax ?? null;
+
+  // Features with uses remaining that have a known slug (registered in the registry)
+  const activatableFeatures = (charQ.data?.features ?? []).filter(
+    (f) => f.slug && (f.usesRemaining ?? 0) > 0
+  );
+
+  const activateFeature = useMutation({
+    mutationFn: (data: { featureSlug: string; healingDice?: number[] }) =>
+      encounters.activateFeature(campaignId, encounterId, combatant.combatantId, {
+        featureSlug: data.featureSlug,
+        healingDice: data.healingDice,
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.characters.detail(campaignId, combatant.characterId ?? ''),
+      });
+    },
+  });
+  const hasSpellSlots = spellSlotsMax != null &&
+    Object.values(spellSlotsMax).some((v) => (v as number) > 0);
 
   function selectAction(def: ActionDef) {
     if (def.kind === 'attack' && onAttack) {
@@ -273,120 +306,236 @@ export function TurnActionSheet({
         </SheetHeader>
 
         <div className="space-y-4">
-          {/* Action economy summary */}
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2">
-            <SlotPill label="Action" used={actionUsed} />
-            <SlotPill label="Bonus" used={bonusUsed} />
-            <SlotPill label="Reaction" used={reactionUsed} />
-            <span className="ml-auto text-xs text-zinc-400">
-              Move {movementRemaining}/{speedFt}ft
-            </span>
-          </div>
-
-          {/* Actions */}
-          <section>
-            <p className={`text-xs font-semibold uppercase tracking-wide mb-2 ${actionUsed ? 'text-zinc-500' : 'text-amber-300'}`}>
-              Action {actionUsed && '(used)'}
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              {ACTION_CATALOG.filter(
-                (def) => !def.requires || def.requires(combatant) === undefined
-              ).map((def) => {
-                const Icon = def.icon;
-                const disabled = actionUsed || logAction.isPending;
-                return (
-                  <button
-                    key={def.kind}
-                    disabled={disabled}
-                    onClick={() => selectAction(def)}
-                    className={`text-left rounded-lg border p-2 transition-colors ${
-                      disabled
-                        ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
-                        : 'border-zinc-700 bg-zinc-900 text-foreground hover:border-amber-500'
-                    }`}
+          {isDowned ? (
+            <>
+              {/* Death saving throw panel */}
+              <div className="rounded-lg border border-red-900 bg-red-950/30 p-4 space-y-4">
+                <div className="flex items-center gap-2 text-red-400">
+                  <Skull size={16} />
+                  <span className="text-sm font-semibold">
+                    {isStabilized ? 'Stabilized' : 'Unconscious — Death Saving Throw'}
+                  </span>
+                </div>
+                <DeathSaveTracker deathSaves={combatant.deathSaves} />
+                {!isStabilized && (
+                  <Button
+                    className="w-full bg-red-700 hover:bg-red-600 text-white font-semibold"
+                    onClick={() =>
+                      setDicePrompt({
+                        type: 'save',
+                        label: 'Death Saving Throw',
+                        dice: '1d20',
+                        encounterId,
+                        combatantId: combatant.combatantId,
+                      })
+                    }
                   >
-                    <div className="flex items-center gap-1.5 font-medium text-sm">
-                      <Icon size={14} />
-                      {def.label}
-                    </div>
-                    <p className="text-[11px] text-zinc-400 mt-0.5 line-clamp-2">
-                      {def.description}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+                    Roll Death Save (d20)
+                  </Button>
+                )}
+              </div>
 
-          {/* Bonus actions */}
-          <section>
-            <p className={`text-xs font-semibold uppercase tracking-wide mb-2 ${bonusUsed ? 'text-zinc-500' : 'text-sky-300'}`}>
-              Bonus Action {bonusUsed && '(used)'}
-            </p>
-            <div className="grid grid-cols-1 gap-2">
-              {BONUS_ACTIONS.filter(
-                (def) => !def.requires || def.requires(combatant) === undefined
-              ).map((def) => {
-                const Icon = def.icon;
-                const disabled = bonusUsed || logAction.isPending;
-                return (
-                  <button
-                    key={def.kind}
-                    disabled={disabled}
-                    onClick={() => selectAction(def)}
-                    className={`text-left rounded-lg border p-2 transition-colors ${
-                      disabled
-                        ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
-                        : 'border-zinc-700 bg-zinc-900 text-foreground hover:border-sky-500'
-                    }`}
-                  >
-                    <div className="flex items-center gap-1.5 font-medium text-sm">
-                      <Icon size={14} />
-                      {def.label}
-                    </div>
-                    <p className="text-[11px] text-zinc-400 mt-0.5">{def.description}</p>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Movement */}
-          <section>
-            <p className="text-xs font-semibold uppercase tracking-wide mb-2 text-emerald-300">
-              Movement ({movementRemaining}/{speedFt}ft remaining)
-            </p>
-            <div className="flex gap-2">
-              <Input
-                type="number"
-                min={0}
-                max={speedFt}
-                value={movementFt}
-                onChange={(e) => setMovementFt(e.target.value)}
-                placeholder="feet"
-                className="h-9"
-              />
+              {/* End turn */}
               <Button
-                size="sm"
-                variant="outline"
-                onClick={logMovement}
-                disabled={!movementFt || logAction.isPending || movementRemaining === 0}
+                className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                onClick={onEndTurn}
+                disabled={endingTurn}
               >
-                <Footprints size={14} className="mr-1" />
-                Log Move
+                <SkipForward size={14} className="mr-1.5" />
+                {endingTurn ? 'Ending…' : 'End Turn'}
               </Button>
-            </div>
-          </section>
+            </>
+          ) : (
+            <>
+              {/* Action economy summary */}
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900/50 p-2">
+                <SlotPill label="Action" used={actionUsed} />
+                <SlotPill label="Bonus" used={bonusUsed} />
+                <SlotPill label="Reaction" used={reactionUsed} />
+                <span className="ml-auto text-xs text-zinc-400">
+                  Move {movementRemaining}/{speedFt}ft
+                </span>
+              </div>
 
-          {/* End turn */}
-          <Button
-            className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
-            onClick={onEndTurn}
-            disabled={endingTurn}
-          >
-            <SkipForward size={14} className="mr-1.5" />
-            {endingTurn ? 'Ending…' : 'End Turn'}
-          </Button>
+              {/* Spell slot summary */}
+              {hasSpellSlots && spellSlots && spellSlotsMax && (
+                <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-2">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-violet-400 mb-1.5">
+                    Spell Slots
+                  </p>
+                  <div className="flex flex-wrap gap-x-3 gap-y-1">
+                    {Object.entries(spellSlotsMax)
+                      .filter(([, max]) => (max as number) > 0)
+                      .sort(([a], [b]) => parseInt(a) - parseInt(b))
+                      .map(([level, max]) => {
+                        const current = spellSlots[level] ?? 0;
+                        const empty = current === 0;
+                        return (
+                          <span
+                            key={level}
+                            className={`text-xs ${empty ? 'text-zinc-600 line-through' : 'text-violet-300'}`}
+                          >
+                            {level === '1' ? '1st' : level === '2' ? '2nd' : level === '3' ? '3rd' : `${level}th`}: {current}/{max as number}
+                          </span>
+                        );
+                      })}
+                  </div>
+                </div>
+              )}
+
+              {/* Actions */}
+              <section>
+                <p className={`text-xs font-semibold uppercase tracking-wide mb-2 ${actionUsed ? 'text-zinc-500' : 'text-amber-300'}`}>
+                  Action {actionUsed && '(used)'}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {ACTION_CATALOG.filter(
+                    (def) => !def.requires || def.requires(combatant) === undefined
+                  ).map((def) => {
+                    const Icon = def.icon;
+                    const disabled = actionUsed || logAction.isPending;
+                    return (
+                      <button
+                        key={def.kind}
+                        disabled={disabled}
+                        onClick={() => selectAction(def)}
+                        className={`text-left rounded-lg border p-2 transition-colors ${
+                          disabled
+                            ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
+                            : 'border-zinc-700 bg-zinc-900 text-foreground hover:border-amber-500'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-medium text-sm">
+                          <Icon size={14} />
+                          {def.label}
+                        </div>
+                        <p className="text-[11px] text-zinc-400 mt-0.5 line-clamp-2">
+                          {def.description}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Bonus actions */}
+              <section>
+                <p className={`text-xs font-semibold uppercase tracking-wide mb-2 ${bonusUsed ? 'text-zinc-500' : 'text-sky-300'}`}>
+                  Bonus Action {bonusUsed && '(used)'}
+                </p>
+                <div className="grid grid-cols-1 gap-2">
+                  {BONUS_ACTIONS.filter(
+                    (def) => !def.requires || def.requires(combatant) === undefined
+                  ).map((def) => {
+                    const Icon = def.icon;
+                    const disabled = bonusUsed || logAction.isPending;
+                    return (
+                      <button
+                        key={def.kind}
+                        disabled={disabled}
+                        onClick={() => selectAction(def)}
+                        className={`text-left rounded-lg border p-2 transition-colors ${
+                          disabled
+                            ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
+                            : 'border-zinc-700 bg-zinc-900 text-foreground hover:border-sky-500'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-medium text-sm">
+                          <Icon size={14} />
+                          {def.label}
+                        </div>
+                        <p className="text-[11px] text-zinc-400 mt-0.5">{def.description}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
+              {/* Class Features (dynamic, from character sheet) */}
+              {activatableFeatures.length > 0 && (
+                <section>
+                  <p className={`text-xs font-semibold uppercase tracking-wide mb-2 ${bonusUsed ? 'text-zinc-500' : 'text-amber-400'}`}>
+                    Class Features {bonusUsed && '(bonus used)'}
+                  </p>
+                  <div className="grid grid-cols-1 gap-2">
+                    {activatableFeatures.map((f) => {
+                      const isSecondWind = f.slug === 'second-wind';
+                      const disabled = bonusUsed || activateFeature.isPending || logAction.isPending;
+                      return (
+                        <button
+                          key={f.slug}
+                          disabled={disabled}
+                          onClick={() => {
+                            if (isSecondWind) {
+                              setDicePrompt({
+                                type: 'custom',
+                                label: `Second Wind — roll 1d10`,
+                                dice: '1d10',
+                                meta: { kind: 'second_wind', featureSlug: 'second-wind', combatantId: combatant.combatantId },
+                              });
+                            } else {
+                              activateFeature.mutate({ featureSlug: f.slug! });
+                              logAction.mutate({ actionSlot: 'bonus_action', actionKind: `use_${f.slug}` });
+                            }
+                          }}
+                          className={`text-left rounded-lg border p-2 transition-colors ${
+                            disabled
+                              ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
+                              : 'border-amber-800 bg-amber-950/40 text-amber-200 hover:border-amber-500'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-1.5 font-medium text-sm">
+                              <Zap size={14} />
+                              {f.name ?? f.slug}
+                            </div>
+                            <span className="text-[11px] text-amber-500">{f.usesRemaining}/{f.usesMax}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Movement */}
+              <section>
+                <p className="text-xs font-semibold uppercase tracking-wide mb-2 text-emerald-300">
+                  Movement ({movementRemaining}/{speedFt}ft remaining)
+                </p>
+                <div className="flex gap-2">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={speedFt}
+                    value={movementFt}
+                    onChange={(e) => setMovementFt(e.target.value)}
+                    placeholder="feet"
+                    className="h-9"
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={logMovement}
+                    disabled={!movementFt || logAction.isPending || movementRemaining === 0}
+                  >
+                    <Footprints size={14} className="mr-1" />
+                    Log Move
+                  </Button>
+                </div>
+              </section>
+
+              {/* End turn */}
+              <Button
+                className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
+                onClick={onEndTurn}
+                disabled={endingTurn}
+              >
+                <SkipForward size={14} className="mr-1.5" />
+                {endingTurn ? 'Ending…' : 'End Turn'}
+              </Button>
+            </>
+          )}
         </div>
       </SheetContent>
     </Sheet>

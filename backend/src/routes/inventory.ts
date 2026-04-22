@@ -27,7 +27,7 @@ const ItemSchema = z.object({
   quantity: z.number().int().min(1).optional(),
   description: z.string().optional(),
   slug: z.string().optional(),
-  source: z.enum(['manual', 'scribe']).optional(),
+  source: z.enum(['manual', 'import']).optional(),
 });
 
 // POST /v1/campaigns/:campaignId/inventory

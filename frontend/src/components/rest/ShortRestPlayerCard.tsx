@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Loader2 } from 'lucide-react';
+import { CheckCircle2, Loader2, Sparkles } from 'lucide-react';
 import { characters, rest, CharacterDetail, RestPlayerProgress } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
@@ -12,6 +12,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
+
+const ORDINAL: Record<string, string> = { '1': '1st', '2': '2nd', '3': '3rd', '4': '4th', '5': '5th' };
 
 const HIT_DIE_BY_CLASS: Record<string, string> = {
   Barbarian: 'd12',
@@ -111,6 +113,17 @@ export function ShortRestPlayerCard({
     },
   });
 
+  // Arcane Recovery slot selection (Wizard only)
+  const [arcaneSlots, setArcaneSlots] = useState<Record<string, number>>({});
+  const arcaneRecoveryMutation = useMutation({
+    mutationFn: () => rest.arcaneRecovery(campaignId, { characterId, slots: arcaneSlots }),
+    onSuccess: () => {
+      setArcaneSlots({});
+      queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) });
+      queryClient.invalidateQueries({ queryKey: ['rest', campaignId, 'active'] });
+    },
+  });
+
   if (isLoading) {
     return (
       <Card className="bg-card border-border">
@@ -138,13 +151,28 @@ export function ShortRestPlayerCard({
 
   const hitDie = HIT_DIE_BY_CLASS[character.class] ?? 'd8';
   const hitDieMax = getHitDieMax(hitDie);
-  const totalHitDice = character.level;
+  const totalHitDice = character.hitDiceCurrent ?? character.level;
   const hitDiceRemaining = Math.max(0, totalHitDice - hitDiceSpent);
   const rollValue = parseInt(rollInput, 10);
   const rollIsValid =
     !isNaN(rollValue) && rollValue >= 1 && rollValue <= hitDieMax;
   const hpCurrent = character.hpCurrent ?? 0;
   const hpMax = character.hpMax ?? 1;
+
+  const isWizard = character.class.toLowerCase() === 'wizard';
+  const arcaneRecoveryUsed = character.arcaneRecoveryUsed ?? false;
+  const arcaneMaxLevels = Math.ceil(character.level / 2);
+  const spellSlots = character.spellSlots ?? {};
+  const spellSlotsMax = character.spellSlotsMax ?? {};
+  const arcaneTotalSelected = Object.entries(arcaneSlots).reduce(
+    (sum, [lvl, cnt]) => sum + parseInt(lvl, 10) * cnt,
+    0
+  );
+  const arcaneValid = arcaneTotalSelected > 0 && arcaneTotalSelected <= arcaneMaxLevels;
+
+  const shortRestFeatures = (character.features ?? []).filter(
+    (f) => f.rechargeOn === 'short' && (f.usesMax ?? 0) > 0
+  );
 
   return (
     <Card className="bg-card border-border">
@@ -217,6 +245,105 @@ export function ShortRestPlayerCard({
                     Failed to spend hit die. Try again.
                   </p>
                 )}
+              </div>
+            )}
+
+            {/* Arcane Recovery — Wizard only */}
+            {isWizard && (
+              <div className="rounded-lg border border-violet-800/40 bg-violet-950/20 p-3 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5 text-violet-400" />
+                  <span className="text-sm font-semibold text-violet-300">Arcane Recovery</span>
+                  {arcaneRecoveryUsed && (
+                    <Badge variant="outline" className="ml-auto text-[10px] border-zinc-700 text-zinc-500">
+                      Used
+                    </Badge>
+                  )}
+                </div>
+                {arcaneRecoveryUsed ? (
+                  <p className="text-xs text-zinc-500">
+                    Already used this rest. Resets on long rest.
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      Recover up to {arcaneMaxLevels} level{arcaneMaxLevels !== 1 ? 's' : ''} of spell slots (no 6th or higher).
+                    </p>
+                    <div className="grid grid-cols-3 gap-2">
+                      {(['1','2','3','4','5'] as const)
+                        .filter((lvl) => (spellSlotsMax[lvl] ?? 0) > 0)
+                        .map((lvl) => {
+                          const missing = (spellSlotsMax[lvl] ?? 0) - (spellSlots[lvl] ?? 0);
+                          const selected = arcaneSlots[lvl] ?? 0;
+                          return (
+                            <div key={lvl} className="flex flex-col items-center gap-1">
+                              <span className="text-[10px] text-muted-foreground">{ORDINAL[lvl]}</span>
+                              <div className="flex items-center gap-1">
+                                <button
+                                  className="w-5 h-5 rounded border border-zinc-700 text-zinc-400 hover:border-violet-500 disabled:opacity-30 text-xs"
+                                  disabled={selected <= 0 || arcaneRecoveryMutation.isPending}
+                                  onClick={() => setArcaneSlots((p) => ({ ...p, [lvl]: Math.max(0, (p[lvl] ?? 0) - 1) }))}
+                                >
+                                  −
+                                </button>
+                                <span className="w-4 text-center text-sm text-foreground">{selected}</span>
+                                <button
+                                  className="w-5 h-5 rounded border border-zinc-700 text-zinc-400 hover:border-violet-500 disabled:opacity-30 text-xs"
+                                  disabled={selected >= missing || arcaneTotalSelected + parseInt(lvl) > arcaneMaxLevels || arcaneRecoveryMutation.isPending}
+                                  onClick={() => setArcaneSlots((p) => ({ ...p, [lvl]: (p[lvl] ?? 0) + 1 }))}
+                                >
+                                  +
+                                </button>
+                              </div>
+                              <span className="text-[10px] text-zinc-500">{missing} avail</span>
+                            </div>
+                          );
+                        })}
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs text-muted-foreground">
+                        {arcaneTotalSelected}/{arcaneMaxLevels} levels
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={!arcaneValid || arcaneRecoveryMutation.isPending}
+                        onClick={() => arcaneRecoveryMutation.mutate()}
+                      >
+                        {arcaneRecoveryMutation.isPending ? (
+                          <Loader2 className="h-3 w-3 animate-spin mr-1" />
+                        ) : (
+                          <Sparkles className="h-3 w-3 mr-1" />
+                        )}
+                        Recover Slots
+                      </Button>
+                    </div>
+                    {arcaneRecoveryMutation.isError && (
+                      <p className="text-xs text-destructive">Failed to recover slots. Try again.</p>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Features recharging on short rest */}
+            {shortRestFeatures.length > 0 && (
+              <div className="rounded-lg border border-amber-800/30 bg-amber-950/10 p-3 space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-400">
+                  Recharges on this rest
+                </p>
+                <div className="space-y-0.5">
+                  {shortRestFeatures.map((f) => (
+                    <p key={f.slug ?? f.name} className="text-xs text-muted-foreground">
+                      • {f.name}
+                      {f.usesMax != null && (
+                        <span className="text-amber-300/70 ml-1">
+                          → {f.usesMax}/{f.usesMax}
+                        </span>
+                      )}
+                    </p>
+                  ))}
+                </div>
               </div>
             )}
 

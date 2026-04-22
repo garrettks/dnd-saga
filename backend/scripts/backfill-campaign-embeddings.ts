@@ -84,13 +84,6 @@ interface FactionRow {
   description: string | null; standing_value: number;
   standing_label: string | null;
 }
-interface ScribeEntryRow {
-  id: string; campaign_id: string; raw_text: string;
-  session_name: string | null;
-}
-interface DmScribeEntryRow {
-  id: string; campaign_id: string; raw_text: string;
-}
 interface SessionRow {
   id: string; campaign_id: string; name: string | null; summary: string | null;
 }
@@ -296,48 +289,6 @@ async function backfillCampaign(c: CampaignRow): Promise<void> {
     });
   }
   console.log(`  Factions: ${factions.rowCount}`);
-
-  // Player scribe entries
-  const scribe = await db.query<ScribeEntryRow>(
-    `SELECT se.id, se.campaign_id, se.raw_text, s.name AS session_name
-       FROM scribe_entries se
-       LEFT JOIN sessions s ON s.id = se.session_id
-      WHERE se.campaign_id = $1`,
-    [c.id]
-  );
-  for (const e of scribe.rows) {
-    const content = [
-      e.session_name ? `Session: ${e.session_name}` : null,
-      e.raw_text,
-    ].filter(Boolean).join('\n');
-    await upsertCapped({
-      campaignId: c.id,
-      sourceType: 'scribe_entry',
-      sourceId: e.id,
-      visibility: 'player',
-      label: `Session log${e.session_name ? `: ${e.session_name}` : ''}`,
-      content,
-    });
-  }
-  console.log(`  Scribe entries: ${scribe.rowCount}`);
-
-  // DM scribe entries
-  const dmScribe = await db.query<DmScribeEntryRow>(
-    `SELECT id, campaign_id, raw_text
-       FROM dm_scribe_entries WHERE campaign_id = $1`,
-    [c.id]
-  );
-  for (const e of dmScribe.rows) {
-    await upsertCapped({
-      campaignId: c.id,
-      sourceType: 'dm_scribe_entry',
-      sourceId: e.id,
-      visibility: 'dm',
-      label: 'DM note',
-      content: e.raw_text,
-    });
-  }
-  console.log(`  DM scribe entries: ${dmScribe.rowCount}`);
 
   // Session summaries
   const sessions = await db.query<SessionRow>(

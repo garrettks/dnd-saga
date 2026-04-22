@@ -1,6 +1,6 @@
 // Per-campaign vector embeddings.
 //
-// - upsertCampaignEmbedding  — called from write paths (scribe submit, NPC save, etc.)
+// - upsertCampaignEmbedding  — called from write paths (timeline events, NPC save, etc.)
 // - deleteCampaignEmbedding  — called from delete paths
 // - searchCampaignEmbeddings — called by buildCampaignContext when a question is supplied
 //
@@ -16,7 +16,7 @@ import { query } from '../db/client';
 import { createEmbeddingProvider } from './embedding';
 
 export type CampaignEmbeddingSource =
-  | 'timeline_event'       // structured timeline entry (replaces scribe / dm_scribe)
+  | 'timeline_event'       // structured timeline entry
   | 'npc'                  // public NPC fields (description + notes)
   | 'npc_dm'               // NPC dm_notes only (DM-only)
   | 'location'             // public location fields

@@ -16,6 +16,7 @@ import {
   interactionScenes,
   enemies,
 } from '@/lib/api';
+import { LocationDetailsSection } from '@/components/campaign/LocationDetailsSection';
 import { queryKeys } from '@/lib/queryClient';
 import {
   Sheet,
@@ -29,6 +30,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { CheckCircle2, Circle, ChevronLeft } from 'lucide-react';
 import type { EntityOpenTarget } from './EntityChip';
+import { npcStatProfileToEnemyData } from '@/lib/npcStatBlock';
 
 interface Props {
   campaignId: string;
@@ -103,6 +105,10 @@ function NpcDetailBody({
     queryKey: queryKeys.locations.list(campaignId),
     queryFn: () => locations.list(campaignId),
   });
+  const { data: factionList } = useQuery({
+    queryKey: queryKeys.factions.list(campaignId),
+    queryFn: () => factions.list(campaignId),
+  });
 
   if (isLoading) return <DrawerSkeleton />;
   if (isError || !data) return <p className="text-destructive text-sm">Failed to load NPC.</p>;
@@ -110,14 +116,61 @@ function NpcDetailBody({
   const locationName = data.locationId
     ? locationList?.find((l) => l.locationId === data.locationId)?.name ?? data.locationId
     : null;
+  const factionName = data.factionId
+    ? factionList?.find((f) => f.factionId === data.factionId)?.name ?? null
+    : null;
 
   const statusVariant =
     data.status === 'deceased' ? 'destructive' : data.status === 'unknown' ? 'outline' : 'secondary';
 
+  function formatDispositionLabel(d: string): string {
+    if (!d) return d;
+    return d.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+
+  const rawProfile =
+    isDM && data.statBlockProfile && typeof data.statBlockProfile === 'object'
+      ? (data.statBlockProfile as Record<string, unknown>)
+      : null;
+  const combat = rawProfile ? npcStatProfileToEnemyData(data.name, rawProfile) : null;
+  const hpCurrent =
+    rawProfile && typeof rawProfile.hp_current === 'number'
+      ? rawProfile.hp_current
+      : rawProfile && typeof rawProfile.hpCurrent === 'number'
+        ? rawProfile.hpCurrent
+        : null;
+  const subProf =
+    combat?.profile && typeof combat.profile === 'object' && combat.profile !== null
+      ? (combat.profile as Record<string, unknown>)
+      : {};
+  const raceLine =
+    subProf.race != null
+      ? String(subProf.race)
+      : subProf.Race != null
+        ? String(subProf.Race)
+        : '';
+  const classLineRaw = subProf.class ?? subProf.classes ?? subProf.Class;
+  const classLine = classLineRaw != null ? String(classLineRaw) : '';
+
   return (
     <div className="space-y-4 mt-4">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Badge variant={statusVariant}>{data.status}</Badge>
+        {data.factionId && (
+          <Button
+            variant="link"
+            className="h-auto p-0 text-sm"
+            onClick={() =>
+              onOpenEntity({
+                entityType: 'faction',
+                entityId: data.factionId!,
+                label: factionName ?? null,
+              })
+            }
+          >
+            {factionName ?? 'Faction'}
+          </Button>
+        )}
         {data.locationId && (
           <Button
             variant="link"
@@ -134,6 +187,97 @@ function NpcDetailBody({
           </Button>
         )}
       </div>
+      <div className="rounded-lg border border-violet-500/25 bg-violet-500/5 p-3 space-y-1.5">
+        <p className="text-xs font-semibold text-violet-700 dark:text-violet-300 uppercase tracking-wide">
+          Disposition
+        </p>
+        {data.dispositions && data.dispositions.length > 0 ? (
+          <ul className="space-y-1.5">
+            {data.dispositions.map((row) => (
+              <li key={row.characterId ?? 'party'} className="text-sm text-foreground/90">
+                <span className="font-medium">{formatDispositionLabel(row.disposition)}</span>
+                <span className="text-muted-foreground">
+                  {row.characterId
+                    ? row.characterName
+                      ? ` · toward ${row.characterName}`
+                      : ' · toward a PC'
+                    : ' · toward the party'}
+                </span>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-muted-foreground leading-relaxed">
+            {isDM
+              ? 'None recorded. Apply a draft from Table log (set_npc_disposition) or set it in play; it will show here and in the roster.'
+              : 'No attitude on record toward you or the party yet.'}
+          </p>
+        )}
+      </div>
+      {isDM && combat && (
+        <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
+            Combat &amp; stat block
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-sm">
+            <div>
+              <p className="text-[10px] text-muted-foreground uppercase">AC</p>
+              <p className="font-medium">{combat.ac}</p>
+            </div>
+            <div>
+              <p className="text-[10px] text-muted-foreground uppercase">HP</p>
+              <p className="font-medium">
+                {hpCurrent != null ? `${hpCurrent} / ${combat.hpMax}` : combat.hpMax}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] text-muted-foreground uppercase">Init</p>
+              <p className="font-medium">
+                {combat.initiativeModifier >= 0 ? '+' : ''}
+                {combat.initiativeModifier}
+              </p>
+            </div>
+            {combat.speed ? (
+              <div>
+                <p className="text-[10px] text-muted-foreground uppercase">Speed</p>
+                <p className="font-medium">{combat.speed}</p>
+              </div>
+            ) : null}
+            {combat.creatureType ? (
+              <div className="col-span-2 sm:col-span-2">
+                <p className="text-[10px] text-muted-foreground uppercase">Type</p>
+                <p className="font-medium">{combat.creatureType}</p>
+              </div>
+            ) : null}
+            {combat.cr ? (
+              <div>
+                <p className="text-[10px] text-muted-foreground uppercase">CR</p>
+                <p className="font-medium">{combat.cr}</p>
+              </div>
+            ) : null}
+            {combat.perceptionDc != null ? (
+              <div>
+                <p className="text-[10px] text-muted-foreground uppercase">Passive Perception</p>
+                <p className="font-medium">{combat.perceptionDc}</p>
+              </div>
+            ) : null}
+          </div>
+          {(raceLine || classLine) && (
+            <p className="text-sm text-foreground/90">{[raceLine, classLine].filter(Boolean).join(' · ')}</p>
+          )}
+          {(data.statBlockSource || data.statBlockRef) && (
+            <p className="text-[11px] text-muted-foreground">
+              Source: {data.statBlockSource ?? '—'}
+              {data.statBlockRef ? ` · ${data.statBlockRef}` : ''}
+            </p>
+          )}
+        </div>
+      )}
+      {!isDM && data.hasStatBlock && (
+        <p className="text-xs text-muted-foreground rounded-md border border-dashed border-border px-3 py-2">
+          This NPC has DM combat stats; numbers are hidden in the journal. Ask your DM when it matters at the table.
+        </p>
+      )}
       {data.description && (
         <div>
           <p className="text-xs text-muted-foreground uppercase tracking-wide mb-1">Description</p>
@@ -211,6 +355,12 @@ function LocationDetailBody({
           <p className="text-sm text-foreground/90">{data.dmNotes}</p>
         </div>
       )}
+      <LocationDetailsSection
+        campaignId={campaignId}
+        locationId={locationId}
+        sessionId={null}
+        isDM={isDM}
+      />
       <RecentActivity campaignId={campaignId} entityType="location" entityId={locationId} />
     </div>
   );

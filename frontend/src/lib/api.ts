@@ -113,7 +113,11 @@ export type AdvisorAction =
   | { kind: 'remove_item'; name: string; quantity?: number }
   | { kind: 'adjust_currency'; cp?: number; sp?: number; ep?: number; gp?: number; pp?: number }
   | { kind: 'adjust_hp'; delta: number; reason?: string }
-  | { kind: 'append_notes'; text: string };
+  | { kind: 'append_notes'; text: string }
+  | { kind: 'transfer_currency'; targetId: string; targetType: 'character' | 'npc'; targetName: string; cp?: number; sp?: number; ep?: number; gp?: number; pp?: number }
+  | { kind: 'give_item'; targetId: string; targetType: 'character' | 'npc'; targetName: string; name: string; quantity?: number }
+  | { kind: 'heal_other'; targetId: string; targetName: string; delta: number; reason?: string }
+  | { kind: 'adjust_spell_slots'; level: number; delta: number; reason?: string };
 
 export interface AdvisorActionProposal {
   id: string;
@@ -132,7 +136,15 @@ export interface AdvisorActionResult {
 export interface NdjsonEvent {
   type: string;
   text?: string;
+  /** DM table log: assistant text without raw &lt;action&gt; tags when `type === 'draft'`. */
+  assistantText?: string;
+  draftId?: string;
+  proposalCount?: number;
   message?: string;
+  /** DM table log: status message during processing (context build, item search, etc.). */
+  status?: string;
+  /** DM table log: a single proposal streamed inline as it is extracted. */
+  proposal?: DmDraftProposalRow;
   citations?: Array<{ entityType: string; name: string }>;
   id?: string;
   kind?: AdvisorAction['kind'];
@@ -408,7 +420,13 @@ export interface CharacterDetail extends Character {
   proficiencyBonus:  number | null;
   spellSlots:        Record<string, number> | null;
   spellSlotsMax:     Record<string, number> | null;
-  features:          Array<{ featureName: string; usesRemaining: number }> | null;
+  features:          Array<{
+    name: string;
+    slug?: string;
+    usesRemaining: number | null;
+    usesMax: number | null;
+    rechargeOn: 'short' | 'long' | 'dawn' | null;
+  }> | null;
   traits:            Array<{
     source: 'class' | 'subclass' | 'race' | 'feat' | 'background';
     className?: string;
@@ -456,14 +474,26 @@ export interface CharacterDetail extends Character {
     slotsMax: Record<string, number>;
   }> | null;
   attacks:           Array<{
+    id?: string;
     name: string;
     attackBonus: number;
     damage: string | null;
     damageType: string | null;
+    secondaryDamage?: string | null;
+    secondaryDamageType?: string | null;
     range: string | null;
     properties: string[];
     source: string;
+    isMelee?: boolean;
+    isSpell?: boolean;
+    saveDc?: number | null;
+    saveAbility?: string | null;
+    aoeType?: string | null;
+    aoeSize?: number | null;
+    notes?: string | null;
   }> | null;
+  hitDiceCurrent:    number | null;
+  arcaneRecoveryUsed: boolean;
   notes:             string | null;
   lastSyncedAt:      string | null;
   ddbCharacterId:    string | null;
@@ -553,6 +583,28 @@ export interface PersonalCurrency {
   cp: number; sp: number; ep: number; gp: number; pp: number;
 }
 
+export interface CustomAttackPayload {
+  name:                 string;
+  abilityModifier:      'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha' | 'none';
+  proficient:           boolean;
+  attackBonusOverride?: number | null;
+  damage?:              string | null;
+  damageType?:          string | null;
+  secondaryDamage?:     string | null;
+  secondaryDamageType?: string | null;
+  isMelee:              boolean;
+  rangeNormal?:         number | null;
+  rangeLong?:           number | null;
+  aoeType?:             'cone' | 'sphere' | 'cube' | 'line' | 'cylinder' | null;
+  aoeSize?:             number | null;
+  properties:           string[];
+  isSpell:              boolean;
+  saveAbility?:         'Str' | 'Dex' | 'Con' | 'Int' | 'Wis' | 'Cha' | null;
+  saveDcOverride?:      number | null;
+  notes?:               string | null;
+  displayOrder?:        number;
+}
+
 export const characters = {
   list: (campaignId: string) => apiFetch<Character[]>(`/campaigns/${campaignId}/characters`),
   create: (campaignId: string, data: object) =>
@@ -609,10 +661,16 @@ export const characters = {
       method: 'DELETE',
     }),
 
+  useInventoryItem: (campaignId: string, characterId: string, itemId: string) =>
+    apiFetch<{ eventId: string; summary: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/items/${itemId}/use`,
+      { method: 'POST' }
+    ),
+
   // Personal currency
   getCurrency: (campaignId: string, characterId: string) =>
     apiFetch<PersonalCurrency>(`/campaigns/${campaignId}/characters/${characterId}/currency`),
-  updateCurrency: (campaignId: string, characterId: string, data: Partial<PersonalCurrency>) =>
+  updateCurrency: (campaignId: string, characterId: string, data: Partial<PersonalCurrency> & { note?: string }) =>
     apiFetch<PersonalCurrency>(`/campaigns/${campaignId}/characters/${characterId}/currency`, {
       method: 'PATCH',
       body: JSON.stringify(data),
@@ -662,6 +720,23 @@ export const characters = {
       `/campaigns/${campaignId}/characters/${characterId}/advisor/actions/apply`,
       { method: 'POST', body: JSON.stringify({ action }) }
     ),
+
+  // Custom attacks
+  createAttack: (campaignId: string, characterId: string, data: CustomAttackPayload) =>
+    apiFetch<{ id: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/attacks`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  updateAttack: (campaignId: string, characterId: string, attackId: string, data: CustomAttackPayload) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/attacks/${attackId}`,
+      { method: 'PUT', body: JSON.stringify(data) }
+    ),
+  deleteAttack: (campaignId: string, characterId: string, attackId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/attacks/${attackId}`,
+      { method: 'DELETE' }
+    ),
 };
 
 // ---- Party inventory -------------------------------------------------------
@@ -694,6 +769,23 @@ export const sessions = {
     apiFetch<object>(`/campaigns/${campaignId}/sessions/${sessionId}/end`, { method: 'POST' }),
   summary: (campaignId: string, sessionId: string) =>
     apiFetch<{ sessionId: string; summary: string; generatedAt: string }>(`/campaigns/${campaignId}/sessions/${sessionId}/summary`),
+  patchSummary: (campaignId: string, sessionId: string, summary: string) =>
+    apiFetch<{ sessionId: string; summary: string }>(
+      `/campaigns/${campaignId}/sessions/${sessionId}/summary`,
+      { method: 'PATCH', body: JSON.stringify({ summary }) }
+    ),
+  recapStream: (
+    campaignId: string,
+    sessionId: string,
+    onEvent: (event: NdjsonEvent) => void,
+    options?: { signal?: AbortSignal; persist?: boolean }
+  ) =>
+    streamNdjson(
+      `/campaigns/${campaignId}/sessions/${sessionId}/recap?persist=${options?.persist === false ? '0' : '1'}`,
+      {},
+      onEvent,
+      options
+    ),
   events: (campaignId: string, sessionId: string) =>
     apiFetch<object[]>(`/campaigns/${campaignId}/sessions/${sessionId}/events`),
 };
@@ -784,6 +876,7 @@ export interface DmNarrationDraftRow {
   sceneId: string | null;
   status: string;
   chatHistory: unknown;
+  askHistory: unknown;
   createdAt: string;
   appliedAt: string | null;
 }
@@ -931,10 +1024,17 @@ export const interactionScenes = {
       `/campaigns/${campaignId}/interaction-scenes/${sceneId}/note`,
       { method: 'POST', body: JSON.stringify({ note }) }
     ),
-  end: (campaignId: string, sceneId: string, finalSummary: string) =>
+  end: (campaignId: string, sceneId: string, finalSummary?: string) =>
     apiFetch<{ sceneId: string; eventId: string }>(
       `/campaigns/${campaignId}/interaction-scenes/${sceneId}/end`,
-      { method: 'POST', body: JSON.stringify({ finalSummary }) }
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(finalSummary !== undefined && finalSummary.trim() !== ''
+            ? { finalSummary: finalSummary.trim() }
+            : {}),
+        }),
+      }
     ),
   updateParticipants: (
     campaignId: string,
@@ -994,7 +1094,13 @@ export const skillCheckRequests = {
   submitResult: (
     campaignId: string,
     requestId: string,
-    data: { characterId: string; total: number; d20: number }
+    data: {
+      characterId: string;
+      total: number;
+      d20: number;
+      d20FaceValue2?: number;
+      spendInspiration?: boolean;
+    }
   ) =>
     apiFetch<{ requestId: string; characterId: string; passed: boolean }>(
       `/campaigns/${campaignId}/skill-check-requests/${requestId}/results`,
@@ -1084,6 +1190,18 @@ export const dmAi = {
     ),
   discardDraft: (campaignId: string, draftId: string) =>
     apiFetch<void>(`/campaigns/${campaignId}/dm-ai/drafts/${draftId}`, { method: 'DELETE' }),
+  /** Clear persisted Table log chat and dismiss pending/edited proposals (same draft id). */
+  clearTableLog: (campaignId: string, draftId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/dm-ai/drafts/${draftId}/clear-table-log`,
+      { method: 'POST' }
+    ),
+  /** Clear persisted Ask chat history only. */
+  clearAsk: (campaignId: string, draftId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/dm-ai/drafts/${draftId}/clear-ask`,
+      { method: 'POST' }
+    ),
   patchProposal: (
     campaignId: string,
     draftId: string,
@@ -1121,12 +1239,25 @@ export const alerts = {
 };
 
 // ---- NPCs -------------------------------------------------------------------
+export interface NpcDispositionRow {
+  characterId: string | null;
+  characterName: string | null;
+  disposition: string;
+  updatedAt: string;
+}
+
 export interface Npc {
   npcId: string; name: string; status: string;
   factionId: string | null; locationId: string | null;
   statBlockSource?: 'srd' | 'saved_enemy' | null;
   statBlockRef?: string | null;
   hasStatBlock?: boolean;
+  /** DM-only roster hint from stat block (e.g. "AC 15 · HP 12/40"). */
+  combatBrief?: string | null;
+  /** Visible lines for viewer: party + PCs (DM sees all). */
+  dispositionSummary?: string | null;
+  showInWorldRoster?: boolean;
+  travelsWithParty?: boolean;
 }
 
 export interface NpcStatBlockRef {
@@ -1140,9 +1271,16 @@ export const npcs = {
   create: (campaignId: string, data: object) =>
     apiFetch<Npc>(`/campaigns/${campaignId}/npcs`, { method: 'POST', body: JSON.stringify(data) }),
   get: (campaignId: string, npcId: string) =>
-    apiFetch<Npc & { description: string | null; notes: string | null; dmNotes?: string | null }>(
-      `/campaigns/${campaignId}/npcs/${npcId}`
-    ),
+    apiFetch<
+      Npc & {
+        description: string | null;
+        notes: string | null;
+        dmNotes?: string | null;
+        dispositions?: NpcDispositionRow[];
+        statBlockProfile?: Record<string, unknown> | null;
+        hasStatBlock?: boolean;
+      }
+    >(`/campaigns/${campaignId}/npcs/${npcId}`),
   update: (campaignId: string, npcId: string, data: object) =>
     apiFetch<Npc>(`/campaigns/${campaignId}/npcs/${npcId}`, {
       method: 'PATCH', body: JSON.stringify(data),
@@ -1156,6 +1294,7 @@ export interface Location {
   locationId: string; name: string;
   parentLocationId: string | null;
   isCurrentPartyLocation: boolean;
+  showInWorldRoster?: boolean;
 }
 
 export const locations = {
@@ -1371,12 +1510,14 @@ export const encounters = {
     data: {
       spellName: string;
       slotLevel: number;
+      actionSlot?: 'action' | 'bonus_action';
       targetIds?: string[];
       d20FaceValues?: number[];
       damageDice?: number[];
       targetSaves?: Array<{ targetId: string; roll: number; modifier?: number }>;
       healingDice?: number[];
       useConcentration?: boolean;
+      manualDamage?: { total: number; damageType: string; savedTargetIds?: string[] };
     },
   ) =>
     apiFetch<{
@@ -1557,6 +1698,33 @@ export const encounters = {
       `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/concentration`,
       { method: 'DELETE' }
     ),
+  activateFeature: (
+    campaignId: string,
+    encounterId: string,
+    combatantId: string,
+    data: { featureSlug: string; markedTargetId?: string; healingDice?: number[] }
+  ) =>
+    apiFetch<{
+      featureSlug: string;
+      featureName: string;
+      isActive: boolean;
+      usesRemaining: number;
+      hpCurrent?: number;
+      flags?: string[];
+    }>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/activate-feature`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  deactivateFeature: (
+    campaignId: string,
+    encounterId: string,
+    combatantId: string,
+    featureSlug: string,
+  ) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/active-features/${encodeURIComponent(featureSlug)}`,
+      { method: 'DELETE' }
+    ),
 };
 
 // ---- Saved Enemies ----------------------------------------------------------
@@ -1584,11 +1752,11 @@ export const enemies = {
 // ---- Combat Stats -----------------------------------------------------------
 export const combatStats = {
   encounter: (campaignId: string, encounterId: string) =>
-    apiFetch<object>(`/campaigns/${campaignId}/stats/encounter/${encounterId}`),
+    apiFetch<object>(`/campaigns/${campaignId}/stats/encounters/${encounterId}/stats`),
   session: (campaignId: string, sessionId: string) =>
     apiFetch<object>(`/campaigns/${campaignId}/stats/session/${sessionId}`),
   campaign: (campaignId: string) =>
-    apiFetch<object>(`/campaigns/${campaignId}/stats/campaign`),
+    apiFetch<object>(`/campaigns/${campaignId}/stats`),
 };
 
 // ---- Rest -------------------------------------------------------------------
@@ -1630,6 +1798,14 @@ export const rest = {
       `/campaigns/${campaignId}/rest/ready`,
       { method: 'POST' }
     ),
+  arcaneRecovery: (
+    campaignId: string,
+    data: { characterId: string; slots: Record<string, number> }
+  ) =>
+    apiFetch<{ spellSlots: Record<string, number>; arcaneRecoveryUsed: boolean }>(
+      `/campaigns/${campaignId}/rest/arcane-recovery`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
 };
 
 // ---- Rules ------------------------------------------------------------------
@@ -1661,4 +1837,57 @@ export const rules = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+};
+
+// ---------------------------------------------------------------------------
+// Spell resolver types (mirrors backend/src/services/spellResolvers.ts)
+// ---------------------------------------------------------------------------
+
+export interface DiceSpec {
+  count: number;
+  faces: number;
+  bonus?: number;
+  addsSpellMod?: boolean;
+}
+
+export type SpellResolverData =
+  | { kind: 'narration_only' }
+  | {
+      kind: 'attack_roll';
+      damageType: string;
+      diceBySlot?: Record<string, DiceSpec>;
+      diceByCharLevel?: Record<string, DiceSpec>;
+    }
+  | {
+      kind: 'save_half' | 'save_none';
+      save: string;
+      damageType: string;
+      diceBySlot?: Record<string, DiceSpec>;
+      diceByCharLevel?: Record<string, DiceSpec>;
+    }
+  | {
+      kind: 'auto_hit';
+      damageType: string;
+      dicePerDart: DiceSpec;
+      dartsPerSlot?: Record<string, number>;
+    }
+  | {
+      kind: 'heal';
+      diceBySlot: Record<string, DiceSpec>;
+      addsSpellMod: boolean;
+    };
+
+export interface SpellInfo {
+  name: string;
+  index: string;
+  castingTime: string;
+  concentration: boolean;
+  resolver: SpellResolverData;
+}
+
+export const spells = {
+  getResolvers: (names: string[]) => {
+    const params = names.map((n) => `names[]=${encodeURIComponent(n)}`).join('&');
+    return apiFetch<SpellInfo[]>(`/spells/resolver?${params}`);
+  },
 };

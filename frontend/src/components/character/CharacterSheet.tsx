@@ -3,18 +3,23 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Plus, Sparkles, Pencil, Trash2 } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import {
+  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
+} from '@/components/ui/dialog';
 import { characters } from '@/lib/api';
-import type { CharacterDetail } from '@/lib/api';
+import type { CharacterDetail, CharacterConditionPersistent, CustomAttackPayload } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { DdbSyncButton } from './DdbSyncButton';
 import { RulesLookupDrawer } from './RulesLookupDrawer';
 import { NotesEditor } from './NotesEditor';
 import { AvatarUploader } from './AvatarUploader';
+import { FeatureChargeCounter } from './FeatureChargeCounter';
 
 // ---------- Local types ----------
 
@@ -352,6 +357,285 @@ function CharacterSheetSkeleton() {
   );
 }
 
+// ---------- Custom Attack Dialog ----------
+
+const ABILITY_OPTIONS = [
+  { value: 'str', label: 'Strength' },
+  { value: 'dex', label: 'Dexterity' },
+  { value: 'con', label: 'Constitution' },
+  { value: 'int', label: 'Intelligence' },
+  { value: 'wis', label: 'Wisdom' },
+  { value: 'cha', label: 'Charisma' },
+  { value: 'none', label: 'None (flat bonus only)' },
+] as const;
+
+const DAMAGE_TYPES = [
+  'acid','bludgeoning','cold','fire','force','lightning',
+  'necrotic','piercing','poison','psychic','radiant','slashing','thunder',
+];
+
+const AOE_TYPES = ['cone','sphere','cube','line','cylinder'] as const;
+const SAVE_ABILITIES = ['Str','Dex','Con','Int','Wis','Cha'] as const;
+
+const emptyForm = (): CustomAttackPayload => ({
+  name: '',
+  abilityModifier: 'str',
+  proficient: true,
+  attackBonusOverride: null,
+  damage: null,
+  damageType: null,
+  secondaryDamage: null,
+  secondaryDamageType: null,
+  isMelee: true,
+  rangeNormal: null,
+  rangeLong: null,
+  aoeType: null,
+  aoeSize: null,
+  properties: [],
+  isSpell: false,
+  saveAbility: null,
+  saveDcOverride: null,
+  notes: null,
+  displayOrder: 0,
+});
+
+interface CustomAttackDialogProps {
+  open: boolean;
+  onClose: () => void;
+  campaignId: string;
+  characterId: string;
+  initial?: CustomAttackPayload & { id?: string };
+}
+
+function CustomAttackDialog({ open, onClose, campaignId, characterId, initial }: CustomAttackDialogProps) {
+  const queryClient = useQueryClient();
+  const [form, setForm] = useState<CustomAttackPayload & { id?: string }>(initial ?? emptyForm());
+  const isEdit = !!form.id;
+
+  // Reset form when dialog opens with new data
+  useState(() => { if (open) setForm(initial ?? emptyForm()); });
+
+  const saveMutation = useMutation<void>({
+    mutationFn: async () => {
+      if (isEdit) {
+        await characters.updateAttack(campaignId, characterId, form.id!, form);
+      } else {
+        await characters.createAttack(campaignId, characterId, form);
+      }
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) });
+      onClose();
+    },
+  });
+
+  function field(key: keyof CustomAttackPayload) {
+    return {
+      value: (form[key] ?? '') as string,
+      onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+        const raw = e.target.value;
+        setForm(f => ({ ...f, [key]: raw === '' ? null : raw }));
+      },
+    };
+  }
+
+  function numField(key: keyof CustomAttackPayload) {
+    return {
+      value: form[key] != null ? String(form[key]) : '',
+      onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+        const n = e.target.value === '' ? null : parseInt(e.target.value, 10);
+        setForm(f => ({ ...f, [key]: isNaN(n as number) ? null : n }));
+      },
+    };
+  }
+
+  function boolField(key: keyof CustomAttackPayload) {
+    return {
+      checked: !!form[key],
+      onChange: (e: React.ChangeEvent<HTMLInputElement>) =>
+        setForm(f => ({ ...f, [key]: e.target.checked })),
+    };
+  }
+
+  const inputClass = 'h-8 text-sm';
+  const selectClass = 'h-8 text-sm w-full rounded-md border border-input bg-background px-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
+  const labelClass = 'text-xs text-muted-foreground mb-1 block';
+
+  return (
+    <Dialog open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
+      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogHeader>
+          <DialogTitle>{isEdit ? 'Edit' : 'Add'} Custom Attack</DialogTitle>
+        </DialogHeader>
+
+        <div className="space-y-4 py-2">
+          {/* Name */}
+          <div>
+            <label className={labelClass}>Name *</label>
+            <Input className={inputClass} placeholder="e.g. Venom Strike" {...field('name')} />
+          </div>
+
+          {/* To-hit */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">To Hit</p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>Ability Modifier</label>
+                <select className={selectClass}
+                  value={form.abilityModifier}
+                  onChange={e => setForm(f => ({ ...f, abilityModifier: e.target.value as CustomAttackPayload['abilityModifier'] }))}>
+                  {ABILITY_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelClass}>Flat Bonus Override</label>
+                <Input className={inputClass} type="number" placeholder="e.g. 5" {...numField('attackBonusOverride')} />
+              </div>
+            </div>
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input type="checkbox" {...boolField('proficient')} />
+              Add proficiency bonus
+            </label>
+          </div>
+
+          {/* Damage */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Damage</p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>Damage Dice</label>
+                <Input className={inputClass} placeholder="e.g. 2d6+3" {...field('damage')} />
+              </div>
+              <div>
+                <label className={labelClass}>Damage Type</label>
+                <select className={selectClass} {...field('damageType')}>
+                  <option value="">— none —</option>
+                  {DAMAGE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>Secondary Damage</label>
+                <Input className={inputClass} placeholder="e.g. 1d4" {...field('secondaryDamage')} />
+              </div>
+              <div>
+                <label className={labelClass}>Secondary Type</label>
+                <select className={selectClass} {...field('secondaryDamageType')}>
+                  <option value="">— none —</option>
+                  {DAMAGE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Range */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Range</p>
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input type="checkbox" {...boolField('isMelee')} />
+              Melee attack
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>Normal Range (ft)</label>
+                <Input className={inputClass} type="number" placeholder="e.g. 30" {...numField('rangeNormal')} />
+              </div>
+              <div>
+                <label className={labelClass}>Long Range (ft)</label>
+                <Input className={inputClass} type="number" placeholder="e.g. 60" {...numField('rangeLong')} />
+              </div>
+            </div>
+          </div>
+
+          {/* AoE */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Area of Effect</p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>AoE Shape</label>
+                <select className={selectClass}
+                  value={form.aoeType ?? ''}
+                  onChange={e => setForm(f => ({ ...f, aoeType: e.target.value as CustomAttackPayload['aoeType'] || null }))}>
+                  <option value="">— none —</option>
+                  {AOE_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelClass}>AoE Size (ft)</label>
+                <Input className={inputClass} type="number" placeholder="e.g. 15" {...numField('aoeSize')} />
+              </div>
+            </div>
+          </div>
+
+          {/* Saving throw */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Saving Throw</p>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className={labelClass}>Save Ability</label>
+                <select className={selectClass}
+                  value={form.saveAbility ?? ''}
+                  onChange={e => setForm(f => ({ ...f, saveAbility: e.target.value as CustomAttackPayload['saveAbility'] || null }))}>
+                  <option value="">— none —</option>
+                  {SAVE_ABILITIES.map(a => <option key={a} value={a}>{a}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className={labelClass}>Save DC Override</label>
+                <Input className={inputClass} type="number" placeholder="e.g. 14" {...numField('saveDcOverride')} />
+              </div>
+            </div>
+          </div>
+
+          {/* Flags & Properties */}
+          <div className="rounded-md border border-border p-3 space-y-3">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Properties</p>
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input type="checkbox" {...boolField('isSpell')} />
+              This is a spell attack
+            </label>
+            <div>
+              <label className={labelClass}>Properties (comma-separated)</label>
+              <Input
+                className={inputClass}
+                placeholder="e.g. Finesse, Light, Thrown"
+                value={form.properties.join(', ')}
+                onChange={e => setForm(f => ({
+                  ...f,
+                  properties: e.target.value.split(',').map(s => s.trim()).filter(Boolean),
+                }))}
+              />
+            </div>
+          </div>
+
+          {/* Notes */}
+          <div>
+            <label className={labelClass}>Notes</label>
+            <textarea
+              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm min-h-[60px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring resize-none"
+              placeholder="Optional description or usage note..."
+              value={form.notes ?? ''}
+              onChange={e => setForm(f => ({ ...f, notes: e.target.value || null }))}
+            />
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" size="sm" onClick={onClose}>Cancel</Button>
+          <Button
+            size="sm"
+            disabled={!form.name.trim() || saveMutation.isPending}
+            onClick={() => saveMutation.mutate()}
+          >
+            {saveMutation.isPending ? 'Saving…' : isEdit ? 'Save Changes' : 'Add Attack'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 // ---------- Overview tab ----------
 
 interface OverviewTabProps {
@@ -366,6 +650,23 @@ function OverviewTab({
   campaignId,
   characterId,
 }: OverviewTabProps) {
+  const queryClient = useQueryClient();
+  const [attackDialog, setAttackDialog] = useState<{
+    open: boolean;
+    initial?: CustomAttackPayload & { id?: string };
+  }>({ open: false });
+
+  const deleteAttackMutation = useMutation({
+    mutationFn: (attackId: string) => characters.deleteAttack(campaignId, characterId, attackId),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) }),
+  });
+
+  const { data: persistentConditions = [] } = useQuery<CharacterConditionPersistent[]>({
+    queryKey: queryKeys.characters.conditions(campaignId, characterId),
+    queryFn: () => characters.getConditions(campaignId, characterId),
+    enabled: !!campaignId && !!characterId,
+  });
+
   const avatarUrl = character.avatarUrl ?? character.avatar_url ?? null;
   const savingThrowData = character.savingThrows ?? {};
   const skillData = character.skills ?? {};
@@ -414,9 +715,16 @@ function OverviewTab({
         <div className="flex items-start gap-3 min-w-0">
           <AvatarUploader campaignId={campaignId} characterId={characterId} avatarUrl={avatarUrl} />
           <div className="min-w-0">
-            <h1 className="text-2xl font-[family-name:var(--font-display)] text-foreground leading-tight truncate">
-              {character.name}
-            </h1>
+            <div className="flex items-center gap-2 min-w-0">
+              <h1 className="text-2xl font-[family-name:var(--font-display)] text-foreground leading-tight truncate">
+                {character.name}
+              </h1>
+              {character.inspiration ? (
+                <span title="Inspiration" className="shrink-0 text-amber-400">
+                  <Sparkles className="h-5 w-5" aria-hidden />
+                </span>
+              ) : null}
+            </div>
             <div className="flex items-center gap-2 mt-1 flex-wrap">
               <Badge variant="secondary" className="text-xs">
                 {character.class} {character.level}
@@ -445,6 +753,30 @@ function OverviewTab({
 
       {/* HP */}
       <HpSection character={character} campaignId={campaignId} characterId={characterId} />
+
+      {persistentConditions.length > 0 && (
+        <div>
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
+            Conditions
+          </h2>
+          <div className="flex flex-wrap gap-2">
+            {persistentConditions.map((c) => (
+              <Badge
+                key={c.id}
+                variant="secondary"
+                className="text-xs font-normal"
+                title={
+                  [c.source ? `Source: ${c.source}` : null, c.notes ?? null]
+                    .filter(Boolean)
+                    .join('\n') || undefined
+                }
+              >
+                {c.condition}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Ability scores */}
       <div>
@@ -594,23 +926,99 @@ function OverviewTab({
       </div>
 
       <div>
-        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
-          Attacks
-        </h2>
+        <div className="flex items-center justify-between mb-2">
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+            Attacks
+          </h2>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            onClick={() => setAttackDialog({ open: true, initial: undefined })}
+          >
+            <Plus className="h-3 w-3 mr-1" />
+            Add
+          </Button>
+        </div>
         <div className="space-y-2">
           {(character.attacks ?? []).length > 0 ? (
             (character.attacks ?? []).map((attack, idx) => (
-              <div key={`${attack.name}-${idx}`} className="rounded-lg border border-border px-3 py-2">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-sm font-medium text-foreground">{attack.name}</span>
-                  <span className="text-sm text-foreground">{formatMod(attack.attackBonus)} to hit</span>
+              <div key={attack.id ?? `${attack.name}-${idx}`} className="rounded-lg border border-border px-3 py-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-sm font-medium text-foreground">{attack.name}</span>
+                      {attack.source === 'custom' && (
+                        <Badge variant="outline" className="text-[10px] py-0 h-4">custom</Badge>
+                      )}
+                      {attack.isSpell && (
+                        <Badge variant="outline" className="text-[10px] py-0 h-4">spell</Badge>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      {attack.saveAbility
+                        ? `DC ${attack.saveDc ?? '?'} ${attack.saveAbility} save`
+                        : `${formatMod(attack.attackBonus)} to hit`}
+                      {attack.damage
+                        ? ` · ${attack.damage}${attack.damageType ? ` ${attack.damageType}` : ''}`
+                        : ''}
+                      {attack.secondaryDamage
+                        ? ` + ${attack.secondaryDamage}${attack.secondaryDamageType ? ` ${attack.secondaryDamageType}` : ''}`
+                        : ''}
+                      {attack.range ? ` · ${attack.range}` : ''}
+                      {attack.aoeType ? ` · ${attack.aoeSize ?? '?'}ft ${attack.aoeType}` : ''}
+                      {attack.properties && attack.properties.length > 0 ? ` · ${attack.properties.join(', ')}` : ''}
+                    </p>
+                    {attack.notes && (
+                      <p className="mt-0.5 text-xs text-muted-foreground italic">{attack.notes}</p>
+                    )}
+                  </div>
+                  {attack.source === 'custom' && attack.id && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 p-0"
+                        onClick={() => setAttackDialog({
+                          open: true,
+                          initial: {
+                            id: attack.id,
+                            name: attack.name,
+                            abilityModifier: 'str',
+                            proficient: true,
+                            attackBonusOverride: attack.attackBonus,
+                            damage: attack.damage,
+                            damageType: attack.damageType,
+                            secondaryDamage: attack.secondaryDamage ?? null,
+                            secondaryDamageType: attack.secondaryDamageType ?? null,
+                            isMelee: attack.isMelee ?? true,
+                            rangeNormal: null,
+                            rangeLong: null,
+                            aoeType: (attack.aoeType as CustomAttackPayload['aoeType']) ?? null,
+                            aoeSize: attack.aoeSize ?? null,
+                            properties: attack.properties ?? [],
+                            isSpell: attack.isSpell ?? false,
+                            saveAbility: (attack.saveAbility as CustomAttackPayload['saveAbility']) ?? null,
+                            saveDcOverride: attack.saveDc ?? null,
+                            notes: attack.notes ?? null,
+                            displayOrder: 0,
+                          },
+                        })}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 p-0 text-destructive hover:text-destructive"
+                        disabled={deleteAttackMutation.isPending}
+                        onClick={() => deleteAttackMutation.mutate(attack.id!)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </Button>
+                    </div>
+                  )}
                 </div>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {attack.damage ? `${attack.damage}${attack.damageType ? ` ${attack.damageType}` : ''}` : 'Damage varies'}
-                  {attack.range ? ` · Range ${attack.range}` : ''}
-                  {attack.properties.length > 0 ? ` · ${attack.properties.join(', ')}` : ''}
-                  {attack.source ? ` · ${attack.source.charAt(0).toUpperCase()}${attack.source.slice(1)}` : ''}
-                </p>
               </div>
             ))
           ) : (
@@ -620,6 +1028,14 @@ function OverviewTab({
           )}
         </div>
       </div>
+
+      <CustomAttackDialog
+        open={attackDialog.open}
+        onClose={() => setAttackDialog({ open: false })}
+        campaignId={campaignId}
+        characterId={characterId}
+        initial={attackDialog.initial}
+      />
 
       {/* Currency */}
       {character.currency && (
@@ -686,9 +1102,10 @@ interface FeaturesTabProps {
   onOpenDrawer: (slug: string, type: 'spell' | 'condition' | 'feat') => void;
 }
 
-function TraitRow({ trait }: { trait: CharacterTrait }) {
+function TraitRow({ trait, onLookup }: { trait: CharacterTrait; onLookup?: () => void }) {
   const [expanded, setExpanded] = useState(false);
   const hasDescription = Boolean(trait.description);
+  const isClickable = hasDescription || Boolean(onLookup);
   const subtitle = [
     trait.className,
     trait.subclass,
@@ -697,14 +1114,22 @@ function TraitRow({ trait }: { trait: CharacterTrait }) {
     .filter(Boolean)
     .join(' · ');
 
+  function handleClick() {
+    if (hasDescription) {
+      setExpanded((v) => !v);
+    } else if (onLookup) {
+      onLookup();
+    }
+  }
+
   return (
     <button
       type="button"
-      onClick={() => hasDescription && setExpanded((v) => !v)}
-      disabled={!hasDescription}
+      onClick={isClickable ? handleClick : undefined}
+      disabled={!isClickable}
       className={[
         'w-full text-left px-3 py-2.5 block',
-        hasDescription ? 'cursor-pointer hover:bg-muted/30 transition-colors' : 'cursor-default',
+        isClickable ? 'cursor-pointer hover:bg-muted/30 transition-colors' : 'cursor-default',
       ].join(' ')}
     >
       <div className="text-sm font-medium text-foreground">{trait.name}</div>
@@ -725,8 +1150,47 @@ function TraitRow({ trait }: { trait: CharacterTrait }) {
   );
 }
 
-function FeaturesTab({ character }: FeaturesTabProps) {
+function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: FeaturesTabProps) {
+  const queryClient = useQueryClient();
   const traits = (character.traits ?? []) as CharacterTrait[];
+
+  // Build a name-keyed map from character.features for charge tracking
+  const featureByName = new Map<string, {
+    remaining: number;
+    max: number;
+    rawName: string;
+  }>();
+  for (const f of character.features ?? []) {
+    const rawName = ((f as unknown as { featureName?: string }).featureName ?? f.name ?? '');
+    const key = rawName.toLowerCase();
+    const max = f.usesMax ?? 0;
+    if (key && max > 0) {
+      featureByName.set(key, { remaining: f.usesRemaining ?? 0, max, rawName });
+    }
+  }
+
+  const featuresMut = useMutation({
+    mutationFn: (updated: Array<{ featureName: string; usesRemaining: number }>) =>
+      characters.updateResources(campaignId, characterId, { features: updated }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.characters.detail(campaignId, characterId),
+      });
+    },
+  });
+
+  function updateCharge(rawName: string, delta: number) {
+    const allFeatures = character.features ?? [];
+    const updated = allFeatures.map((f) => {
+      const name = ((f as unknown as { featureName?: string }).featureName ?? f.name ?? '');
+      const newRemaining =
+        name.toLowerCase() === rawName.toLowerCase()
+          ? Math.max(0, Math.min(f.usesMax ?? 0, (f.usesRemaining ?? 0) + delta))
+          : (f.usesRemaining ?? 0);
+      return { featureName: name, usesRemaining: newRemaining };
+    });
+    featuresMut.mutate(updated);
+  }
 
   if (traits.length === 0) {
     return (
@@ -757,9 +1221,39 @@ function FeaturesTab({ character }: FeaturesTabProps) {
               {TRAIT_GROUP_LABELS[source]}
             </h2>
             <div className="bg-card rounded-lg border border-border divide-y divide-border">
-              {items.map((trait, idx) => (
-                <TraitRow key={`${trait.slug}-${trait.level ?? 'x'}-${idx}`} trait={trait} />
-              ))}
+              {items.map((trait, idx) => {
+                const featureData = featureByName.get(trait.name.toLowerCase());
+                const key = `${trait.slug}-${trait.level ?? 'x'}-${idx}`;
+                // Only use the external feats API for actual D&D feats — class/subclass/
+                // race/background features are not in that catalog and would 404.
+                const isFeat = trait.source === 'feat';
+                const lookup = isFeat && trait.slug
+                  ? () => onOpenDrawer(trait.slug, 'feat')
+                  : undefined;
+                if (featureData) {
+                  return (
+                    <div key={key} className="px-3">
+                      <FeatureChargeCounter
+                        name={trait.name}
+                        description={trait.description || undefined}
+                        charges={featureData.remaining}
+                        chargesMax={featureData.max}
+                        onDecrement={() => updateCharge(featureData.rawName, -1)}
+                        onIncrement={() => updateCharge(featureData.rawName, 1)}
+                        isUpdating={featuresMut.isPending}
+                        onLookup={lookup}
+                      />
+                    </div>
+                  );
+                }
+                return (
+                  <TraitRow
+                    key={key}
+                    trait={trait}
+                    onLookup={lookup}
+                  />
+                );
+              })}
             </div>
           </section>
         );

@@ -34,6 +34,22 @@ const DAMAGE_TYPES = new Set([
   'thunder',
 ]);
 
+const DAMAGE_TYPE_BY_ID: Record<number, string> = {
+  1:  'bludgeoning',
+  2:  'piercing',
+  3:  'slashing',
+  4:  'necrotic',
+  5:  'radiant',
+  6:  'lightning',
+  7:  'thunder',
+  8:  'fire',
+  9:  'cold',
+  10: 'poison',
+  11: 'psychic',
+  12: 'acid',
+  13: 'force',
+};
+
 export interface DdbModifier {
   type?: string;
   subType?: string;
@@ -89,7 +105,22 @@ export interface DdbCharacterDataLike {
   pactMagic?: Array<{ level?: number; used?: number; available?: number }>;
   spells?: Record<string, Array<Record<string, unknown>> | undefined>;
   classSpells?: Array<{ characterClassId?: number; spells?: Array<Record<string, unknown>> }>;
-  actions?: Record<string, Array<Record<string, unknown>> | undefined>;
+  actions?: Record<string, Array<{
+    name?: unknown;
+    displayAsAttack?: unknown;
+    attackTypeRange?: unknown;
+    abilityModifierStatId?: unknown;
+    isProficient?: unknown;
+    dice?: {
+      diceCount?: number | null;
+      diceValue?: number | null;
+      fixedValue?: number | null;
+      diceString?: string | null;
+    } | null;
+    damageTypeId?: unknown;
+    range?: unknown;
+    longRange?: unknown;
+  }> | undefined>;
   conditions?: Array<{ name?: string } | string> | null;
   inspiration?: boolean | null;
 }
@@ -117,13 +148,23 @@ export interface SpellcastingComputed {
 }
 
 export interface AttackComputed {
+  id?: string;                    // UUID — present only on custom attacks
   name: string;
   attackBonus: number;
   damage: string | null;
   damageType: string | null;
+  secondaryDamage?: string | null;
+  secondaryDamageType?: string | null;
   range: string | null;
   properties: string[];
-  source: string;
+  source: string;                 // 'weapon' | 'action' | 'custom'
+  isMelee?: boolean;
+  isSpell?: boolean;
+  saveDc?: number | null;
+  saveAbility?: string | null;
+  aoeType?: string | null;
+  aoeSize?: number | null;
+  notes?: string | null;
 }
 
 export interface DdbComputedSnapshot {
@@ -216,14 +257,19 @@ export function computeSpeeds(d: DdbCharacterDataLike): DdbComputedSnapshot['spe
   const mods = flattenModifiers(d.modifiers);
   for (const mod of mods) {
     const sub = lower(mod.subType);
+    const isSet = lower(mod.type) === 'set';
     const value = typeof mod.value === 'number' ? mod.value : 0;
     if (!value) continue;
+    if (sub === 'set-base-speed' || (isSet && sub.includes('speed-walking'))) { out.walk = Math.max(out.walk, value); continue; }
     if (sub.includes('speed-walking') || sub === 'unarmored-movement') out.walk += value;
+    if (isSet && sub.includes('speed-flying')) { out.fly = Math.max(out.fly, value); continue; }
     if (sub.includes('speed-flying')) out.fly += value;
+    if (isSet && sub.includes('speed-swimming')) { out.swim = Math.max(out.swim, value); continue; }
     if (sub.includes('speed-swimming')) out.swim += value;
+    if (isSet && sub.includes('speed-climbing')) { out.climb = Math.max(out.climb, value); continue; }
     if (sub.includes('speed-climbing')) out.climb += value;
+    if (isSet && sub.includes('speed-burrowing')) { out.burrow = Math.max(out.burrow, value); continue; }
     if (sub.includes('speed-burrowing')) out.burrow += value;
-    if (sub === 'set-base-speed') out.walk = value;
   }
   for (const custom of d.customSpeeds ?? []) {
     const name = lower(custom.name ?? custom.type);
@@ -581,12 +627,48 @@ export function computeAttacks(
       const name = typeof action.name === 'string' ? action.name : null;
       if (!name) continue;
       if (!action.displayAsAttack && !action.attackTypeRange) continue;
+
+      // Derive attack bonus from the action's ability stat + proficiency
+      const abilityStatId = typeof action.abilityModifierStatId === 'number' ? action.abilityModifierStatId : null;
+      const abilityKey = abilityStatId ? (ABILITY_BY_ID[abilityStatId] ?? null) : null;
+      const abilityBonus = abilityKey ? abilityMod(abilities[abilityKey]) : 0;
+      const isProficient = action.isProficient === true;
+      const attackBonus = abilityBonus + (isProficient ? proficiencyBonus : 0);
+
+      // Build damage string from dice info
+      const dice = action.dice ?? null;
+      let damage: string | null = null;
+      if (dice) {
+        if (typeof dice.diceString === 'string' && dice.diceString) {
+          damage = dice.diceString;
+        } else if (dice.diceCount && dice.diceValue) {
+          const bonusSuffix = abilityBonus > 0 ? `+${abilityBonus}` : abilityBonus < 0 ? `${abilityBonus}` : '';
+          damage = `${dice.diceCount}d${dice.diceValue}${bonusSuffix}`;
+        } else if (typeof dice.fixedValue === 'number' && dice.fixedValue !== null) {
+          // Flat damage (e.g. Unarmed Strike = 1 + STR mod)
+          const total = dice.fixedValue + abilityBonus;
+          if (total > 0) damage = `+${total}`;
+        }
+      }
+
+      // Map numeric damage type ID to a name string
+      const damageTypeId = typeof action.damageTypeId === 'number' ? action.damageTypeId : null;
+      const damageType = damageTypeId ? (DAMAGE_TYPE_BY_ID[damageTypeId] ?? null) : null;
+
+      // Derive range label from attackTypeRange (1 = melee, 2 = ranged)
+      const attackTypeRange = typeof action.attackTypeRange === 'number' ? action.attackTypeRange : null;
+      const rangeVal = typeof action.range === 'number' ? action.range : null;
+      const longRangeVal = typeof action.longRange === 'number' ? action.longRange : null;
+      const range = attackTypeRange === 2 && rangeVal
+        ? `${rangeVal}${longRangeVal ? `/${longRangeVal}` : ''} ft`
+        : null;
+
       out.push({
         name,
-        attackBonus: 0,
-        damage: null,
-        damageType: null,
-        range: null,
+        attackBonus,
+        damage,
+        damageType,
+        range,
         properties: [],
         source: 'action',
       });

@@ -321,6 +321,38 @@ const ModeSchema = z.object({
   restType: z.enum(['short', 'long']).optional(),
 });
 
+async function restoreWarlockPactSlots(campaignId: string): Promise<void> {
+  const { rows: chars } = await query<{
+    id: string;
+    spellcasting: Array<{ className: string; slotsMax: Record<string, number> }> | null;
+    spell_slots:  Record<string, number> | null;
+  }>(
+    `SELECT id, spellcasting, spell_slots FROM characters WHERE campaign_id = $1`,
+    [campaignId]
+  );
+
+  for (const ch of chars) {
+    if (!ch.spellcasting || !ch.spell_slots) continue;
+    const warlock = ch.spellcasting.find((sc) => sc.className.toLowerCase() === 'warlock');
+    if (!warlock?.slotsMax) continue;
+
+    const updated = { ...ch.spell_slots };
+    let changed = false;
+    for (const [level, maxCount] of Object.entries(warlock.slotsMax)) {
+      if ((maxCount ?? 0) > 0) {
+        updated[level] = maxCount;
+        changed = true;
+      }
+    }
+    if (!changed) continue;
+
+    await query(
+      `UPDATE characters SET spell_slots = $1::jsonb, updated_at = NOW() WHERE id = $2 AND campaign_id = $3`,
+      [JSON.stringify(updated), ch.id, campaignId]
+    );
+  }
+}
+
 // POST /v1/campaigns/:campaignId/mode
 router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Response) => {
   const { userId } = req.user!;
@@ -356,11 +388,72 @@ router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Resp
       [campaignId, campaign.activeSessionId ?? null, restType]
     );
   } else {
+    // Read the rest type before closing, so we know what to restore.
+    const { rows: [activeRest] } = await query<{ restType: 'short' | 'long' | null }>(
+      `SELECT rest_type AS "restType" FROM rest_events WHERE campaign_id = $1 AND status = 'active' LIMIT 1`,
+      [campaignId]
+    );
+
     await query(
       `UPDATE rest_events SET status = 'completed', ended_at = NOW()
         WHERE campaign_id = $1 AND status = 'active'`,
       [campaignId]
     );
+
+    if (activeRest?.restType === 'long') {
+      await query(
+        `UPDATE characters
+            SET spell_slots          = COALESCE(CASE WHEN spell_slots_max IS NOT NULL AND spell_slots_max != '{}'::jsonb THEN spell_slots_max ELSE spell_slots END, spell_slots),
+                arcane_recovery_used = false,
+                hit_dice_current     = LEAST(
+                  level,
+                  GREATEST(1, COALESCE(hit_dice_current, level) + GREATEST(1, FLOOR(level::numeric / 2)::smallint))
+                ),
+                features = CASE
+                  WHEN features IS NOT NULL AND jsonb_array_length(features) > 0 THEN (
+                    SELECT jsonb_agg(
+                      CASE WHEN f->>'rechargeOn' IS NOT NULL AND (f->>'usesMax') IS NOT NULL
+                        THEN f || jsonb_build_object('usesRemaining', (f->>'usesMax')::int)
+                        ELSE f
+                      END
+                    ) FROM jsonb_array_elements(features) AS f
+                  )
+                  ELSE features
+                END,
+                updated_at = NOW()
+          WHERE campaign_id = $1`,
+        [campaignId]
+      );
+    } else if (activeRest?.restType === 'short') {
+      await restoreWarlockPactSlots(campaignId);
+      await query(
+        `UPDATE characters
+            SET features = CASE
+                  WHEN features IS NOT NULL AND jsonb_array_length(features) > 0 THEN (
+                    SELECT jsonb_agg(
+                      CASE WHEN f->>'rechargeOn' = 'short' AND (f->>'usesMax') IS NOT NULL
+                        THEN f || jsonb_build_object('usesRemaining', (f->>'usesMax')::int)
+                        ELSE f
+                      END
+                    ) FROM jsonb_array_elements(features) AS f
+                  )
+                  ELSE features
+                END,
+                updated_at = NOW()
+          WHERE campaign_id = $1`,
+        [campaignId]
+      );
+    }
+
+    if (activeRest?.restType === 'long' || activeRest?.restType === 'short') {
+      const { rows: chars } = await query<{ id: string }>(
+        `SELECT id FROM characters WHERE campaign_id = $1`,
+        [campaignId]
+      );
+      for (const ch of chars) {
+        await publish(campaignId, 'character.resources_updated', { campaignId, characterId: ch.id });
+      }
+    }
   }
 
   await publish(campaignId, 'campaign.mode_changed', {

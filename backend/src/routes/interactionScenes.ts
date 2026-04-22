@@ -82,6 +82,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
       eventType: 'scene_started',
       actor: { userId: dmUserId },
       visibility: 'public',
+      sceneLocal: true,
       originatedVia: 'dm_direct',
       summary: `Scene started: ${body.name}`,
       data: { sceneId: scene.sceneId, name: body.name },
@@ -176,6 +177,7 @@ router.post('/:sceneId/note', requireAuth, async (req: AuthRequest, res: Respons
     eventType: 'scene_note',
     actor: { userId: req.user!.userId },
     visibility: 'public',
+    sceneLocal: true,
     originatedVia: 'dm_direct',
     summary: body.note,
     data: { sceneId },
@@ -195,18 +197,24 @@ router.post('/:sceneId/end', requireAuth, async (req: AuthRequest, res: Response
   const { campaignId, sceneId } = req.params;
   const dmUserId = req.user!.userId;
   await assertRole(dmUserId, campaignId, 'dm');
-  const body = z.object({ finalSummary: z.string().min(1).max(4000) }).parse(req.body ?? {});
+  const body = z.object({ finalSummary: z.string().max(4000).optional() }).parse(req.body ?? {});
+  const summaryInput = (body.finalSummary ?? '').trim();
 
-  const { rows: [scene] } = await query<{ name: string; sessionId: string | null }>(
+  const { rows: [scene] } = await query<{ name: string; sessionId: string | null; finalSummary: string }>(
     `UPDATE interaction_scenes
         SET status = 'ended',
             ended_at = NOW(),
-            final_summary = $1
+            final_summary = CASE
+              WHEN NULLIF(TRIM($1::text), '') IS NOT NULL THEN TRIM($1::text)
+              ELSE 'Scene ended: ' || name || '.'
+            END
       WHERE id = $2 AND campaign_id = $3 AND status = 'active'
-      RETURNING name, session_id AS "sessionId"`,
-    [body.finalSummary, sceneId, campaignId]
+      RETURNING name, session_id AS "sessionId", final_summary AS "finalSummary"`,
+    [summaryInput, sceneId, campaignId]
   );
   if (!scene) throw new AppError(404, 'Active scene not found');
+
+  const finalSummary = scene.finalSummary;
 
   const event = await emitTimelineEvent({
     campaignId,
@@ -216,8 +224,9 @@ router.post('/:sceneId/end', requireAuth, async (req: AuthRequest, res: Response
     eventType: 'scene_ended',
     actor: { userId: dmUserId },
     visibility: 'public',
+    sceneLocal: true,
     originatedVia: 'dm_direct',
-    summary: body.finalSummary,
+    summary: finalSummary,
     data: { sceneId },
     refs: [{ entityType: 'scene', entityId: sceneId, label: scene.name }],
   });

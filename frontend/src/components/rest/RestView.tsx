@@ -1,8 +1,8 @@
 'use client';
 
 import { useQuery } from '@tanstack/react-query';
-import { Moon } from 'lucide-react';
-import { rest, characters, RestActiveState, Character } from '@/lib/api';
+import { Moon, Sparkles } from 'lucide-react';
+import { rest, characters, RestActiveState, Character, CharacterDetail } from '@/lib/api';
 import { useDndStore } from '@/store';
 import { queryKeys } from '@/lib/queryClient';
 import { ShortRestPlayerCard } from './ShortRestPlayerCard';
@@ -46,6 +46,17 @@ export function RestView({ isDm }: RestViewProps) {
     enabled: !!activeCampaignId,
   });
 
+  // For the long rest preview, fetch the current player's own character detail
+  const myCharacterId = characterList?.find(
+    (c) => (c as Character & { ownerId?: string }).ownerId === currentUser?.userId
+  )?.characterId ?? null;
+
+  const { data: myCharacter } = useQuery<CharacterDetail>({
+    queryKey: queryKeys.characters.detail(activeCampaignId ?? '', myCharacterId ?? ''),
+    queryFn: () => characters.get(activeCampaignId!, myCharacterId!),
+    enabled: !!activeCampaignId && !!myCharacterId,
+  });
+
   if (!activeCampaignId || !currentUser) {
     return null;
   }
@@ -84,6 +95,15 @@ export function RestView({ isDm }: RestViewProps) {
   const restId = activeRest?.restId ?? '';
 
   if (restType === 'long') {
+    const longRestFeatures = (myCharacter?.features ?? []).filter(
+      (f) => (f.rechargeOn === 'long' || f.rechargeOn === 'short' || f.rechargeOn === 'dawn') && (f.usesMax ?? 0) > 0
+    );
+    const hitDiceRecovery = myCharacter
+      ? Math.max(1, Math.floor(myCharacter.level / 2))
+      : null;
+    const hasSpells = myCharacter?.spellSlotsMax != null &&
+      Object.values(myCharacter.spellSlotsMax).some((v) => (v as number) > 0);
+
     return (
       <div className="min-h-screen bg-background flex items-center justify-center p-6">
         <div className="w-full max-w-2xl space-y-6">
@@ -95,12 +115,44 @@ export function RestView({ isDm }: RestViewProps) {
                   Long Rest in Progress
                 </h2>
                 <p className="text-sm text-muted-foreground">
-                  The party is taking a long rest. The DM will end the rest
-                  when ready — all HP and resources will be restored.
+                  The DM will end the rest when ready.
                 </p>
               </div>
             </CardContent>
           </Card>
+
+          {myCharacter && (
+            <Card className="bg-card border-border">
+              <CardContent className="pt-5 pb-5 space-y-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-indigo-400" />
+                  <p className="text-sm font-semibold text-foreground">On completion</p>
+                </div>
+                <ul className="space-y-1.5 text-sm text-muted-foreground">
+                  <li>• HP restored to maximum ({myCharacter.hpMax})</li>
+                  {hasSpells && <li>• All spell slots restored</li>}
+                  {hitDiceRecovery != null && (
+                    <li>
+                      • Hit dice +{hitDiceRecovery} recovered
+                      {myCharacter.hitDiceCurrent != null && (
+                        <span className="text-xs text-zinc-500 ml-1">
+                          ({Math.min(myCharacter.level, myCharacter.hitDiceCurrent + hitDiceRecovery)}/{myCharacter.level} total)
+                        </span>
+                      )}
+                    </li>
+                  )}
+                  {longRestFeatures.length > 0 && (
+                    <li>
+                      • Features recharge:{' '}
+                      <span className="text-foreground">
+                        {longRestFeatures.map((f) => f.name).join(', ')}
+                      </span>
+                    </li>
+                  )}
+                </ul>
+              </CardContent>
+            </Card>
+          )}
 
           {isDm && (
             <DmRestProgress campaignId={activeCampaignId} restType="long" />

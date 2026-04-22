@@ -8,9 +8,10 @@ interface Props {
   campaignId: string;
   sessionId: string;
   sessionName: string | null;
+  isDm?: boolean;
 }
 
-export function EndSessionButton({ campaignId, sessionId, sessionName }: Props) {
+export function EndSessionButton({ campaignId, sessionId, sessionName, isDm }: Props) {
   const [open, setOpen] = useState(false);
 
   return (
@@ -30,6 +31,7 @@ export function EndSessionButton({ campaignId, sessionId, sessionName }: Props) 
         sessionName={sessionName}
         open={open}
         onOpenChange={setOpen}
+        isDm={isDm}
       />
     </>
   );

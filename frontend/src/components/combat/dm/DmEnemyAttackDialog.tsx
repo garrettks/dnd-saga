@@ -15,6 +15,7 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DieIcon } from '@/components/ui/DieIcon';
+import { DieSelect } from '@/components/ui/DieSelect';
 import type { EncounterCombatant } from '@/components/combat/CombatView';
 
 interface Props {
@@ -182,7 +183,8 @@ export function DmEnemyAttackDialog({
     setToHit(null);
     setFinalResult(null);
     actionLoggedRef.current = false;
-  }, [open, attacker.combatantId, availableAttacks.length]);
+    attackMutation.reset();
+  }, [open, attacker.combatantId, availableAttacks.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const targets = useMemo(
     () =>
@@ -224,12 +226,26 @@ export function DmEnemyAttackDialog({
     const autoMiss = d20 === 1;
     const targetAc = target.ac ?? null;
     const isHit = !autoMiss && (targetAc === null || isCritical || total >= targetAc);
-    setToHit({ d20, total, hit: isHit, critical: isCritical });
+    const resolved = { d20, total, hit: isHit, critical: isCritical };
+    setToHit(resolved);
     if (!isHit) {
+      // Auto-log the miss immediately — no manual button needed.
+      const b = parseInt(d20B, 10);
+      attackMutation.mutate({
+        attackerId: attacker.combatantId,
+        targetId: target.combatantId,
+        d20FaceValue: a,
+        d20FaceValue2: needSecondD20 && !isNaN(b) ? b : undefined,
+        damageDice: [],
+        damageBonus: selectedAttack.damageBonus,
+        damageType: selectedAttack.damageType || undefined,
+        attackBonus: selectedAttack.attackBonus,
+        advantage,
+      });
       setStage('miss');
     } else {
       setDamageDice(
-        Array.from({ length: (isCritical ? 2 : 1) * selectedAttack.diceCount }, () => '')
+        Array.from({ length: selectedAttack.diceCount }, () => '')
       );
       setStage('damage');
     }
@@ -272,26 +288,21 @@ export function DmEnemyAttackDialog({
     },
   });
 
-  function submitAttack(kind: 'damage' | 'miss') {
+  function submitAttack() {
     if (!selectedAttack || !target || !toHit) return;
-    const faces =
-      kind === 'damage'
-        ? damageDice.map((v) => parseInt(v, 10) || 0)
-        : [0];
     const a = parseInt(d20A, 10);
     const b = parseInt(d20B, 10);
-    const payload: AttackRequest = {
+    attackMutation.mutate({
       attackerId: attacker.combatantId,
       targetId: target.combatantId,
       d20FaceValue: a,
       d20FaceValue2: needSecondD20 && !isNaN(b) ? b : undefined,
-      damageDice: faces,
+      damageDice: damageDice.map((v) => parseInt(v, 10) || 0),
       damageBonus: selectedAttack.damageBonus,
       damageType: selectedAttack.damageType || undefined,
       attackBonus: selectedAttack.attackBonus,
       advantage,
-    };
-    attackMutation.mutate(payload);
+    });
   }
 
   function close() {
@@ -376,14 +387,16 @@ export function DmEnemyAttackDialog({
                   </label>
                   <label className="text-[11px] uppercase text-muted-foreground">
                     Sides
-                    <Input
-                      type="number"
-                      min={0}
+                    <select
                       value={manualDiceSides}
                       onChange={(e) => setManualDiceSides(e.target.value)}
-                      className="h-8 mt-1"
+                      className="h-8 mt-1 w-full rounded-md border border-input bg-background px-2 text-xs"
                       disabled={stage !== 'to_hit'}
-                    />
+                    >
+                      {[4, 6, 8, 10, 12, 20, 100].map((s) => (
+                        <option key={s} value={s}>d{s}</option>
+                      ))}
+                    </select>
                   </label>
                   <label className="text-[11px] uppercase text-muted-foreground">
                     Dmg bonus
@@ -506,22 +519,12 @@ export function DmEnemyAttackDialog({
                 d20 {toHit.d20} · total {toHit.total} vs AC {target.ac ?? '—'}
                 {advantage !== 'none' ? ` (${advantage})` : ''}
               </p>
-              <div className="flex gap-2">
-                <Button
-                  variant="outline"
-                  className="flex-1"
-                  onClick={() => submitAttack('miss')}
-                  disabled={attackMutation.isPending}
-                >
-                  {attackMutation.isPending ? 'Logging…' : 'Log Miss'}
-                </Button>
-                <Button variant="ghost" className="flex-1" onClick={close}>
-                  Close
-                </Button>
-              </div>
               {attackMutation.isError && (
                 <p className="text-xs text-destructive">Failed to log miss.</p>
               )}
+              <Button variant="outline" className="w-full" onClick={close} disabled={attackMutation.isPending}>
+                {attackMutation.isPending ? 'Logging…' : 'Close'}
+              </Button>
             </div>
           )}
 
@@ -593,7 +596,7 @@ export function DmEnemyAttackDialog({
 
               <Button
                 className="w-full"
-                onClick={() => submitAttack('damage')}
+                onClick={() => submitAttack()}
                 disabled={
                   attackMutation.isPending ||
                   (selectedAttack.diceCount > 0 &&

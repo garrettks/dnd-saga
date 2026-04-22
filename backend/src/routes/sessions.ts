@@ -121,9 +121,7 @@ router.post('/:sessionId/end', requireAuth, async (req: AuthRequest, res: Respon
 
   await publish(campaignId, 'session.ended', { campaignId, sessionId, endedAt: session!.endedAt });
 
-  // Phase 1: synthesize a placeholder recap from the structured timeline. The
-  // legacy scribe_entries / session_events fan-in is gone; the rich AI recap
-  // pipeline lands in Phase 6 (post-session summary) and will replace this.
+  // Phase 1: placeholder recap from the structured timeline; Phase 6 adds DM AI recap UI.
   setImmediate(async () => {
     try {
       const { rows: events } = await query<{ summary: string }>(
@@ -188,10 +186,37 @@ router.get('/:sessionId/summary', requireAuth, async (req: AuthRequest, res: Res
   res.json({ sessionId, summary: session.summary, generatedAt: session.generatedAt });
 });
 
+// PATCH /v1/campaigns/:campaignId/sessions/:sessionId/summary  (DM — save edited recap)
+router.patch('/:sessionId/summary', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, sessionId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  const { summary } = z.object({ summary: z.string().min(1).max(20000) }).parse(req.body ?? {});
+
+  const { rows: [row] } = await query(
+    `UPDATE sessions SET summary = $1, summary_generated_at = NOW()
+      WHERE id = $2 AND campaign_id = $3 AND status = 'ended'
+      RETURNING id AS "sessionId", summary`,
+    [summary, sessionId, campaignId]
+  );
+  if (!row) throw new AppError(404, 'Ended session not found');
+
+  indexSessionSummary({
+    campaignId,
+    sessionId,
+    name: null,
+    summary,
+  });
+  await publish(campaignId, 'session.summary_ready', { campaignId, sessionId });
+  res.json(row);
+});
+
 // POST /v1/campaigns/:campaignId/sessions/:sessionId/recap
+// Query: persist=0 — stream only; DM saves via PATCH .../summary
 router.post('/:sessionId/recap', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, sessionId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
+  const persist =
+    String(req.query.persist ?? '1') !== '0' && String(req.query.persist ?? '1') !== 'false';
 
   const [eventsRes, scenesRes, dispositionsRes, questsRes] = await Promise.all([
     query<{ summary: string; category: string; eventType: string; occurredAt: string }>(
@@ -278,21 +303,23 @@ router.post('/:sessionId/recap', requireAuth, async (req: AuthRequest, res: Resp
     );
 
     const finalSummary = recapText.trim() || 'No recap generated.';
-    await query(
-      `UPDATE sessions
-          SET summary = $1,
-              summary_generated_at = NOW()
-        WHERE id = $2 AND campaign_id = $3`,
-      [finalSummary, sessionId, campaignId]
-    );
-    indexSessionSummary({
-      campaignId,
-      sessionId,
-      name: null,
-      summary: finalSummary,
-    });
-    await publish(campaignId, 'session.summary_ready', { campaignId, sessionId });
-    writeEvent({ type: 'done' });
+    if (persist) {
+      await query(
+        `UPDATE sessions
+            SET summary = $1,
+                summary_generated_at = NOW()
+          WHERE id = $2 AND campaign_id = $3`,
+        [finalSummary, sessionId, campaignId]
+      );
+      indexSessionSummary({
+        campaignId,
+        sessionId,
+        name: null,
+        summary: finalSummary,
+      });
+      await publish(campaignId, 'session.summary_ready', { campaignId, sessionId });
+    }
+    writeEvent({ type: 'done', persisted: persist, text: finalSummary });
   } catch (err) {
     writeEvent({
       type: 'error',

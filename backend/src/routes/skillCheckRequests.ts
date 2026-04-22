@@ -10,6 +10,12 @@ import { applyAction, WorldActionSchema } from '../services/worldActions';
 
 const router = Router({ mergeParams: true });
 
+function skillModifierFromRow(skill: string, skills: unknown): number {
+  if (!skills || typeof skills !== 'object') return 0;
+  const entry = (skills as Record<string, { mod?: number }>)[skill];
+  return typeof entry?.mod === 'number' ? entry.mod : 0;
+}
+
 const SkillSchema = z.enum([
   'perception', 'investigation', 'arcana', 'history', 'nature',
   'religion', 'insight', 'medicine', 'survival', 'other',
@@ -173,12 +179,16 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
   const { rows: targets } = await query<{
     userId: string;
     characterId: string;
+    skills: unknown;
+    inspiration: boolean;
     passivePerception: number;
     passiveInvestigation: number;
     passiveInsight: number;
   }>(
     `SELECT owner_user_id AS "userId",
             c.id AS "characterId",
+            c.skills AS skills,
+            c.inspiration AS inspiration,
             COALESCE((c.passive_overrides->>'perception')::int, c.passive_perception, 10) AS "passivePerception",
             COALESCE((c.passive_overrides->>'investigation')::int, c.passive_investigation, 10) AS "passiveInvestigation",
             COALESCE((c.passive_overrides->>'insight')::int, c.passive_insight, 10) AS "passiveInsight"
@@ -225,11 +235,13 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
     }
   } else {
     for (const target of targets) {
+      const skillModifier = skillModifierFromRow(request.skill, target.skills);
+      const modLabel = skillModifier >= 0 ? `+${skillModifier}` : `${skillModifier}`;
       await publish(campaignId, 'dice.prompt', {
         campaignId,
         targetUserId: target.userId,
         type: 'check',
-        label: `${request.skill} check`,
+        label: `${request.skill} check — DC ${body.dc} (mod ${modLabel})`,
         dice: '1d20',
         advantage: 'none',
         meta: {
@@ -237,6 +249,8 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
           characterId: target.characterId,
           skill: request.skill,
           dc: body.dc,
+          skillModifier,
+          inspirationAvailable: target.inspiration === true,
         },
       });
     }
@@ -266,32 +280,91 @@ router.post('/:requestId/results', requireAuth, async (req: AuthRequest, res: Re
     characterId: z.string().uuid(),
     total: z.number().int().min(0).max(100),
     d20: z.number().int().min(1).max(20),
+    d20FaceValue2: z.number().int().min(1).max(20).optional(),
+    spendInspiration: z.boolean().optional(),
   }).parse(req.body ?? {});
 
-  const { rows: [request] } = await query<{ dc: number | null; status: string }>(
-    `SELECT dc, status FROM skill_check_requests WHERE id = $1 AND campaign_id = $2`,
+  const { rows: [request] } = await query<{
+    dc: number | null;
+    status: string;
+    sessionId: string | null;
+    skill: string;
+  }>(
+    `SELECT dc, status, session_id AS "sessionId", skill
+       FROM skill_check_requests WHERE id = $1 AND campaign_id = $2`,
     [requestId, campaignId]
   );
   if (!request) throw new AppError(404, 'Skill check request not found');
   if (request.status === 'dismissed' || request.status === 'resolved') {
     throw new AppError(409, 'Skill check request already closed');
   }
-  const passed = request.dc != null ? body.total >= request.dc : false;
+
+  const { rows: [ch] } = await query<{
+    skills: unknown;
+    inspiration: boolean;
+    ownerUserId: string | null;
+  }>(
+    `SELECT skills, inspiration, owner_user_id AS "ownerUserId"
+       FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [body.characterId, campaignId]
+  );
+  if (!ch) throw new AppError(404, 'Character not found');
+  if (ch.ownerUserId !== req.user!.userId) {
+    throw new AppError(403, 'You can only submit rolls for your own character');
+  }
+
+  const mod = skillModifierFromRow(request.skill, ch.skills);
+  let effectiveD20 = body.d20;
+  if (body.d20FaceValue2 != null) {
+    effectiveD20 = Math.max(body.d20, body.d20FaceValue2);
+  }
+  const computedTotal = effectiveD20 + mod;
+  if (body.total !== computedTotal) {
+    throw new AppError(
+      400,
+      `Total must be d20 (${effectiveD20}) + modifier (${mod}) = ${computedTotal}`
+    );
+  }
+
+  if (body.spendInspiration) {
+    if (!ch.inspiration) {
+      throw new AppError(400, 'No inspiration to spend');
+    }
+    if (body.d20FaceValue2 == null) {
+      throw new AppError(400, 'Spend inspiration requires a second d20 (advantage)');
+    }
+    const spend = WorldActionSchema.parse({
+      kind: 'spend_inspiration',
+      payload: { characterId: body.characterId, reason: 'Advantage on skill check' },
+    });
+    await applyAction(spend, {
+      campaignId,
+      sessionId: request.sessionId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    });
+    await publish(campaignId, 'character.resources_updated', {
+      campaignId,
+      characterId: body.characterId,
+    });
+  }
+
+  const passed = request.dc != null ? computedTotal >= request.dc : false;
 
   await query(
     `INSERT INTO skill_check_results (request_id, character_id, total, d20, passed)
      VALUES ($1, $2, $3, $4, $5)
      ON CONFLICT (request_id, character_id)
        DO UPDATE SET total = EXCLUDED.total, d20 = EXCLUDED.d20, passed = EXCLUDED.passed, submitted_at = NOW()`,
-    [requestId, body.characterId, body.total, body.d20, passed]
+    [requestId, body.characterId, computedTotal, effectiveD20, passed]
   );
 
   await publish(campaignId, 'skill_check.result_submitted', {
     campaignId,
     requestId,
     characterId: body.characterId,
-    total: body.total,
-    d20: body.d20,
+    total: computedTotal,
+    d20: effectiveD20,
     passed,
   });
 

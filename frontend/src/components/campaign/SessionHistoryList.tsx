@@ -1,6 +1,7 @@
 'use client';
 
 import { useState } from 'react';
+import Link from 'next/link';
 import { AnimatePresence } from 'framer-motion';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { Card } from '@/components/ui/card';
@@ -41,20 +42,24 @@ interface SessionCardProps {
 
 function SessionCard({ session, index, total, campaignId }: SessionCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const canExpand =
-    session.status === 'ended' && session.summaryAvailable;
+  const canExpand = session.status === 'ended' && session.summaryAvailable;
+  const isActive = session.status === 'active';
+
+  const href = isActive
+    ? `/campaigns/${campaignId}/gameplay`
+    : `/campaigns/${campaignId}/gameplay?sessionId=${session.sessionId}&readOnly=true`;
 
   return (
     <Card className="p-4">
       <div className="flex items-start justify-between gap-2">
-        <div className="flex-1 min-w-0">
-          <p className="text-sm font-medium text-foreground truncate">
+        <Link href={href} className="flex-1 min-w-0 group">
+          <p className="text-sm font-medium text-foreground truncate group-hover:text-primary transition-colors">
             {session.name ?? `Session ${total - index}`}
           </p>
           <p className="text-xs text-muted-foreground mt-0.5">
             {formatDate(session.startedAt)}
           </p>
-        </div>
+        </Link>
         <div className="flex items-center gap-1.5 shrink-0">
           {session.summaryAvailable && (
             <Badge
@@ -64,7 +69,7 @@ function SessionCard({ session, index, total, campaignId }: SessionCardProps) {
               Summary
             </Badge>
           )}
-          {session.status === 'active' ? (
+          {isActive ? (
             <Badge variant="destructive" className="text-xs">
               Active
             </Badge>

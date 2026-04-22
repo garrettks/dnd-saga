@@ -9,7 +9,14 @@ import { assertRole } from './campaigns';
 import { publish } from '../events';
 import { emitTimelineEvent } from '../services/timeline';
 import { sanitizeEnemyProfile } from '../services/enemyProfile';
-import { resolveSpell } from '../services/spellResolvers';
+import { resolveSpell, resolveSpellFromDb } from '../services/spellResolvers';
+import {
+  resolveFeature,
+  collectFeatureResistances,
+  computeFeatureDamageBonus,
+  collectFeatureExtraDice,
+  type ActiveFeatureRef,
+} from '../services/featureResolvers';
 
 const router = Router({ mergeParams: true });
 
@@ -186,6 +193,143 @@ async function maybeTriggerConcentrationCheck(
       },
     });
   }
+}
+
+// ─── Feature helpers (used by activate endpoint + damage handlers) ────────────
+
+async function loadAttackerActiveFeatures(
+  combatantId: string,
+  encounterId: string,
+): Promise<{ activeFeatures: ActiveFeatureRef[]; characterLevel: number }> {
+  const { rows: featureRows } = await query<{ featureSlug: string; metadata: unknown }>(
+    `SELECT feature_slug AS "featureSlug", metadata
+       FROM combatant_active_features
+      WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = TRUE`,
+    [combatantId, encounterId],
+  );
+  const { rows: [lvlRow] } = await query<{ level: number }>(
+    `SELECT ch.level
+       FROM encounter_combatants ec
+       JOIN characters ch ON ch.id = ec.character_id
+      WHERE ec.id = $1`,
+    [combatantId],
+  );
+  return {
+    activeFeatures: featureRows.map((r) => ({
+      slug: r.featureSlug,
+      metadata: (r.metadata as Record<string, unknown>) ?? {},
+    })),
+    characterLevel: lvlRow?.level ?? 1,
+  };
+}
+
+async function loadTargetActiveFeatureResistances(
+  combatantId: string,
+  encounterId: string,
+): Promise<string[]> {
+  const { rows } = await query<{ featureSlug: string }>(
+    `SELECT feature_slug AS "featureSlug"
+       FROM combatant_active_features
+      WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = TRUE`,
+    [combatantId, encounterId],
+  );
+  return collectFeatureResistances(rows.map((r) => r.featureSlug));
+}
+
+/**
+ * Core feature activation logic — shared by the HTTP endpoint and worldActions.
+ * Caller must provide an already-open transaction client.
+ */
+export async function activateFeatureForCombatant(opts: {
+  client: import('pg').PoolClient;
+  combatantId: string;
+  characterId: string;
+  encounterId: string;
+  campaignId: string;
+  featureSlug: string;
+  markedTargetId?: string;
+  healingDice?: number[];
+  activatedByUserId?: string;
+  currentRound: number;
+}): Promise<{ usesRemaining: number; hpCurrent?: number; flags?: string[] }> {
+  const { client, combatantId, characterId, encounterId, campaignId, featureSlug,
+    markedTargetId, healingDice, activatedByUserId, currentRound } = opts;
+
+  const fx = resolveFeature(featureSlug);
+  if (!fx) throw new AppError(400, `Unknown feature slug: ${featureSlug}`);
+
+  // Load features FOR UPDATE to avoid concurrent double-spend
+  const { rows: [charRow] } = await client.query<{ features: unknown; level: number }>(
+    `SELECT features, level FROM characters WHERE id = $1 FOR UPDATE`,
+    [characterId],
+  );
+  if (!charRow) throw new AppError(404, 'Character not found');
+
+  const features: Array<Record<string, unknown>> = Array.isArray(charRow.features) ? charRow.features as Array<Record<string, unknown>> : [];
+  // Match by slug (exact or with class- prefix) or by name (case-insensitive)
+  const normalised = featureSlug.trim().toLowerCase().replace(/^class-[a-z]+-/, '');
+  const idx = features.findIndex((f) => {
+    const storedSlug = ((f.slug ?? '') as string).trim().toLowerCase().replace(/^class-[a-z]+-/, '');
+    const storedName = ((f.name ?? f.featureName ?? '') as string).trim().toLowerCase();
+    return storedSlug === normalised || storedName === fx.name.toLowerCase();
+  });
+
+  if (idx === -1) throw new AppError(404, `Feature "${featureSlug}" not found on character`);
+  const feature = features[idx];
+  const remaining = (feature.usesRemaining as number | null) ?? 0;
+  if (remaining <= 0) throw new AppError(409, `No uses remaining for ${fx.name}`);
+
+  // Decrement
+  const newUsesRemaining = remaining - 1;
+  features[idx] = { ...feature, usesRemaining: newUsesRemaining };
+  await client.query(
+    `UPDATE characters SET features = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+    [JSON.stringify(features), characterId],
+  );
+
+  let hpCurrent: number | undefined;
+
+  if (fx.activationType === 'sustained') {
+    const expiresAtRound = fx.durationRounds != null ? currentRound + fx.durationRounds : null;
+    const metadata: Record<string, unknown> = {};
+    if (markedTargetId) metadata.markedTargetId = markedTargetId;
+
+    // Deactivate any existing active row for the same feature (re-activation resets duration)
+    await client.query(
+      `UPDATE combatant_active_features SET is_active = FALSE
+        WHERE combatant_id = $1 AND encounter_id = $2 AND feature_slug = $3 AND is_active = TRUE`,
+      [combatantId, encounterId, normalised],
+    );
+    await client.query(
+      `INSERT INTO combatant_active_features
+         (encounter_id, combatant_id, character_id, feature_slug, feature_name,
+          activated_at_round, expires_at_round, metadata, activated_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [encounterId, combatantId, characterId, normalised, fx.name,
+       currentRound, expiresAtRound, JSON.stringify(metadata), activatedByUserId ?? null],
+    );
+
+    if (fx.breaksConcentration) {
+      await client.query(
+        `UPDATE concentration_tracking SET is_active = FALSE
+          WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = TRUE`,
+        [combatantId, encounterId],
+      );
+    }
+  } else if (fx.instantHeal && healingDice && healingDice.length > 0) {
+    const level = charRow.level ?? 1;
+    const healed = fx.instantHeal(level, healingDice);
+    const { rows: [hpRow] } = await client.query<{ hpCurrent: number; hpMax: number }>(
+      `UPDATE encounter_combatants
+          SET hp_current = LEAST(hp_max, COALESCE(hp_current, 0) + $1)
+        WHERE id = $2
+        RETURNING hp_current AS "hpCurrent", hp_max AS "hpMax"`,
+      [healed, combatantId],
+    );
+    hpCurrent = hpRow?.hpCurrent;
+  }
+
+  return { usesRemaining: newUsesRemaining, hpCurrent, flags: fx.flags };
 }
 
 // POST /v1/campaigns/:campaignId/encounters
@@ -550,6 +694,29 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
     transientEffectsByCombatant.set(row.combatantId, list);
   }
 
+  const { rows: activeFeatureRows } = await query<{
+    combatantId: string;
+    featureSlug: string;
+    featureName: string;
+    expiresAtRound: number | null;
+    metadata: unknown;
+  }>(
+    `SELECT combatant_id AS "combatantId",
+            feature_slug AS "featureSlug",
+            feature_name AS "featureName",
+            expires_at_round AS "expiresAtRound",
+            metadata
+       FROM combatant_active_features
+      WHERE encounter_id = $1 AND is_active = TRUE`,
+    [encounterId],
+  );
+  const activeFeaturesByCombatant = new Map<string, typeof activeFeatureRows>();
+  for (const row of activeFeatureRows) {
+    const list = activeFeaturesByCombatant.get(row.combatantId) ?? [];
+    list.push(row);
+    activeFeaturesByCombatant.set(row.combatantId, list);
+  }
+
   // Compute per-combatant capability flags so the UI can gate buttons like
   // "Cast a Spell" and "Use Item". Player characters read from the characters
   // table in one batch; enemies/NPCs read from their embedded profile.
@@ -655,6 +822,12 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
 
     const threatenedBy = engagementsByCombatant.get(combatant.combatantId) ?? [];
     const transientEffects = transientEffectsByCombatant.get(combatant.combatantId) ?? [];
+    const activeFeatures = (activeFeaturesByCombatant.get(combatant.combatantId) ?? []).map((af) => ({
+      featureSlug: af.featureSlug,
+      featureName: af.featureName,
+      expiresAtRound: af.expiresAtRound,
+      metadata: (af.metadata as Record<string, unknown>) ?? {},
+    }));
     const capabilities = computeCapabilities(combatant);
     const base = {
       ...combatant,
@@ -663,6 +836,7 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
       deathSaves,
       threatenedBy,
       transientEffects,
+      activeFeatures,
       capabilities,
     };
 
@@ -725,6 +899,55 @@ router.post('/:encounterId/end', requireAuth, async (req: AuthRequest, res: Resp
     await client.query(
       `UPDATE campaigns SET active_encounter_id = NULL, current_mode = 'adventuring' WHERE id = $1`,
       [campaignId]
+    );
+
+    // Sync final combat HP back to character sheets so post-combat health
+    // reflects actual damage taken.
+    await client.query(
+      `UPDATE characters c
+          SET hp_current = ec.hp_current,
+              hp_temp    = ec.hp_temp,
+              updated_at = NOW()
+         FROM encounter_combatants ec
+        WHERE ec.encounter_id = $1
+          AND ec.character_id = c.id
+          AND ec.character_id IS NOT NULL`,
+      [encounterId]
+    );
+
+    // Compute encounter stats from combatant HP deltas and defeated enemies
+    const { rows: combatants } = await client.query<{
+      id: string; characterId: string | null; type: string;
+      name: string; hpMax: number | null; hpCurrent: number | null; isDefeated: boolean;
+    }>(
+      `SELECT id, character_id AS "characterId", type, name,
+              hp_max AS "hpMax", hp_current AS "hpCurrent", is_defeated AS "isDefeated"
+       FROM encounter_combatants WHERE encounter_id = $1`,
+      [encounterId]
+    );
+    const enemies = combatants.filter((c) => c.type === 'enemy');
+    const totalKills = enemies.filter((e) => e.isDefeated).length;
+    const perCombatant = combatants
+      .filter((c) => c.type !== 'enemy')
+      .map((c) => ({
+        characterId: c.characterId ?? c.id,
+        characterName: c.name,
+        damageDealt: 0,
+        damageTaken: Math.max(0, (c.hpMax ?? 0) - (c.hpCurrent ?? 0)),
+        healingDone: 0,
+        kills: 0,
+      }));
+    const totalDamageTaken = perCombatant.reduce((sum, c) => sum + c.damageTaken, 0);
+    await client.query(
+      `INSERT INTO encounter_stats_summary (encounter_id, per_combatant_stats, totals, computed_at)
+       VALUES ($1, $2::jsonb, $3::jsonb, NOW())
+       ON CONFLICT (encounter_id) DO UPDATE
+         SET per_combatant_stats = $2::jsonb, totals = $3::jsonb, computed_at = NOW()`,
+      [
+        encounterId,
+        JSON.stringify(perCombatant),
+        JSON.stringify({ totalDamageDealt: 0, totalDamageTaken, totalHealingDone: 0, totalKills }),
+      ]
     );
 
     await client.query('COMMIT');
@@ -1390,7 +1613,7 @@ router.post('/:encounterId/turn/next', requireAuth, async (req: AuthRequest, res
 
   // Find next combatant in turn order
   const { rows: combatants } = await query(
-    `SELECT id, turn_order FROM encounter_combatants
+    `SELECT id, name, turn_order FROM encounter_combatants
      WHERE encounter_id = $1 AND is_defeated = false ORDER BY turn_order NULLS LAST`,
     [encounterId]
   );
@@ -1469,6 +1692,32 @@ router.post('/:encounterId/turn/next', requireAuth, async (req: AuthRequest, res
     });
   }
 
+  // Rage end-condition warning (V1: warn only, do not auto-end).
+  // PHB: rage ends if the barbarian hasn't attacked or taken damage since their
+  // last turn. We approximate by checking for an attack action in the previous round.
+  // If missing, publish a warning so the UI can prompt the player.
+  if (updated.round > 1) {
+    const { rows: ragingCombatants } = await query<{ combatantId: string; characterId: string | null }>(
+      `SELECT combatant_id AS "combatantId", character_id AS "characterId"
+         FROM combatant_active_features
+        WHERE encounter_id = $1 AND feature_slug = 'rage' AND is_active = TRUE`,
+      [encounterId],
+    );
+    for (const rager of ragingCombatants) {
+      const prevRound = updated.round - 1;
+      const { rows: [attackCheck] } = await query<{ count: number }>(
+        `SELECT COUNT(*)::int AS count FROM encounter_turn_actions
+          WHERE encounter_id = $1 AND combatant_id = $2 AND round_number = $3 AND action_kind = 'attack'`,
+        [encounterId, rager.combatantId, prevRound],
+      );
+      if ((attackCheck?.count ?? 0) === 0) {
+        await publish(campaignId, 'combatant.rage_end_warning', {
+          campaignId, encounterId, combatantId: rager.combatantId,
+        });
+      }
+    }
+  }
+
   await publish(campaignId, 'encounter.turn_advanced', {
     campaignId,
     encounterId,
@@ -1485,7 +1734,7 @@ router.post('/:encounterId/turn/next', requireAuth, async (req: AuthRequest, res
     actor: { userId: req.user!.userId, combatantId: updated.currentTurnCombatantId },
     visibility: 'public',
     originatedVia: 'system',
-    summary: `Turn advanced to combatant ${updated.currentTurnCombatantId}.`,
+    summary: `Turn advanced to ${nextCombatant.name}.`,
     data: {
       encounterId,
       round: updated.round,
@@ -2192,6 +2441,154 @@ router.delete('/:encounterId/combatants/:combatantId/concentration', requireAuth
   res.status(204).send();
 });
 
+// POST /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/activate-feature
+router.post('/:encounterId/combatants/:combatantId/activate-feature', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, encounterId, combatantId } = req.params;
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
+  await assertEncounterActive(encounterId);
+
+  const body = z.object({
+    featureSlug:    z.string().min(1).max(80),
+    markedTargetId: z.string().uuid().optional(),
+    healingDice:    z.array(z.number().int().min(1)).optional(),
+  }).parse(req.body);
+
+  // Verify feature exists in registry first (fast fail before DB work)
+  if (!resolveFeature(body.featureSlug)) {
+    throw new AppError(400, `Unknown feature: "${body.featureSlug}". Add it to the featureResolvers registry first.`);
+  }
+
+  const { rows: [combatant] } = await query<{
+    characterId: string | null;
+    ownerUserId: string | null;
+    type: string;
+  }>(
+    `SELECT ec.character_id AS "characterId",
+            ch.owner_user_id AS "ownerUserId",
+            ec.type
+       FROM encounter_combatants ec
+       LEFT JOIN characters ch ON ch.id = ec.character_id
+      WHERE ec.id = $1 AND ec.encounter_id = $2`,
+    [combatantId, encounterId],
+  );
+  if (!combatant) throw new AppError(404, 'Combatant not found');
+  if (!combatant.characterId) throw new AppError(400, 'Combatant has no linked character');
+  if (role !== 'dm' && combatant.ownerUserId !== req.user!.userId) {
+    throw new AppError(403, 'Not your character');
+  }
+
+  const { rows: [enc] } = await query<{ currentRound: number }>(
+    `SELECT current_round AS "currentRound" FROM encounters WHERE id = $1`,
+    [encounterId],
+  );
+
+  const client = await getClient();
+  let result: Awaited<ReturnType<typeof activateFeatureForCombatant>>;
+  try {
+    await client.query('BEGIN');
+    result = await activateFeatureForCombatant({
+      client,
+      combatantId,
+      characterId: combatant.characterId,
+      encounterId,
+      campaignId,
+      featureSlug: body.featureSlug,
+      markedTargetId: body.markedTargetId,
+      healingDice: body.healingDice,
+      activatedByUserId: req.user!.userId,
+      currentRound: enc?.currentRound ?? 1,
+    });
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const fx = resolveFeature(body.featureSlug)!;
+
+  // Publish events
+  await publish(campaignId, 'character.resources_updated', {
+    campaignId, characterId: combatant.characterId,
+  });
+  await publish(campaignId, 'combatant.active_feature_changed', {
+    campaignId, encounterId, combatantId,
+    featureSlug: body.featureSlug, featureName: fx.name, isActive: true,
+  });
+  if (result.hpCurrent !== undefined) {
+    await publish(campaignId, 'combatant.hp_updated', {
+      campaignId, encounterId, combatantId, hpCurrent: result.hpCurrent,
+    });
+  }
+
+  await emitTimelineEvent({
+    campaignId,
+    category: 'combat',
+    eventType: 'feature_activated',
+    actor: { userId: req.user!.userId, combatantId },
+    visibility: 'public',
+    originatedVia: 'player_action',
+    summary: `${fx.name} activated.`,
+    data: { encounterId, combatantId, featureSlug: body.featureSlug },
+    refs: [{ entityType: 'combatant', entityId: combatantId }],
+  });
+
+  res.status(201).json({
+    featureSlug: body.featureSlug,
+    featureName: fx.name,
+    isActive: fx.activationType === 'sustained',
+    usesRemaining: result.usesRemaining,
+    ...(result.hpCurrent !== undefined && { hpCurrent: result.hpCurrent }),
+    ...(result.flags && result.flags.length > 0 && { flags: result.flags }),
+  });
+});
+
+// DELETE /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/active-features/:featureSlug
+router.delete('/:encounterId/combatants/:combatantId/active-features/:featureSlug', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, encounterId, combatantId, featureSlug } = req.params;
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
+
+  const { rows: [combatant] } = await query<{ ownerUserId: string | null }>(
+    `SELECT ch.owner_user_id AS "ownerUserId"
+       FROM encounter_combatants ec
+       LEFT JOIN characters ch ON ch.id = ec.character_id
+      WHERE ec.id = $1 AND ec.encounter_id = $2`,
+    [combatantId, encounterId],
+  );
+  if (!combatant) throw new AppError(404, 'Combatant not found');
+  if (role !== 'dm' && combatant.ownerUserId !== req.user!.userId) {
+    throw new AppError(403, 'Not your character');
+  }
+
+  const normalised = featureSlug.trim().toLowerCase().replace(/^class-[a-z]+-/, '');
+  await query(
+    `UPDATE combatant_active_features SET is_active = FALSE
+      WHERE combatant_id = $1 AND encounter_id = $2 AND feature_slug = $3 AND is_active = TRUE`,
+    [combatantId, encounterId, normalised],
+  );
+
+  const fx = resolveFeature(featureSlug);
+  await publish(campaignId, 'combatant.active_feature_changed', {
+    campaignId, encounterId, combatantId,
+    featureSlug: normalised, featureName: fx?.name ?? featureSlug, isActive: false,
+  });
+
+  await emitTimelineEvent({
+    campaignId,
+    category: 'combat',
+    eventType: 'feature_deactivated',
+    actor: { userId: req.user!.userId, combatantId },
+    visibility: 'public',
+    originatedVia: 'player_action',
+    summary: `${fx?.name ?? featureSlug} ended.`,
+    data: { encounterId, combatantId, featureSlug: normalised },
+    refs: [{ entityType: 'combatant', entityId: combatantId }],
+  });
+
+  res.status(204).send();
+});
+
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/attacks  (FR-89)
 router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, encounterId } = req.params;
@@ -2268,9 +2665,17 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     : body.damageDice;
   let damage = diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus;
 
-  // Apply damage modifiers based on type
+  // Class feature damage bonuses (Rage +2/3/4, etc.)
+  const { activeFeatures: attackerFeatures, characterLevel: attackerLevel } =
+    await loadAttackerActiveFeatures(body.attackerId, encounterId);
   const dtype = (body.damageType ?? '').toLowerCase();
-  const resistances:     string[] = target.damageResistances     ?? [];
+  damage += computeFeatureDamageBonus(attackerFeatures, dtype, attackerLevel, body.targetId);
+
+  // Damage modifiers: combine static resistances with feature-granted ones (e.g. Rage)
+  const resistances:     string[] = [
+    ...(target.damageResistances ?? []),
+    ...await loadTargetActiveFeatureResistances(body.targetId, encounterId),
+  ];
   const immunities:      string[] = target.damageImmunities      ?? [];
   const vulnerabilities: string[] = target.damageVulnerabilities ?? [];
 
@@ -2301,62 +2706,69 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     [hpCurrent, hpTemp, body.targetId, shouldDefeat]
   );
 
-  await publish(campaignId, 'combatant.hp_updated', {
-    campaignId,
-    encounterId,
-    combatantId: body.targetId, hpCurrent, hpTemp, hpMax: target.hpMax,
-  });
-
-  if (hpCurrent === 0 && target.type !== 'enemy') {
-    await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: body.targetId });
-  }
-  if (shouldDefeat) {
-    await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: body.targetId });
-  }
-
-  if (damage > 0) {
-    await maybeTriggerConcentrationCheck(campaignId, encounterId, body.targetId, damage);
-  }
-
-  await emitTimelineEvent({
-    campaignId,
-    category: 'combat',
-    eventType: 'attack',
-    actor: { userId: req.user!.userId, combatantId: body.attackerId },
-    visibility: 'public',
-    originatedVia: 'player_action',
-    summary: isCritical
-      ? `Critical hit for ${damage}${body.damageType ? ` ${body.damageType}` : ''} damage.`
-      : `Hit for ${damage}${body.damageType ? ` ${body.damageType}` : ''} damage.`,
-    data: {
-      encounterId, attackerId: body.attackerId, targetId: body.targetId,
-      d20, attackTotal, targetAc, critical: isCritical,
-      damage, damageType: body.damageType ?? null,
-      hpAfter: hpCurrent, hpTempAfter: hpTemp,
-    },
-    refs: [{ entityType: 'combatant', entityId: body.targetId }],
-  });
-
-  if (shouldDefeat) {
-    await emitTimelineEvent({
-      campaignId,
-      category: 'combat',
-      eventType: 'combatant_ko',
-      actor: { combatantId: body.attackerId },
-      visibility: 'public',
-      originatedVia: 'system',
-      summary: 'Enemy defeated.',
-      data: { encounterId, targetId: body.targetId },
-      refs: [{ entityType: 'combatant', entityId: body.targetId }],
-    });
-  }
-
+  // Respond immediately after HP is persisted so the client never sees an
+  // error due to a failure in downstream event emission.
   res.json({
     hit: true, critical: isCritical, d20, attackTotal, targetAc,
     rawDamage: diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus,
     finalDamage: damage, damageType: body.damageType ?? null,
     hpCurrent, hpTemp,
   });
+
+  // Fire events after responding — failures here don't affect the client.
+  try {
+    await publish(campaignId, 'combatant.hp_updated', {
+      campaignId,
+      encounterId,
+      combatantId: body.targetId, hpCurrent, hpTemp, hpMax: target.hpMax,
+    });
+
+    if (hpCurrent === 0 && target.type !== 'enemy') {
+      await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: body.targetId });
+    }
+    if (shouldDefeat) {
+      await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: body.targetId });
+    }
+
+    if (damage > 0) {
+      await maybeTriggerConcentrationCheck(campaignId, encounterId, body.targetId, damage);
+    }
+
+    await emitTimelineEvent({
+      campaignId,
+      category: 'combat',
+      eventType: 'attack',
+      actor: { userId: req.user!.userId, combatantId: body.attackerId },
+      visibility: 'public',
+      originatedVia: 'player_action',
+      summary: isCritical
+        ? `Critical hit for ${damage}${body.damageType ? ` ${body.damageType}` : ''} damage.`
+        : `Hit for ${damage}${body.damageType ? ` ${body.damageType}` : ''} damage.`,
+      data: {
+        encounterId, attackerId: body.attackerId, targetId: body.targetId,
+        d20, attackTotal, targetAc, critical: isCritical,
+        damage, damageType: body.damageType ?? null,
+        hpAfter: hpCurrent, hpTempAfter: hpTemp,
+      },
+      refs: [{ entityType: 'combatant', entityId: body.targetId }],
+    });
+
+    if (shouldDefeat) {
+      await emitTimelineEvent({
+        campaignId,
+        category: 'combat',
+        eventType: 'combatant_ko',
+        actor: { combatantId: body.attackerId },
+        visibility: 'public',
+        originatedVia: 'system',
+        summary: 'Enemy defeated.',
+        data: { encounterId, targetId: body.targetId },
+        refs: [{ entityType: 'combatant', entityId: body.targetId }],
+      });
+    }
+  } catch (err) {
+    console.error('[attacks] post-damage event emission failed:', err);
+  }
 });
 
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/attacks/from-sheet
@@ -2551,6 +2963,13 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   // Phase-1 "to-hit only" hit: report hit + what damage the client should
   // roll next, then wait for a phase-2 call with damageDice to apply it.
   if (toHitOnly) {
+    // Load attacker's active features so we can tell the client about extra dice
+    // (e.g. Hunter's Mark d6) that should be rolled alongside the weapon dice.
+    const { activeFeatures: ph1Features } =
+      await loadAttackerActiveFeatures(body.attackerId, encounterId);
+    const featureExtraDice = collectFeatureExtraDice(
+      ph1Features, chosen.damageType ?? '', body.targetId,
+    );
     return res.json({
       phase: 'to_hit',
       hit: true,
@@ -2565,6 +2984,7 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
       damageDiceCount,
       damageDiceSides,
       damageBonus,
+      featureExtraDice,
     });
   }
 
@@ -2576,8 +2996,17 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
     : damageDice;
   let damage = diceFaces.reduce((s, v) => s + v, 0) + damageBonus;
 
+  // Class feature damage bonuses (Rage +2/3/4, etc.)
+  const { activeFeatures: attackerFeatures2, characterLevel: attackerLevel2 } =
+    await loadAttackerActiveFeatures(body.attackerId, encounterId);
   const dtype = (chosen.damageType ?? '').toLowerCase();
-  const resistances:     string[] = target.damageResistances     ?? [];
+  damage += computeFeatureDamageBonus(attackerFeatures2, dtype, attackerLevel2, body.targetId);
+
+  // Combine static resistances with feature-granted ones (e.g. Rage resistance)
+  const resistances:     string[] = [
+    ...(target.damageResistances ?? []),
+    ...await loadTargetActiveFeatureResistances(body.targetId, encounterId),
+  ];
   const immunities:      string[] = target.damageImmunities      ?? [];
   const vulnerabilities: string[] = target.damageVulnerabilities ?? [];
   if (immunities.includes(dtype)) damage = 0;
@@ -2914,6 +3343,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
   const body = z.object({
     spellName:   z.string().min(1),
     slotLevel:   z.number().int().min(0).max(9),
+    actionSlot:  z.enum(['action', 'bonus_action']).default('action'),
     targetIds:   z.array(z.string().uuid()).optional(),
     d20FaceValues: z.array(z.number().int().min(1).max(20)).optional(),
     damageDice:    z.array(z.number().int().min(1)).optional(),
@@ -2924,6 +3354,12 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     })).optional(),
     healingDice:   z.array(z.number().int().min(1)).optional(),
     useConcentration: z.boolean().optional(),
+    // Manual resolution for spells not in the SRD registry.
+    manualDamage: z.object({
+      total:          z.number().int().min(0),
+      damageType:     z.string().min(1),
+      savedTargetIds: z.array(z.string().uuid()).optional(),
+    }).optional(),
   }).parse(req.body);
 
   const { rows: [combatant] } = await query<{
@@ -2954,7 +3390,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       level: number | null;
       spells: Array<{ name?: string; level?: number }> | null;
       spellSlots: Record<string, number> | null;
-      spellcasting: Array<{ ability?: string; attackBonus?: number; dc?: number; mod?: number }> | null;
+      spellcasting: Array<{ ability?: string; attackBonus?: number; saveDc?: number; dc?: number; mod?: number }> | null;
       abilities: { str?: number; dex?: number; con?: number; int?: number; wis?: number; cha?: number } | null;
       proficiencyBonus: number | null;
     }>(
@@ -2982,13 +3418,15 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       );
     }
 
-    const resolver = resolveSpell(body.spellName);
+    const resolver = resolveSpell(body.spellName) ?? await resolveSpellFromDb(body.spellName, client);
     const casterLevel = character.level ?? 1;
     // Prefer the character-sheet spellcasting block for attack/save math.
     const sc = (character.spellcasting ?? [])[0];
     const spellAttackBonus = Number(sc?.attackBonus ?? 0);
-    const spellSaveDc = Number(sc?.dc ?? 8 + (character.proficiencyBonus ?? 2));
-    const spellMod = Number(sc?.mod ?? 0);
+    const spellSaveDc = Number(sc?.saveDc ?? sc?.dc ?? 8 + (character.proficiencyBonus ?? 2));
+    const spellMod = sc?.attackBonus != null
+      ? Number(sc.attackBonus) - (character.proficiencyBonus ?? 2)
+      : 0;
 
     const targets = body.targetIds ?? [];
     const damageDiceProvided = body.damageDice ?? [];
@@ -3089,6 +3527,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       switch (resolver.kind) {
         case 'attack_roll': {
           const dice = resolver.dice(body.slotLevel, casterLevel);
+          let dieIdx = 0;
           for (let i = 0; i < targets.length; i++) {
             const targetId = targets[i];
             const d20 = d20Rolls[i];
@@ -3107,7 +3546,8 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
             const hit = !autoMiss && (targetAc === null || critical || attackTotal >= targetAc);
             if (!hit) { outcomes.push({ targetId, hit: false }); continue; }
             const expected = critical ? dice.count * 2 : dice.count;
-            const faces = damageDiceProvided.slice(i * dice.count, i * dice.count + expected);
+            const faces = damageDiceProvided.slice(dieIdx, dieIdx + expected);
+            dieIdx += expected;
             const damage = faces.reduce((s, v) => s + v, 0);
             const applied = await applyDamage(targetId, damage, resolver.damageType);
             outcomes.push({ targetId, hit: true, critical, damage: applied });
@@ -3132,15 +3572,14 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
           break;
         }
         case 'auto_hit': {
-          const dartCount = resolver.darts ? resolver.darts(body.slotLevel) : 1;
-          const dice = resolver.dice(body.slotLevel);
-          let dieIdx = 0;
-          for (const targetId of targets) {
-            let amount = 0;
-            for (let d = 0; d < dartCount && dieIdx < damageDiceProvided.length; d++) {
-              amount += damageDiceProvided[dieIdx] + (resolver.perDartBonus ?? 0);
-              dieIdx += dice.count;
-            }
+          // Each entry in targets is one dart aimed at that creature (IDs may repeat
+          // when a player assigns multiple darts to the same target). damageDice is
+          // one face value per dart, index-aligned with targets.
+          for (let i = 0; i < targets.length; i++) {
+            const targetId = targets[i];
+            const faceValue = damageDiceProvided[i];
+            if (faceValue === undefined) { outcomes.push({ targetId }); continue; }
+            const amount = faceValue + (resolver.perDartBonus ?? 0);
             const applied = await applyDamage(targetId, amount, resolver.damageType);
             outcomes.push({ targetId, hit: true, damage: applied });
           }
@@ -3159,7 +3598,16 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
         case 'narration_only':
           break;
       }
+    } else if (body.manualDamage && body.targetIds && body.targetIds.length > 0) {
+      // No SRD resolver found — apply manually-entered damage total to each target.
+      const { total, damageType, savedTargetIds = [] } = body.manualDamage;
+      for (const targetId of body.targetIds) {
+        const amount = savedTargetIds.includes(targetId) ? Math.floor(total / 2) : total;
+        const applied = await applyDamage(targetId, amount, damageType);
+        outcomes.push({ targetId, damage: applied });
+      }
     }
+
 
     // Optional: start concentration tracking if the caller flagged it.
     if (body.useConcentration) {
@@ -3175,6 +3623,16 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     }
 
     await client.query('COMMIT');
+
+    // Mark the action economy slot consumed so the UI disables further actions.
+    const slotCol = body.actionSlot === 'bonus_action' ? 'bonus_action_used' : 'action_used';
+    await query(
+      `UPDATE encounter_combatants SET ${slotCol} = TRUE WHERE id = $1`,
+      [combatantId]
+    );
+    await publish(campaignId, 'combatant.action_used', {
+      campaignId, encounterId, combatantId, slot: body.actionSlot,
+    });
 
     if (body.useConcentration) {
       await publish(campaignId, 'combatant.concentration_changed', {

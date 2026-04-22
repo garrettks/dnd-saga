@@ -114,6 +114,7 @@ export default function SessionsPage() {
               campaignId={campaignId}
               sessionId={campaign.activeSessionId}
               sessionName={activeSession?.name ?? null}
+              isDm={isDm}
             />
           </div>
         )}

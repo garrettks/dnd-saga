@@ -343,7 +343,7 @@ export function RulesLookupDrawer({ slug, type = 'spell', open, onClose }: Rules
             <SheetTitle className="font-[family-name:var(--font-display)]">
               {showSearch ? 'Rules Lookup' : 'Rule Detail'}
             </SheetTitle>
-            {selectedSlug && (
+            {selectedSlug && !slug && (
               <button
                 onClick={() => setSelectedSlug(undefined)}
                 className="text-xs text-muted-foreground hover:text-foreground transition-colors flex items-center gap-1"

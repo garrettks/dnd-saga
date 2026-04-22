@@ -374,7 +374,22 @@ export function DmCombatantRow({
         {showRevealPanel && (
           <div className="space-y-2 rounded-md border border-zinc-700 p-2">
             <div>
-              <p className="text-[11px] text-muted-foreground mb-1">Players</p>
+              <div className="flex items-center justify-between mb-1">
+                <p className="text-[11px] text-muted-foreground">Players</p>
+                {players.length > 0 && (
+                  <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={players.every((p) => selectedUserIds.includes(p.userId))}
+                      onChange={() => {
+                        const allSelected = players.every((p) => selectedUserIds.includes(p.userId));
+                        setSelectedUserIds(allSelected ? [] : players.map((p) => p.userId));
+                      }}
+                    />
+                    All
+                  </label>
+                )}
+              </div>
               <div className="space-y-1 max-h-28 overflow-y-auto">
                 {players.map((player) => (
                   <label key={player.userId} className="flex items-center gap-2 text-xs text-foreground">

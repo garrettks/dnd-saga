@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { Minus, Plus, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 
@@ -26,26 +27,48 @@ export function FeatureChargeCounter({
   isUpdating = false,
   onLookup,
 }: FeatureChargeCounterProps) {
+  const [expanded, setExpanded] = useState(false);
   const canDecrement = charges > 0;
   const canIncrement = charges < chargesMax;
+
+  const canExpand = Boolean(description) && !onLookup;
+
+  function handleNameClick() {
+    if (onLookup) {
+      onLookup();
+    } else if (description) {
+      setExpanded((v) => !v);
+    }
+  }
+
+  const isNameClickable = Boolean(onLookup) || Boolean(description);
 
   return (
     <div className="flex items-start justify-between gap-3 py-3 border-b border-border last:border-0">
       <div className="flex-1 min-w-0">
         <button
-          onClick={slug ? onLookup : undefined}
-          disabled={!slug}
+          onClick={isNameClickable ? handleNameClick : undefined}
+          disabled={!isNameClickable}
           className={[
             'text-sm font-medium text-left leading-snug',
-            slug
+            onLookup
               ? 'text-accent hover:text-accent/80 transition-colors cursor-pointer'
-              : 'text-foreground cursor-default',
+              : description
+                ? 'text-foreground hover:text-foreground/80 transition-colors cursor-pointer'
+                : 'text-foreground cursor-default',
           ].join(' ')}
         >
           {name}
         </button>
         {description && (
-          <p className="text-xs text-muted-foreground mt-0.5 line-clamp-2">{description}</p>
+          <p
+            className={[
+              'text-xs text-muted-foreground mt-0.5',
+              canExpand && !expanded ? 'line-clamp-2' : 'whitespace-pre-wrap',
+            ].join(' ')}
+          >
+            {description}
+          </p>
         )}
       </div>
 

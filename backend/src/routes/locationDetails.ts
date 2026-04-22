@@ -35,22 +35,25 @@ const DetailPatchSchema = z.object({
 
 async function listLocationDetails(req: AuthRequest, res: Response) {
   const { campaignId, locationId } = req.params;
-  await assertRole(req.user!.userId, campaignId, 'any');
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
   const { rows } = await query(
     `SELECT id AS "detailId",
             location_id AS "locationId",
             name,
             visible_summary AS "visibleSummary",
-            hidden_description AS "hiddenDescription",
+            CASE
+              WHEN $2 = 'dm' OR ld.revealed THEN ld.hidden_description
+              ELSE NULL
+            END AS "hiddenDescription",
             skill, dc, revealed,
             revealed_at AS "revealedAt",
             revealed_by_event_id AS "revealedByEventId",
             quest_id AS "questId",
             order_index AS "orderIndex"
-       FROM location_details
-      WHERE location_id = $1
-      ORDER BY order_index ASC, created_at ASC`,
-    [locationId]
+       FROM location_details ld
+      WHERE ld.location_id = $1
+      ORDER BY ld.order_index ASC, ld.created_at ASC`,
+    [locationId, role]
   );
   res.json(rows);
 }

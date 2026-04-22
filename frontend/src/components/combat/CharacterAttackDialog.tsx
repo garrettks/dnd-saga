@@ -89,6 +89,7 @@ export function CharacterAttackDialog({
   const [stage, setStage] = useState<Stage>('to_hit');
   const [toHitResult, setToHitResult] = useState<AttackResult | null>(null);
   const [finalResult, setFinalResult] = useState<AttackResult | null>(null);
+  const [strikeCount, setStrikeCount] = useState(0);
   // Guards against double-logging the Action when the player rolls to-hit
   // and then applies damage within a single dialog session.
   const actionLoggedRef = useRef(false);
@@ -121,7 +122,10 @@ export function CharacterAttackDialog({
   // roll. Closing without rolling means we never called the guard, so no
   // action is consumed.
   useEffect(() => {
-    if (open) actionLoggedRef.current = false;
+    if (open) {
+      actionLoggedRef.current = false;
+      setStrikeCount(0);
+    }
   }, [open]);
 
   const { data: characterDetail } = useQuery({
@@ -129,6 +133,16 @@ export function CharacterAttackDialog({
     queryFn: () => characters.get(campaignId, attacker.characterId!),
     enabled: open && !!attacker.characterId,
   });
+
+  const maxAttacks = useMemo(() => {
+    const t = characterDetail?.traits?.find(
+      (tr) => tr.slug === 'extra-attack' || /extra attack/i.test(tr.name)
+    );
+    if (!t) return 1;
+    if (/\(3\)/i.test(t.name)) return 4;
+    if (/\(2\)/i.test(t.name)) return 3;
+    return 2;
+  }, [characterDetail?.traits]);
 
   const attacks = useMemo<SheetAttack[]>(
     () => dedupeAttacks(characterDetail?.attacks ?? []),
@@ -480,6 +494,12 @@ export function CharacterAttackDialog({
                       </div>
                     </div>
                   </div>
+                ) : serverDamageBonus > 0 ? (
+                  <p className="text-xs text-muted-foreground">
+                    Flat damage:{' '}
+                    <span className="font-semibold text-foreground">{serverDamageBonus}</span>
+                    {' '}(no dice — click Apply Damage to apply)
+                  </p>
                 ) : (
                   <p className="text-xs text-muted-foreground">
                     No damage dice listed on this attack — the DM will narrate the result.
@@ -520,16 +540,28 @@ export function CharacterAttackDialog({
                     {finalResult.hpCurrent}
                   </p>
                 )}
-                <Button
-                  variant="outline"
-                  className="w-full"
-                  onClick={() => {
-                    resetAll();
-                    onOpenChange(false);
-                  }}
-                >
-                  Close
-                </Button>
+                <div className={`grid gap-2 ${strikeCount < maxAttacks - 1 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                  <Button
+                    variant="outline"
+                    onClick={() => {
+                      resetAll();
+                      onOpenChange(false);
+                    }}
+                  >
+                    Close
+                  </Button>
+                  {strikeCount < maxAttacks - 1 && (
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        setStrikeCount((n) => n + 1);
+                        resetAll();
+                      }}
+                    >
+                      Strike again
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
           </div>

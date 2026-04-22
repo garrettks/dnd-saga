@@ -61,6 +61,11 @@ export interface EmitTimelineEventInput {
   summary: string;
   data?: Record<string, unknown>;
   refs?: TimelineRef[];
+  /**
+   * When true, public events do not set `playerAudience: campaign` and stay
+   * behind the scene-participant filter for players (see routes/timeline).
+   */
+  sceneLocal?: boolean;
 }
 
 export interface EmittedTimelineEvent {
@@ -87,6 +92,11 @@ export async function emitTimelineEvent(
 ): Promise<EmittedTimelineEvent> {
   const visibility: TimelineVisibility = input.visibility ?? 'public';
   const originatedVia: TimelineOrigin = input.originatedVia ?? 'system';
+  const sceneLocal = input.sceneLocal === true;
+  const eventDataObj: Record<string, unknown> = { ...(input.data ?? {}) };
+  if (visibility === 'public' && !sceneLocal) {
+    eventDataObj.playerAudience = 'campaign';
+  }
 
   // Resolve sessionId from the campaign if the caller didn't supply one.
   let sessionId = input.sessionId ?? null;
@@ -134,7 +144,7 @@ export async function emitTimelineEvent(
         visibility,
         originatedVia,
         input.summary,
-        JSON.stringify(input.data ?? {}),
+        JSON.stringify(eventDataObj),
       ]
     );
 
@@ -145,7 +155,7 @@ export async function emitTimelineEvent(
       let p = 1;
       for (const ref of input.refs) {
         tuples.push(`($${p++}, $${p++}, $${p++}, $${p++})`);
-        params.push(row.id, ref.entityType, ref.entityId ?? null, ref.label);
+        params.push(row.id, ref.entityType, ref.entityId ?? null, ref.label ?? '');
       }
       await client.query(
         `INSERT INTO timeline_event_refs (event_id, entity_type, entity_id, label)

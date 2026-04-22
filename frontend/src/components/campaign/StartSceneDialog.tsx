@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { interactionScenes, characters, npcs } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
 import {
   Dialog,
   DialogContent,
@@ -13,6 +14,8 @@ import {
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { NpcEditor } from '@/components/world/NpcEditor';
+import { UserPlus } from 'lucide-react';
 
 interface Props {
   campaignId: string;
@@ -30,9 +33,13 @@ export function StartSceneDialog({
   onOpenChange,
 }: Props) {
   const qc = useQueryClient();
+  const setActiveSceneId = useDndStore((s) => s.setActiveSceneId);
+  const setDmAssistTab = useDndStore((s) => s.setDmAssistTab);
+  const setAssistantOpen = useDndStore((s) => s.setAssistantOpen);
   const [name, setName] = useState('');
   const [pcIds, setPcIds] = useState<string[]>([]);
   const [npcIds, setNpcIds] = useState<string[]>([]);
+  const [npcEditorOpen, setNpcEditorOpen] = useState(false);
 
   const { data: roster = [] } = useQuery({
     queryKey: queryKeys.characters.list(campaignId),
@@ -63,7 +70,10 @@ export function StartSceneDialog({
           })),
         ],
       }),
-    onSuccess: () => {
+    onSuccess: (data) => {
+      setActiveSceneId(data.sceneId);
+      setDmAssistTab('narrate');
+      setAssistantOpen(true);
       qc.invalidateQueries({ queryKey: queryKeys.interactionScenes.list(campaignId) });
       qc.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
       onOpenChange(false);
@@ -74,7 +84,14 @@ export function StartSceneDialog({
   });
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next);
+        if (!next) setNpcEditorOpen(false);
+      }}
+    >
       <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Start interaction scene</DialogTitle>
@@ -90,7 +107,22 @@ export function StartSceneDialog({
             />
           </div>
           <div>
-            <p className="text-xs font-medium text-muted-foreground mb-2">Party characters</p>
+            <div className="flex items-center justify-between mb-2">
+              <p className="text-xs font-medium text-muted-foreground">Party characters</p>
+              {roster.length > 0 && (
+                <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={roster.every((c) => pcIds.includes(c.characterId))}
+                    onChange={() => {
+                      const allSelected = roster.every((c) => pcIds.includes(c.characterId));
+                      setPcIds(allSelected ? [] : roster.map((c) => c.characterId));
+                    }}
+                  />
+                  All
+                </label>
+              )}
+            </div>
             <ul className="space-y-1 max-h-32 overflow-y-auto">
               {roster.map((c) => (
                 <li key={c.characterId} className="flex items-center gap-2 text-sm">
@@ -111,8 +143,38 @@ export function StartSceneDialog({
             </ul>
           </div>
           <div>
-            <p className="text-xs font-medium text-muted-foreground mb-2">NPCs</p>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <div className="flex items-center gap-2">
+                <p className="text-xs font-medium text-muted-foreground">NPCs</p>
+                {npcList.length > 0 && (
+                  <label className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={npcList.every((n) => npcIds.includes(n.npcId))}
+                      onChange={() => {
+                        const allSelected = npcList.every((n) => npcIds.includes(n.npcId));
+                        setNpcIds(allSelected ? [] : npcList.map((n) => n.npcId));
+                      }}
+                    />
+                    All
+                  </label>
+                )}
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => setNpcEditorOpen(true)}
+              >
+                <UserPlus className="h-3.5 w-3.5 mr-1" />
+                New NPC…
+              </Button>
+            </div>
             <ul className="space-y-1 max-h-32 overflow-y-auto">
+              {npcList.length === 0 && (
+                <li className="text-xs text-muted-foreground">No NPCs yet—create one above.</li>
+              )}
               {npcList.map((n) => (
                 <li key={n.npcId} className="flex items-center gap-2 text-sm">
                   <input
@@ -132,6 +194,7 @@ export function StartSceneDialog({
             </ul>
           </div>
         </div>
+
         <DialogFooter>
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
@@ -146,5 +209,15 @@ export function StartSceneDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+    <NpcEditor
+      campaignId={campaignId}
+      open={npcEditorOpen}
+      onOpenChange={setNpcEditorOpen}
+      onSaved={(id) => {
+        setNpcIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
+        setNpcEditorOpen(false);
+      }}
+    />
+    </>
   );
 }

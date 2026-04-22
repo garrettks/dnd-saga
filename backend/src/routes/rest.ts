@@ -226,4 +226,79 @@ router.post('/ready', requireAuth, async (req: AuthRequest, res: Response) => {
   res.json({ userId: req.user!.userId, isReady: true, allPlayersReady });
 });
 
+// POST /v1/campaigns/:campaignId/rest/arcane-recovery
+// Wizard-only: recover spell slots (total levels ≤ ceil(wizardLevel/2), no 6th+, once per long rest)
+router.post('/arcane-recovery', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'any');
+
+  const body = z.object({
+    characterId: z.string().uuid(),
+    slots: z.record(z.string().regex(/^[1-9]$/), z.number().int().min(0)),
+  }).parse(req.body);
+
+  await getOrCreateActiveRest(campaignId);
+
+  const { rows: [character] } = await query<{
+    id: string;
+    class: string;
+    level: number;
+    spellSlots: Record<string, number> | null;
+    spellSlotsMax: Record<string, number> | null;
+    arcaneRecoveryUsed: boolean;
+    ownerId: string;
+  }>(
+    `SELECT id, class, level,
+            spell_slots AS "spellSlots",
+            spell_slots_max AS "spellSlotsMax",
+            arcane_recovery_used AS "arcaneRecoveryUsed",
+            owner_user_id AS "ownerId"
+       FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [body.characterId, campaignId]
+  );
+  if (!character) throw new AppError(404, 'Character not found');
+
+  if (character.class.toLowerCase() !== 'wizard') {
+    throw new AppError(400, 'Arcane Recovery is a Wizard feature');
+  }
+  if (character.arcaneRecoveryUsed) {
+    throw new AppError(400, 'Arcane Recovery already used this rest');
+  }
+
+  const maxLevels = Math.ceil(character.level / 2);
+  let totalLevels = 0;
+  const newSlots: Record<string, number> = { ...(character.spellSlots ?? {}) };
+
+  for (const [levelStr, count] of Object.entries(body.slots)) {
+    if (count <= 0) continue;
+    const slotLevel = parseInt(levelStr, 10);
+    if (slotLevel >= 6) throw new AppError(400, 'Cannot recover 6th-level or higher slots with Arcane Recovery');
+    totalLevels += slotLevel * count;
+    if (totalLevels > maxLevels) {
+      throw new AppError(400, `Arcane Recovery can only recover up to ${maxLevels} levels of spell slots`);
+    }
+    const current = newSlots[levelStr] ?? 0;
+    const max = character.spellSlotsMax?.[levelStr] ?? 0;
+    if (current + count > max) {
+      throw new AppError(400, `Cannot exceed maximum slots at level ${slotLevel}`);
+    }
+    newSlots[levelStr] = current + count;
+  }
+
+  if (totalLevels === 0) throw new AppError(400, 'No slots selected to recover');
+
+  await query(
+    `UPDATE characters
+        SET spell_slots = $1::jsonb,
+            arcane_recovery_used = true,
+            updated_at = NOW()
+      WHERE id = $2 AND campaign_id = $3`,
+    [JSON.stringify(newSlots), body.characterId, campaignId]
+  );
+
+  await publish(campaignId, 'character.resources_updated', { campaignId, characterId: body.characterId });
+
+  res.json({ spellSlots: newSlots, arcaneRecoveryUsed: true });
+});
+
 export default router;

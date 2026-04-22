@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Pencil, RefreshCw, Search, Sparkles, ChevronLeft } from 'lucide-react';
+import { Plus, Pencil, RefreshCw, Search, Sparkles, ChevronLeft, MoreVertical } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -16,7 +16,7 @@ import {
 } from '@/components/ui/sheet';
 import { characters, rules } from '@/lib/api';
 import type { InventoryItem, ItemSearchResult } from '@/lib/api';
-import { queryKeys } from '@/lib/queryClient';
+import { queryClient, queryKeys } from '@/lib/queryClient';
 import { toast } from '@/hooks/use-toast';
 import { ItemDetailDrawer } from './ItemDetailDrawer';
 
@@ -359,6 +359,12 @@ interface EditingPhaseProps {
 }
 
 function EditingPhase({ draft, onChange, onSubmit, onBack, onCancel, isPending, isEdit }: EditingPhaseProps) {
+  const [quantityStr, setQuantityStr] = useState(String(draft.quantity ?? 1));
+
+  useEffect(() => {
+    setQuantityStr(String(draft.quantity ?? 1));
+  }, [draft.quantity]);
+
   function patch<K extends keyof ItemDraft>(key: K, value: ItemDraft[K]) {
     onChange({ ...draft, [key]: value });
   }
@@ -405,8 +411,18 @@ function EditingPhase({ draft, onChange, onSubmit, onBack, onCancel, isPending, 
           <Input
             type="number"
             min={1}
-            value={draft.quantity ?? 1}
-            onChange={(e) => patch('quantity', Math.max(1, parseInt(e.target.value, 10) || 1))}
+            value={quantityStr}
+            onChange={(e) => {
+              setQuantityStr(e.target.value);
+              const n = parseInt(e.target.value, 10);
+              if (!isNaN(n) && n >= 1) patch('quantity', n);
+            }}
+            onBlur={() => {
+              const n = parseInt(quantityStr, 10);
+              const clamped = isNaN(n) || n < 1 ? 1 : n;
+              setQuantityStr(String(clamped));
+              patch('quantity', clamped);
+            }}
           />
         </div>
         <div>
@@ -569,60 +585,89 @@ function PrefilledBlock({ title, lines }: { title: string; lines: Array<string |
 
 // ---- Inventory row ----------------------------------------------------------
 
+function itemCanUse(item: InventoryItem): boolean {
+  if (item.consumable) return true;
+  if (item.charges && item.charges.current > 0) return true;
+  const n = item.name.toLowerCase();
+  const slug = (item.slug ?? '').toLowerCase();
+  if (slug.includes('potion-of-healing')) return true;
+  if (n.includes('potion') && n.includes('heal')) return true;
+  return false;
+}
+
 interface ItemRowProps {
   item: InventoryItem;
   onTap: () => void;
   onEdit: () => void;
   onRemove: () => void;
+  onUse?: () => void;
+  isUsing?: boolean;
   isRemoving: boolean;
 }
 
-function ItemRow({ item, onTap, onEdit, onRemove, isRemoving }: ItemRowProps) {
+function ItemRow({ item, onTap, onEdit, onRemove, onUse, isUsing, isRemoving }: ItemRowProps) {
   const [actionsVisible, setActionsVisible] = useState(false);
-  const isSrd = typeof item.source === 'string' && item.source.startsWith('srd-');
+  const isSrd =
+    (typeof item.source === 'string' && item.source.startsWith('srd-')) ||
+    Boolean(item.slug?.trim());
 
   return (
-    <div
-      className="relative"
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setActionsVisible((v) => !v);
-      }}
-    >
-      <button
-        type="button"
-        onClick={onTap}
-        className="w-full flex items-center gap-3 px-4 py-3 hover:bg-muted/50 transition-colors text-left"
-      >
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-sm font-medium text-foreground truncate">{item.name}</span>
-            {isSrd ? (
-              <Badge variant="secondary" className="text-[10px] px-1 py-0 h-4 shrink-0">
-                SRD
-              </Badge>
-            ) : item.source === 'manual' ? (
-              <Pencil className="h-3 w-3 text-muted-foreground shrink-0" />
-            ) : null}
-            {item.attunement && (
-              <Badge variant="outline" className="text-[10px] px-1 py-0 h-4 shrink-0">
-                Attunement
-              </Badge>
+    <div className="relative">
+      <div className="flex items-center">
+        <button
+          type="button"
+          onClick={onTap}
+          className="flex-1 flex items-center gap-3 px-4 py-3 hover:bg-muted/50 transition-colors text-left min-w-0"
+        >
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-sm font-medium text-foreground truncate">{item.name}</span>
+              {isSrd ? (
+                <Badge variant="secondary" className="text-[10px] px-1 py-0 h-4 shrink-0">
+                  SRD
+                </Badge>
+              ) : item.source === 'manual' ? (
+                <Pencil className="h-3 w-3 text-muted-foreground shrink-0" />
+              ) : null}
+              {item.attunement && (
+                <Badge variant="outline" className="text-[10px] px-1 py-0 h-4 shrink-0">
+                  Attunement
+                </Badge>
+              )}
+            </div>
+            {(item.weight != null || item.rarity || item.category) && (
+              <p className="text-xs text-muted-foreground mt-0.5 truncate">
+                {[item.rarity, item.category, item.weight != null ? `${item.weight} lb` : null]
+                  .filter(Boolean)
+                  .join(' • ')}
+              </p>
             )}
           </div>
-          {(item.weight != null || item.rarity || item.category) && (
-            <p className="text-xs text-muted-foreground mt-0.5 truncate">
-              {[item.rarity, item.category, item.weight != null ? `${item.weight} lb` : null]
-                .filter(Boolean)
-                .join(' • ')}
-            </p>
-          )}
-        </div>
-        <span className="text-sm text-muted-foreground shrink-0">×{item.quantity}</span>
-      </button>
+          <span className="text-sm text-muted-foreground shrink-0">×{item.quantity}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActionsVisible((v) => !v)}
+          className="px-3 py-3 text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors shrink-0"
+          aria-label="Item actions"
+        >
+          <MoreVertical className="h-4 w-4" />
+        </button>
+      </div>
 
       {actionsVisible && (
-        <div className="flex items-center gap-1.5 px-4 pb-2">
+        <div className="flex items-center gap-1.5 px-4 pb-2 flex-wrap">
+          {onUse && itemCanUse(item) ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="h-7 text-xs"
+              disabled={isUsing}
+              onClick={() => { setActionsVisible(false); onUse(); }}
+            >
+              Use
+            </Button>
+          ) : null}
           <Button
             variant="outline"
             size="sm"
@@ -662,10 +707,21 @@ interface SectionProps {
   onTap: (item: InventoryItem) => void;
   onEdit: (item: InventoryItem) => void;
   onRemove: (item: InventoryItem) => void;
+  onUse?: (item: InventoryItem) => void;
+  usingId: string | null;
   removingId: string | null;
 }
 
-function InventorySection({ title, items, onTap, onEdit, onRemove, removingId }: SectionProps) {
+function InventorySection({
+  title,
+  items,
+  onTap,
+  onEdit,
+  onRemove,
+  onUse,
+  usingId,
+  removingId,
+}: SectionProps) {
   if (items.length === 0) return null;
 
   return (
@@ -681,6 +737,8 @@ function InventorySection({ title, items, onTap, onEdit, onRemove, removingId }:
             onTap={() => onTap(item)}
             onEdit={() => onEdit(item)}
             onRemove={() => onRemove(item)}
+            onUse={onUse ? () => onUse(item) : undefined}
+            isUsing={usingId === item.itemId}
             isRemoving={removingId === item.itemId}
           />
         ))}
@@ -701,8 +759,9 @@ export function PersonalInventory({ campaignId, characterId }: PersonalInventory
 
   const [formOpen, setFormOpen] = useState(false);
   const [editItem, setEditItem] = useState<InventoryItem | undefined>(undefined);
-  const [detailItem, setDetailItem] = useState<InventoryItem | null>(null);
+  const [detailItemId, setDetailItemId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [usingId, setUsingId] = useState<string | null>(null);
 
   const {
     data: inventory,
@@ -713,6 +772,27 @@ export function PersonalInventory({ campaignId, characterId }: PersonalInventory
     queryKey: queryKeys.characters.inventory(campaignId, characterId),
     queryFn: () => characters.getInventory(campaignId, characterId),
     enabled: !!campaignId && !!characterId,
+  });
+
+  const detailItem = inventory?.find((i) => i.itemId === detailItemId) ?? null;
+
+  const useItemMutation = useMutation({
+    mutationFn: (itemId: string) => characters.useInventoryItem(campaignId, characterId, itemId),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.characters.inventory(campaignId, characterId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.characters.detail(campaignId, characterId),
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.timeline.all(campaignId) });
+      setUsingId(null);
+      toast({ title: 'Item used', description: data.summary });
+    },
+    onError: () => {
+      setUsingId(null);
+      toast({ title: 'Could not use item', variant: 'destructive' });
+    },
   });
 
   const deleteMutation = useMutation({
@@ -745,6 +825,11 @@ export function PersonalInventory({ campaignId, characterId }: PersonalInventory
   function closeForm() {
     setFormOpen(false);
     setEditItem(undefined);
+  }
+
+  function handleUse(item: InventoryItem) {
+    setUsingId(item.itemId);
+    useItemMutation.mutate(item.itemId);
   }
 
   if (isLoading) {
@@ -801,18 +886,22 @@ export function PersonalInventory({ campaignId, characterId }: PersonalInventory
       <InventorySection
         title="Equipped"
         items={equipped}
-        onTap={setDetailItem}
+        onTap={(item) => setDetailItemId(item.itemId)}
         onEdit={openEdit}
         onRemove={handleRemove}
+        onUse={handleUse}
+        usingId={usingId}
         removingId={removingId}
       />
 
       <InventorySection
         title="Carried"
         items={carried}
-        onTap={setDetailItem}
+        onTap={(item) => setDetailItemId(item.itemId)}
         onEdit={openEdit}
         onRemove={handleRemove}
+        onUse={handleUse}
+        usingId={usingId}
         removingId={removingId}
       />
 
@@ -826,7 +915,7 @@ export function PersonalInventory({ campaignId, characterId }: PersonalInventory
 
       <ItemDetailDrawer
         open={detailItem !== null}
-        onClose={() => setDetailItem(null)}
+        onClose={() => setDetailItemId(null)}
         item={detailItem}
         campaignId={campaignId}
         characterId={characterId}

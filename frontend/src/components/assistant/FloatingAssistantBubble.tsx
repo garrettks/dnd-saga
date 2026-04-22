@@ -37,6 +37,7 @@ export function FloatingAssistantBubble({
   const setPosition = useDndStore((s) => s.setAssistantBubblePosition);
   const open = useDndStore((s) => s.assistantOpen);
   const setOpen = useDndStore((s) => s.setAssistantOpen);
+  const setDmAssistTab = useDndStore((s) => s.setDmAssistTab);
 
   const dragStateRef = useRef<{
     startX: number;
@@ -138,7 +139,10 @@ export function FloatingAssistantBubble({
 
       <AssistantFullscreenModal
         open={open}
-        onOpenChange={setOpen}
+        onOpenChange={(v) => {
+          setOpen(v);
+          if (!v) setDmAssistTab('ask');
+        }}
         campaignId={campaignId}
         role={role}
         characterId={characterId}

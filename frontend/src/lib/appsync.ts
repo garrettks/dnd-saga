@@ -248,6 +248,20 @@ function dispatch(ev: AppSyncEvent) {
     case 'timeline.event_created': {
       queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });
+      const refs = (ev.payload?.refs ?? []) as Array<{ entityType?: string; entityId?: string | null }>;
+      for (const r of refs) {
+        if (r.entityType === 'character' && r.entityId) {
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.characters.detail(campaignId, r.entityId),
+          });
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.characters.conditions(campaignId, r.entityId),
+          });
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.party.passives(campaignId),
+          });
+        }
+      }
       break;
     }
     case 'timeline.event_updated':
@@ -324,7 +338,8 @@ function dispatch(ev: AppSyncEvent) {
       break;
     }
     case 'dm_draft.proposal_updated':
-    case 'dm_draft.applied': {
+    case 'dm_draft.applied':
+    case 'dm_draft.cleared': {
       queryClient.invalidateQueries({ queryKey: queryKeys.dmAi.all(campaignId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.campaigns.detail(campaignId) });

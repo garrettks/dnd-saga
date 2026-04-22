@@ -38,9 +38,12 @@ export function AssistantFullscreenModal({
   const activeSceneId = useDndStore((s) =>
     s.activeCampaignId === campaignId ? s.activeSceneId : null
   );
+  const dmAssistTab = useDndStore((s) =>
+    s.activeCampaignId === campaignId ? s.dmAssistTab : 'ask'
+  );
   const title = isDm ? 'DM AI' : 'Character Assistant';
   const description = isDm
-    ? 'Ask (RAG) or Narrate with structured draft proposals — same tools as the gameplay screen.'
+    ? 'Ask (RAG) or Table log: paste what happened at the table and extract structured drafts to apply — not AI story generation.'
     : canOpenCharacterAdvisor
       ? `Rules help and personal sheet tweaks for ${characterName ?? 'your character'} — not shared world canon.`
       : 'Link a character to use the assistant.';
@@ -50,7 +53,7 @@ export function AssistantFullscreenModal({
       <DialogContent
         className={[
           '[&>button]:hidden',
-          'fixed inset-0 z-[70] h-[100dvh] w-screen max-w-none',
+          'fixed inset-0 z-[200] h-[100dvh] w-screen max-w-none',
           'translate-x-0 translate-y-0 left-0 top-0',
           'rounded-none border-0 p-0',
           'flex flex-col',
@@ -76,6 +79,7 @@ export function AssistantFullscreenModal({
               campaignId={campaignId}
               sessionId={activeSessionId}
               sceneId={activeSceneId}
+              assistTab={dmAssistTab}
             />
           ) : canOpenCharacterAdvisor ? (
             <CharacterAdvisorPanel

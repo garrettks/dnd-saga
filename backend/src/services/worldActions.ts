@@ -19,6 +19,7 @@
 import { z } from 'zod';
 import { query, getClient } from '../db/client';
 import { AppError } from '../middleware/error';
+import { resolveCharacterByName } from './characterNameResolver';
 import {
   emitTimelineEvent,
   type TimelineCategory,
@@ -28,11 +29,20 @@ import {
   type EmittedTimelineEvent,
 } from './timeline';
 import {
-  indexNpc,
   indexLocation,
   indexQuest,
   indexFaction,
+  indexCharacter,
+  reindexNpcFromDatabase,
 } from './campaignEmbeddingWrites';
+import { publish } from '../events';
+import { findSrdItem } from './srdItemLookup';
+import {
+  fetchItemConfigBySlug,
+  resolveStrictItemConfigForAward,
+  type ItemConfig,
+} from './dndItemCatalogSearch';
+import { resolveFeature } from './featureResolvers';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -163,6 +173,32 @@ const CreateNpcSchema = z.object({
   visibility: z.enum(['public', 'dm_only']).default('dm_only'),
 });
 
+const NpcStatBlockPatchSchema = z
+  .object({
+    source: z.enum(['srd', 'saved_enemy']).nullable().optional(),
+    ref: z.string().nullable().optional(),
+    profile: z.record(z.unknown()).nullable().optional(),
+  })
+  .optional();
+
+// ---------------------------------------------------------------------------
+// 5b. update_npc — patch sheet fields (same surface as PATCH /npcs)
+// ---------------------------------------------------------------------------
+
+const UpdateNpcSchema = z.object({
+  npcId: z.string().uuid(),
+  name: z.string().min(1).max(100).optional(),
+  description: z.string().optional(),
+  status: z.string().optional(),
+  factionId: z.string().uuid().nullable().optional(),
+  locationId: z.string().uuid().nullable().optional(),
+  notes: z.string().optional(),
+  dmNotes: z.string().optional(),
+  statBlock: NpcStatBlockPatchSchema,
+  showInWorldRoster: z.boolean().optional(),
+  travelsWithParty: z.boolean().optional(),
+});
+
 // ---------------------------------------------------------------------------
 // 6. update_location
 // ---------------------------------------------------------------------------
@@ -275,14 +311,73 @@ const AwardCurrencySchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// 14. award_item
+// 14. award_item / purchase_item
 // ---------------------------------------------------------------------------
 
-const AwardItemSchema = z.object({
-  characterId: z.string().uuid(),
-  name: z.string().min(1).max(200),
+const ItemCatalogSourceSchema = z.enum(['srd-equipment', 'srd-magic-item', 'srd-valuables']);
+
+const AwardItemSchema = z
+  .object({
+    characterId: z.string().uuid(),
+    name: z.string().min(1).max(200),
+    quantity: z.number().int().min(1).default(1),
+    description: z.string().max(4000).optional(),
+    /** When true, grant a manual item if the name cannot be resolved to the SRD catalog. */
+    allowUnmatched: z.boolean().optional(),
+    /** DM-picked catalog row (from /rules/items/search). Requires catalogSource. */
+    catalogSlug: z.string().min(1).max(200).optional(),
+    catalogSource: ItemCatalogSourceSchema.optional(),
+  })
+  .refine((v) => !v.catalogSlug || v.catalogSource, {
+    message: 'catalogSource is required when catalogSlug is set',
+  });
+
+// purchase_item bundles item grant + currency deduction into one atomic action.
+// Cost fields are positive numbers representing what the character pays.
+const PurchaseItemSchema = z
+  .object({
+    characterId: z.string().uuid(),
+    name: z.string().min(1).max(200),
+    quantity: z.number().int().min(1).default(1),
+    description: z.string().max(4000).optional(),
+    allowUnmatched: z.boolean().optional(),
+    catalogSlug: z.string().min(1).max(200).optional(),
+    catalogSource: ItemCatalogSourceSchema.optional(),
+    cp: z.number().int().min(0).optional(),
+    sp: z.number().int().min(0).optional(),
+    ep: z.number().int().min(0).optional(),
+    gp: z.number().int().min(0).optional(),
+    pp: z.number().int().min(0).optional(),
+  })
+  .refine((v) => !v.catalogSlug || v.catalogSource, {
+    message: 'catalogSource is required when catalogSlug is set',
+  });
+
+// ---------------------------------------------------------------------------
+// 15a. transfer_currency — move currency from one character to another
+// ---------------------------------------------------------------------------
+
+const TransferCurrencyBetweenCharsSchema = z.object({
+  sourceCharacterName: z.string().min(1).max(100),
+  targetCharacterName: z.string().min(1).max(100),
+  cp: z.number().int().min(0).optional(),
+  sp: z.number().int().min(0).optional(),
+  ep: z.number().int().min(0).optional(),
+  gp: z.number().int().min(0).optional(),
+  pp: z.number().int().min(0).optional(),
+  reason: z.string().max(200).optional(),
+});
+
+// ---------------------------------------------------------------------------
+// 15b. transfer_item — move an item from one character's inventory to another
+// ---------------------------------------------------------------------------
+
+const TransferItemBetweenCharsSchema = z.object({
+  sourceCharacterName: z.string().min(1).max(100),
+  targetCharacterName: z.string().min(1).max(100),
+  itemName: z.string().min(1).max(200),
   quantity: z.number().int().min(1).default(1),
-  description: z.string().max(4000).optional(),
+  reason: z.string().max(200).optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -328,6 +423,32 @@ const InspirationSchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
+// 20. item_used — player inventory “Use” (healing potions, charges, consumables)
+// ---------------------------------------------------------------------------
+
+const ItemUsedSchema = z.object({
+  characterId: z.string().uuid(),
+  itemId: z.string().uuid(),
+});
+
+// ---------------------------------------------------------------------------
+// 21. activate_class_feature / 22. deactivate_class_feature
+// ---------------------------------------------------------------------------
+
+const ActivateClassFeaturePayloadSchema = z.object({
+  characterId:     z.string().uuid(),
+  characterName:   z.string().min(1).max(100).optional(),
+  featureSlug:     z.string().min(1).max(80),
+  featureName:     z.string().min(1).max(120),
+  markedTargetId:  z.string().uuid().optional(),
+});
+
+const DeactivateClassFeaturePayloadSchema = z.object({
+  characterId: z.string().uuid(),
+  featureSlug: z.string().min(1).max(80),
+});
+
+// ---------------------------------------------------------------------------
 // Discriminated-union of every action kind
 // ---------------------------------------------------------------------------
 
@@ -337,6 +458,7 @@ export const WorldActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('update_npc_dm_notes'),      payload: UpdateNpcDmNotesSchema }),
   z.object({ kind: z.literal('set_npc_disposition'),      payload: SetNpcDispositionSchema }),
   z.object({ kind: z.literal('create_npc'),               payload: CreateNpcSchema }),
+  z.object({ kind: z.literal('update_npc'),               payload: UpdateNpcSchema }),
   z.object({ kind: z.literal('update_location'),          payload: UpdateLocationSchema }),
   z.object({ kind: z.literal('reveal_location_detail'),   payload: RevealLocationDetailSchema }),
   z.object({ kind: z.literal('create_location_detail'),   payload: CreateLocationDetailSchema }),
@@ -350,11 +472,17 @@ export const WorldActionSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('remove_character_condition'), payload: RemoveCharacterConditionSchema }),
   z.object({ kind: z.literal('award_currency'),           payload: AwardCurrencySchema }),
   z.object({ kind: z.literal('award_item'),               payload: AwardItemSchema }),
+  z.object({ kind: z.literal('purchase_item'),            payload: PurchaseItemSchema }),
+  z.object({ kind: z.literal('transfer_currency'),        payload: TransferCurrencyBetweenCharsSchema }),
+  z.object({ kind: z.literal('transfer_item'),            payload: TransferItemBetweenCharsSchema }),
   z.object({ kind: z.literal('update_quest_status'),      payload: UpdateQuestStatusSchema }),
   z.object({ kind: z.literal('adjust_faction_standing'),  payload: AdjustFactionStandingSchema }),
   z.object({ kind: z.literal('log_rest'),                 payload: LogRestSchema }),
   z.object({ kind: z.literal('grant_inspiration'),        payload: InspirationSchema }),
   z.object({ kind: z.literal('spend_inspiration'),        payload: InspirationSchema }),
+  z.object({ kind: z.literal('item_used'),                payload: ItemUsedSchema }),
+  z.object({ kind: z.literal('activate_class_feature'),  payload: ActivateClassFeaturePayloadSchema }),
+  z.object({ kind: z.literal('deactivate_class_feature'), payload: DeactivateClassFeaturePayloadSchema }),
 ]);
 
 export type WorldAction = z.infer<typeof WorldActionSchema>;
@@ -366,6 +494,7 @@ export const WORLD_ACTION_KINDS: WorldActionKind[] = [
   'update_npc_dm_notes',
   'set_npc_disposition',
   'create_npc',
+  'update_npc',
   'update_location',
   'reveal_location_detail',
   'create_location_detail',
@@ -379,11 +508,17 @@ export const WORLD_ACTION_KINDS: WorldActionKind[] = [
   'remove_character_condition',
   'award_currency',
   'award_item',
+  'purchase_item',
+  'transfer_currency',
+  'transfer_item',
   'update_quest_status',
   'adjust_faction_standing',
   'log_rest',
   'grant_inspiration',
   'spend_inspiration',
+  'item_used',
+  'activate_class_feature',
+  'deactivate_class_feature',
 ];
 
 // ---------------------------------------------------------------------------
@@ -406,6 +541,7 @@ export async function applyAction(
     case 'update_npc_dm_notes':    return applyUpdateNpcDmNotes(action.payload, ctx);
     case 'set_npc_disposition':    return applySetNpcDisposition(action.payload, ctx);
     case 'create_npc':             return applyCreateNpc(action.payload, ctx);
+    case 'update_npc':             return applyUpdateNpc(action.payload, ctx);
     case 'update_location':        return applyUpdateLocation(action.payload, ctx);
     case 'reveal_location_detail': return applyRevealLocationDetail(action.payload, ctx);
     case 'create_location_detail': return applyCreateLocationDetail(action.payload, ctx);
@@ -443,11 +579,17 @@ export async function applyAction(
       }, ctx);
     case 'award_currency':         return applyAwardCurrency(action.payload, ctx);
     case 'award_item':             return applyAwardItem(action.payload, ctx);
+    case 'purchase_item':          return applyPurchaseItem(action.payload, ctx);
+    case 'transfer_currency':      return applyTransferCurrencyBetweenChars(action.payload, ctx);
+    case 'transfer_item':          return applyTransferItemBetweenChars(action.payload, ctx);
     case 'update_quest_status':    return applyUpdateQuestStatus(action.payload, ctx);
     case 'adjust_faction_standing':return applyAdjustFactionStanding(action.payload, ctx);
     case 'log_rest':               return applyLogRest(action.payload, ctx);
-    case 'grant_inspiration':      return applyGrantInspiration(action.payload, ctx);
-    case 'spend_inspiration':      return applySpendInspiration(action.payload, ctx);
+    case 'grant_inspiration':        return applyGrantInspiration(action.payload, ctx);
+    case 'spend_inspiration':        return applySpendInspiration(action.payload, ctx);
+    case 'item_used':                return applyItemUsed(action.payload, ctx);
+    case 'activate_class_feature':   return applyActivateClassFeatureWorld(action.payload, ctx);
+    case 'deactivate_class_feature': return applyDeactivateClassFeatureWorld(action.payload, ctx);
   }
 }
 
@@ -469,6 +611,7 @@ async function applyLogEvent(
     visibility: p.visibility,
     originatedVia: ctx.originatedVia,
     summary: p.summary,
+    sceneLocal: p.eventType === 'scene_note',
     data: p.data,
     refs: p.refs,
   });
@@ -522,20 +665,7 @@ async function applyUpdateNpcNotes(
   );
   if (!updated) throw new AppError(404, 'NPC not found');
 
-  const npc = await loadNpcForRefs(p.npcId);
-  if (npc) {
-    indexNpc({
-      campaignId: ctx.campaignId,
-      npcId: p.npcId,
-      name: npc.name,
-      description: npc.description,
-      status: npc.status,
-      notes: npc.notes,
-      dmNotes: npc.dmNotes,
-      factionName: npc.factionName,
-      locationName: npc.locationName,
-    });
-  }
+  await reindexNpcFromDatabase(ctx.campaignId, p.npcId);
 
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
@@ -569,20 +699,7 @@ async function applyUpdateNpcDmNotes(
   );
   if (!updated) throw new AppError(404, 'NPC not found');
 
-  const npc = await loadNpcForRefs(p.npcId);
-  if (npc) {
-    indexNpc({
-      campaignId: ctx.campaignId,
-      npcId: p.npcId,
-      name: npc.name,
-      description: npc.description,
-      status: npc.status,
-      notes: npc.notes,
-      dmNotes: npc.dmNotes,
-      factionName: npc.factionName,
-      locationName: npc.locationName,
-    });
-  }
+  await reindexNpcFromDatabase(ctx.campaignId, p.npcId);
 
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
@@ -669,6 +786,9 @@ async function applySetNpcDisposition(
     },
     refs,
   });
+  void reindexNpcFromDatabase(ctx.campaignId, p.npcId).catch((err) => {
+    console.error('reindexNpcFromDatabase after disposition:', err);
+  });
   return { event, resultId: p.npcId };
 }
 
@@ -692,20 +812,7 @@ async function applyCreateNpc(
     if (loc) refs.push({ entityType: 'location', entityId: p.locationId, label: loc.name });
   }
 
-  const meta = await loadNpcForRefs(npc.npcId);
-  if (meta) {
-    indexNpc({
-      campaignId: ctx.campaignId,
-      npcId: npc.npcId,
-      name: meta.name,
-      description: meta.description,
-      status: meta.status,
-      notes: meta.notes,
-      dmNotes: meta.dmNotes,
-      factionName: meta.factionName,
-      locationName: meta.locationName,
-    });
-  }
+  await reindexNpcFromDatabase(ctx.campaignId, npc.npcId);
 
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
@@ -719,6 +826,113 @@ async function applyCreateNpc(
     summary: `New NPC: ${npc.name}${p.description ? ` — ${truncateOneLine(p.description, 120)}` : ''}`,
     data: { npcId: npc.npcId, description: p.description ?? null },
     refs,
+  });
+  return { event, resultId: npc.npcId };
+}
+
+async function applyUpdateNpc(
+  p: z.infer<typeof UpdateNpcSchema>,
+  ctx: WorldActionContext
+): Promise<ApplyActionResult> {
+  const sets: string[] = ['updated_at = NOW()'];
+  const values: unknown[] = [];
+  let i = 1;
+
+  if (p.name !== undefined) {
+    sets.push(`name = $${i++}`);
+    values.push(p.name);
+  }
+  if (p.description !== undefined) {
+    sets.push(`description = $${i++}`);
+    values.push(p.description);
+  }
+  if (p.status !== undefined) {
+    sets.push(`status = $${i++}`);
+    values.push(p.status);
+  }
+  if (p.factionId !== undefined) {
+    sets.push(`faction_id = $${i++}`);
+    values.push(p.factionId);
+  }
+  if (p.locationId !== undefined) {
+    sets.push(`location_id = $${i++}`);
+    values.push(p.locationId);
+  }
+  if (p.notes !== undefined) {
+    sets.push(`notes = $${i++}`);
+    values.push(p.notes);
+  }
+  if (p.dmNotes !== undefined) {
+    sets.push(`dm_notes = $${i++}`);
+    values.push(p.dmNotes);
+  }
+  if (p.statBlock !== undefined) {
+    sets.push(`stat_block_source = $${i++}`);
+    values.push(p.statBlock?.source ?? null);
+    sets.push(`stat_block_ref = $${i++}`);
+    values.push(p.statBlock?.ref ?? null);
+    if (p.statBlock?.profile !== undefined) {
+      sets.push(`stat_block_profile = $${i++}`);
+      values.push(p.statBlock.profile);
+    }
+  }
+
+  if (p.travelsWithParty === true) {
+    sets.push(`travels_with_party = $${i++}`);
+    values.push(true);
+    sets.push(`show_in_world_roster = TRUE`);
+  } else {
+    if (p.travelsWithParty === false) {
+      sets.push(`travels_with_party = $${i++}`);
+      values.push(false);
+    }
+    if (p.showInWorldRoster !== undefined) {
+      sets.push(`show_in_world_roster = $${i++}`);
+      values.push(p.showInWorldRoster);
+    }
+  }
+
+  if (sets.length === 1) throw new AppError(400, 'No fields to update');
+
+  values.push(p.npcId, ctx.campaignId);
+  const { rows: [npc] } = await query<{
+    npcId: string;
+    name: string;
+    status: string;
+    description: string | null;
+    notes: string | null;
+    dmNotes: string | null;
+    factionId: string | null;
+    locationId: string | null;
+  }>(
+    `UPDATE npcs SET ${sets.join(', ')}
+      WHERE id = $${i} AND campaign_id = $${i + 1}
+      RETURNING id AS "npcId", name, status, description, notes,
+                dm_notes AS "dmNotes", faction_id AS "factionId", location_id AS "locationId"`,
+    values
+  );
+  if (!npc) throw new AppError(404, 'NPC not found');
+
+  await reindexNpcFromDatabase(ctx.campaignId, npc.npcId);
+
+  const { npcId: _nid, ...patchBody } = p;
+  await publish(ctx.campaignId, 'world.npc_updated', { npcId: npc.npcId, ...patchBody });
+
+  const isStatusChange = p.status !== undefined;
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId: ctx.sessionId,
+    sceneId: ctx.sceneId,
+    category: 'adventuring',
+    eventType: isStatusChange ? 'npc_updated' : 'dm_note',
+    actor: { userId: ctx.actorUserId },
+    visibility: isStatusChange ? 'public' : 'dm_only',
+    originatedVia: ctx.originatedVia,
+    summary: isStatusChange
+      ? `${npc.name} is now ${npc.status}.`
+      : `NPC updated: ${npc.name}`,
+    data: { npcId: npc.npcId, fields: Object.keys(p).filter((k) => k !== 'npcId') },
+    refs: [{ entityType: 'npc', entityId: npc.npcId, label: npc.name }],
   });
   return { event, resultId: npc.npcId };
 }
@@ -1220,6 +1434,24 @@ async function applyRemoveCondition(
   return { event, resultId: p.targetId };
 }
 
+function assertCurrencySolvent(
+  current: Record<string, number>,
+  deltas: Record<'cp' | 'sp' | 'ep' | 'gp' | 'pp', number>,
+  label: string
+): void {
+  const denoms = ['cp', 'sp', 'ep', 'gp', 'pp'] as const;
+  for (const d of denoms) {
+    const have = current[d] ?? 0;
+    const next = have + deltas[d];
+    if (next < 0) {
+      throw new AppError(
+        400,
+        `${label} does not have enough ${d}: has ${have}, needs ${-deltas[d]} more for this change`
+      );
+    }
+  }
+}
+
 async function applyAwardCurrency(
   p: z.infer<typeof AwardCurrencySchema>,
   ctx: WorldActionContext
@@ -1234,6 +1466,17 @@ async function applyAwardCurrency(
   let summarySubject = '';
 
   if (p.scope === 'party') {
+    const { rows: [row] } = await query<{
+      cp: number; sp: number; ep: number; gp: number; pp: number;
+    }>(
+      `SELECT cp, sp, ep, gp, pp FROM party_currency WHERE campaign_id = $1`,
+      [ctx.campaignId]
+    );
+    const current: Record<string, number> = row
+      ? { cp: row.cp, sp: row.sp, ep: row.ep, gp: row.gp, pp: row.pp }
+      : { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+    assertCurrencySolvent(current, deltas, 'Party stash');
+
     await query(
       `INSERT INTO party_currency (campaign_id, cp, sp, ep, gp, pp)
        VALUES ($1, $2, $3, $4, $5, $6)
@@ -1256,8 +1499,9 @@ async function applyAwardCurrency(
     if (!ch) throw new AppError(404, 'Character not found');
 
     const current = ch.currency ?? { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+    assertCurrencySolvent(current, deltas, ch.name);
     const updated: Record<string, number> = { ...current };
-    for (const d of denoms) updated[d] = Math.max(0, (current[d] ?? 0) + deltas[d]);
+    for (const d of denoms) updated[d] = (current[d] ?? 0) + deltas[d];
     await query(
       `UPDATE characters SET currency = $1::jsonb, updated_at = NOW() WHERE id = $2`,
       [JSON.stringify(updated), p.characterId]
@@ -1270,6 +1514,7 @@ async function applyAwardCurrency(
     .filter((d) => deltas[d] !== 0)
     .map((d) => `${deltas[d] > 0 ? '+' : ''}${deltas[d]} ${d}`);
   const reason = p.reason ? ` (${p.reason})` : '';
+  const currencySummary = `${summarySubject}: ${parts.join(', ')}${reason}.`;
 
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
@@ -1280,41 +1525,134 @@ async function applyAwardCurrency(
     actor: { userId: ctx.actorUserId, characterId: p.scope === 'character' ? p.characterId : null },
     visibility: 'public',
     originatedVia: ctx.originatedVia,
-    summary: `${summarySubject} received ${parts.join(', ')}${reason}.`,
+    summary: currencySummary,
     data: { scope: p.scope, characterId: p.characterId ?? null, deltas, reason: p.reason ?? null },
     refs,
   });
   return { event };
 }
 
+function catalogToInventoryFields(cfg: ItemConfig): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    name: cfg.name,
+    slug: cfg.slug,
+    source: cfg.source,
+    category: cfg.category,
+    equipable: cfg.equipable,
+    consumable: cfg.consumable,
+  };
+  if (cfg.rarity != null) out.rarity = cfg.rarity;
+  if (cfg.weight != null) out.weight = cfg.weight;
+  if (cfg.cost != null) out.cost = cfg.cost;
+  if (cfg.description != null) out.description = cfg.description;
+  if (cfg.attunement != null) out.attunement = cfg.attunement;
+  if (cfg.weapon) out.weapon = cfg.weapon;
+  if (cfg.armor) out.armor = cfg.armor;
+  return out;
+}
+
+async function resolveAwardItemCatalog(
+  p: z.infer<typeof AwardItemSchema>
+): Promise<{ catalog: ItemConfig | null; via: 'slug' | 'strict' | 'embedding' | 'manual' }> {
+  if (p.catalogSlug && p.catalogSource) {
+    const catalog = await fetchItemConfigBySlug(p.catalogSlug, p.catalogSource);
+    if (!catalog) {
+      throw new AppError(
+        400,
+        `No SRD catalog entry for slug "${p.catalogSlug}" (${p.catalogSource}). Search /rules/items/search or fix the draft.`
+      );
+    }
+    return { catalog, via: 'slug' };
+  }
+
+  let catalog = await resolveStrictItemConfigForAward(p.name);
+  if (catalog) return { catalog, via: 'strict' };
+
+  const srd = await findSrdItem(p.name);
+  if (srd?.slug && (srd.entity_type === 'equipment' || srd.entity_type === 'magic-item')) {
+    const src = srd.entity_type === 'magic-item' ? 'srd-magic-item' : 'srd-equipment';
+    catalog = await fetchItemConfigBySlug(srd.slug, src);
+    if (catalog) return { catalog, via: 'embedding' };
+  }
+
+  if (!p.allowUnmatched) {
+    throw new AppError(
+      400,
+      `Could not match item "${p.name}" to a unique SRD catalog entry (exact or prefix name). ` +
+        'Use /rules/items/search, set catalogSlug + catalogSource on the proposal, or set allowUnmatched for a custom item.'
+    );
+  }
+
+  return { catalog: null, via: 'manual' };
+}
+
 async function applyAwardItem(
   p: z.infer<typeof AwardItemSchema>,
   ctx: WorldActionContext
 ): Promise<ApplyActionResult> {
+  const { catalog, via } = await resolveAwardItemCatalog(p);
+
   const { rows: [ch] } = await query<{ name: string; inventory: unknown }>(
     `SELECT name, inventory FROM characters WHERE id = $1 AND campaign_id = $2`,
     [p.characterId, ctx.campaignId]
   );
   if (!ch) throw new AppError(404, 'Character not found');
 
-  const items: Array<Record<string, unknown>> = Array.isArray(ch.inventory) ? [...ch.inventory as Array<Record<string, unknown>>] : [];
-  const existingIdx = items.findIndex(
-    (it) => typeof it.name === 'string' && it.name.toLowerCase() === p.name.toLowerCase()
-  );
+  const baseFromCatalog = catalog ? catalogToInventoryFields(catalog) : {
+    name: p.name,
+    source: 'manual',
+    equipable: false,
+    consumable: false,
+  };
+  const dmDescription = p.description?.trim();
+  const resolvedDescription =
+    dmDescription && dmDescription.length > 0
+      ? dmDescription
+      : (typeof baseFromCatalog.description === 'string' ? baseFromCatalog.description : undefined);
+
+  const resolvedName = typeof baseFromCatalog.name === 'string' ? baseFromCatalog.name : p.name;
+
+  const items: Array<Record<string, unknown>> = Array.isArray(ch.inventory)
+    ? [...ch.inventory as Array<Record<string, unknown>>]
+    : [];
+
+  const matchesStack = (it: Record<string, unknown>): boolean => {
+    if (catalog) {
+      const sameSlug =
+        typeof it.slug === 'string' &&
+        it.slug === catalog.slug &&
+        it.source === catalog.source;
+      if (sameSlug) return true;
+    }
+    return typeof it.name === 'string' && it.name.toLowerCase() === resolvedName.toLowerCase();
+  };
+
+  let existingIdx = items.findIndex(matchesStack);
+
   let itemId: string;
   if (existingIdx >= 0) {
     const existing = items[existingIdx];
     const currentQty = typeof existing.quantity === 'number' ? existing.quantity : 1;
-    items[existingIdx] = { ...existing, quantity: currentQty + p.quantity };
-    itemId = (existing.itemId as string | undefined) ?? crypto.randomUUID();
+    itemId =
+      typeof existing.itemId === 'string' && existing.itemId.length > 0
+        ? existing.itemId
+        : crypto.randomUUID();
+    items[existingIdx] = {
+      ...existing,
+      ...baseFromCatalog,
+      itemId,
+      name: resolvedName,
+      quantity: currentQty + p.quantity,
+      ...(resolvedDescription != null ? { description: resolvedDescription } : {}),
+    };
   } else {
     itemId = crypto.randomUUID();
     items.push({
       itemId,
-      name: p.name,
+      ...baseFromCatalog,
+      name: resolvedName,
       quantity: p.quantity,
-      description: p.description ?? null,
-      source: 'dm_award',
+      ...(resolvedDescription != null ? { description: resolvedDescription } : {}),
     });
   }
 
@@ -1322,6 +1660,42 @@ async function applyAwardItem(
     `UPDATE characters SET inventory = $1::jsonb, updated_at = NOW() WHERE id = $2`,
     [JSON.stringify(items), p.characterId]
   );
+
+  // Re-index character sheet so future narrate vector searches find the new item.
+  void query<{
+    name: string; class: string; level: number;
+    race: string | null; subclass: string | null; background: string | null;
+    hpCurrent: number | null; hpMax: number | null; ac: number | null;
+    currency: unknown; spells: unknown; features: unknown;
+  }>(
+    `SELECT name, class, level, race, subclass, background,
+            hp_current AS "hpCurrent", hp_max AS "hpMax", ac,
+            currency, spells, features
+       FROM characters WHERE id = $1`,
+    [p.characterId]
+  ).then(({ rows: [c] }) => {
+    if (c) {
+      indexCharacter({
+        campaignId: ctx.campaignId,
+        characterId: p.characterId,
+        name: c.name,
+        class: c.class,
+        level: c.level,
+        race: c.race,
+        subclass: c.subclass,
+        background: c.background,
+        hpCurrent: c.hpCurrent,
+        hpMax: c.hpMax,
+        ac: c.ac,
+        currency: c.currency,
+        spells: c.spells,
+        features: c.features,
+        inventory: items,
+      });
+    }
+  }).catch((err) => {
+    console.warn('[applyAwardItem] character re-index failed:', err);
+  });
 
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
@@ -1332,14 +1706,68 @@ async function applyAwardItem(
     actor: { userId: ctx.actorUserId, characterId: p.characterId },
     visibility: 'public',
     originatedVia: ctx.originatedVia,
-    summary: `${ch.name} received ${p.quantity}× ${p.name}.`,
-    data: { characterId: p.characterId, itemId, name: p.name, quantity: p.quantity },
+    summary: `${ch.name} received ${p.quantity}× ${resolvedName}.`,
+    data: {
+      characterId: p.characterId,
+      itemId,
+      name: resolvedName,
+      quantity: p.quantity,
+      catalogResolution: via,
+      matchedCatalog: via !== 'manual',
+    },
     refs: [
       { entityType: 'character', entityId: p.characterId, label: ch.name },
-      { entityType: 'item',      entityId: null,          label: p.name },
+      { entityType: 'item',      entityId: null,          label: resolvedName },
     ],
   });
   return { event, resultId: itemId };
+}
+
+async function applyPurchaseItem(
+  p: z.infer<typeof PurchaseItemSchema>,
+  ctx: WorldActionContext
+): Promise<ApplyActionResult> {
+  const denoms = ['cp', 'sp', 'ep', 'gp', 'pp'] as const;
+  const costs: Record<(typeof denoms)[number], number> = { cp: p.cp ?? 0, sp: p.sp ?? 0, ep: p.ep ?? 0, gp: p.gp ?? 0, pp: p.pp ?? 0 };
+  const totalCost = denoms.reduce((s, d) => s + costs[d], 0);
+
+  // Verify affordability before touching inventory or currency.
+  if (totalCost > 0) {
+    const { rows: [ch] } = await query<{ name: string; currency: Record<string, number> | null }>(
+      `SELECT name, currency FROM characters WHERE id = $1 AND campaign_id = $2`,
+      [p.characterId, ctx.campaignId]
+    );
+    if (!ch) throw new AppError(404, 'Character not found');
+    const current = ch.currency ?? {};
+    const negativeDeltas: Record<(typeof denoms)[number], number> = { cp: -costs.cp, sp: -costs.sp, ep: -costs.ep, gp: -costs.gp, pp: -costs.pp };
+    assertCurrencySolvent(current, negativeDeltas, ch.name);
+  }
+
+  // Grant the item first.
+  const itemResult = await applyAwardItem({
+    characterId: p.characterId,
+    name: p.name,
+    quantity: p.quantity,
+    description: p.description,
+    allowUnmatched: p.allowUnmatched,
+    catalogSlug: p.catalogSlug,
+    catalogSource: p.catalogSource,
+  }, ctx);
+
+  // Deduct currency only if a cost was specified.
+  if (totalCost > 0) {
+    const deductPayload: z.infer<typeof AwardCurrencySchema> = {
+      scope: 'character',
+      characterId: p.characterId,
+      reason: `Purchased ${p.name}`,
+    };
+    for (const d of denoms) {
+      if (costs[d] > 0) deductPayload[d] = -costs[d];
+    }
+    await applyAwardCurrency(deductPayload, ctx);
+  }
+
+  return itemResult;
 }
 
 async function applyUpdateQuestStatus(
@@ -1542,6 +1970,188 @@ async function setInspiration(
   return { event, resultId: p.characterId };
 }
 
+function rollNdX(n: number, sides: number): number {
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    sum += 1 + Math.floor(Math.random() * sides);
+  }
+  return sum;
+}
+
+function healingFromConsumableName(name: string, slug: string): {
+  diceLabel: string;
+  amount: number;
+} | null {
+  const n = name.toLowerCase();
+  const s = slug.toLowerCase();
+  const looksPotion =
+    (n.includes('potion') && n.includes('heal'))
+    || s.includes('potion-of-healing')
+    || s === 'potion-of-healing';
+  if (!looksPotion && !(n.includes('healing') && n.includes('potion'))) {
+    return null;
+  }
+  if (n.includes('supreme') || s.includes('supreme')) {
+    const amount = rollNdX(10, 4) + 20;
+    return { diceLabel: '10d4+20', amount };
+  }
+  if (n.includes('superior') || s.includes('superior')) {
+    const amount = rollNdX(8, 4) + 8;
+    return { diceLabel: '8d4+8', amount };
+  }
+  if (n.includes('greater') || s.includes('greater')) {
+    const amount = rollNdX(4, 4) + 4;
+    return { diceLabel: '4d4+4', amount };
+  }
+  const amount = rollNdX(2, 4) + 2;
+  return { diceLabel: '2d4+2', amount };
+}
+
+async function resolveSessionId(
+  campaignId: string,
+  ctx: WorldActionContext
+): Promise<string | null> {
+  if (ctx.sessionId) return ctx.sessionId;
+  const { rows: [row] } = await query<{ id: string | null }>(
+    `SELECT active_session_id AS id FROM campaigns WHERE id = $1`,
+    [campaignId]
+  );
+  return row?.id ?? null;
+}
+
+function looksLikePotion(name: string, slug: string): boolean {
+  const n = name.toLowerCase();
+  const s = slug.toLowerCase();
+  return (n.includes('potion') && n.includes('heal')) || s.includes('potion-of-healing');
+}
+
+function applyConsumeQuantity(
+  items: Array<Record<string, unknown>>,
+  idx: number,
+  quantity: number
+): void {
+  const raw = items[idx];
+  if (quantity <= 1) {
+    items.splice(idx, 1);
+    return;
+  }
+  items[idx] = { ...raw, quantity: quantity - 1 };
+}
+
+async function applyItemUsed(
+  p: z.infer<typeof ItemUsedSchema>,
+  ctx: WorldActionContext
+): Promise<ApplyActionResult> {
+  const { rows: [ch] } = await query<{
+    name: string;
+    hpCurrent: number | null;
+    hpMax: number | null;
+    inventory: unknown;
+  }>(
+    `SELECT name, hp_current AS "hpCurrent", hp_max AS "hpMax", inventory
+       FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [p.characterId, ctx.campaignId]
+  );
+  if (!ch) throw new AppError(404, 'Character not found');
+
+  const items: Array<Record<string, unknown>> = Array.isArray(ch.inventory)
+    ? (ch.inventory as Array<Record<string, unknown>>)
+    : [];
+  const idx = items.findIndex((it) => it.itemId === p.itemId);
+  if (idx === -1) throw new AppError(404, 'Item not found');
+
+  const raw = items[idx];
+  const name = String(raw.name ?? 'Item');
+  const slug = String(raw.slug ?? '');
+  const quantity = typeof raw.quantity === 'number' ? raw.quantity : 1;
+  const consumable = Boolean(raw.consumable);
+  const charges = raw.charges as { current?: number; max?: number } | undefined;
+
+  const healing = healingFromConsumableName(name, slug);
+  let summary = '';
+  let extra: Record<string, unknown> = { itemId: p.itemId, name };
+  let consumed = false;
+  let inventoryDirty = false;
+
+  if (healing) {
+    const hpMax = ch.hpMax ?? 0;
+    const before = ch.hpCurrent ?? 0;
+    const after = Math.min(hpMax, before + healing.amount);
+    const gained = after - before;
+    await query(
+      `UPDATE characters SET hp_current = $1, updated_at = NOW() WHERE id = $2`,
+      [after, p.characterId]
+    );
+    if (consumable || looksLikePotion(name, slug)) {
+      applyConsumeQuantity(items, idx, quantity);
+      consumed = true;
+      inventoryDirty = true;
+    }
+    summary =
+      gained > 0
+        ? `${ch.name} drank ${name} and recovered ${gained} HP (${healing.diceLabel}).`
+        : `${ch.name} drank ${name} but was already at full health.`;
+    extra = {
+      ...extra,
+      healingDice: healing.diceLabel,
+      healingRolled: healing.amount,
+      hpBefore: before,
+      hpAfter: after,
+      consumed,
+    };
+  } else if (charges && typeof charges.current === 'number' && charges.current > 0) {
+    const next = { ...charges, current: charges.current - 1 };
+    items[idx] = { ...raw, charges: next };
+    summary = `${ch.name} used ${name} (${next.current}/${charges.max ?? '?'} charges).`;
+    extra = { ...extra, chargesAfter: next.current };
+    inventoryDirty = true;
+  } else if (consumable && quantity > 0) {
+    applyConsumeQuantity(items, idx, quantity);
+    consumed = true;
+    summary = `${ch.name} used ${name}.`;
+    extra = { ...extra, consumed };
+    inventoryDirty = true;
+  } else {
+    throw new AppError(
+      400,
+      'This item cannot be used automatically. Ask the DM to resolve it in play.'
+    );
+  }
+
+  if (inventoryDirty) {
+    await query(
+      `UPDATE characters SET inventory = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(items), p.characterId]
+    );
+  }
+
+  const sessionId = await resolveSessionId(ctx.campaignId, ctx);
+  const category = await categoryForCurrentMode(ctx.campaignId);
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId,
+    sceneId: ctx.sceneId,
+    category,
+    eventType: 'item_used',
+    actor: { userId: ctx.actorUserId, characterId: p.characterId },
+    visibility: 'public',
+    originatedVia: ctx.originatedVia ?? 'player_action',
+    summary,
+    data: extra,
+    refs: [
+      { entityType: 'character', entityId: p.characterId, label: ch.name },
+      { entityType: 'item', entityId: p.itemId, label: name },
+    ],
+  });
+
+  void publish(ctx.campaignId, 'character.resources_updated', {
+    campaignId: ctx.campaignId,
+    characterId: p.characterId,
+  }).catch(() => {});
+
+  return { event, resultId: p.itemId };
+}
+
 // ---------------------------------------------------------------------------
 // bulkApply (DM AI Narrate "Apply All")
 // ---------------------------------------------------------------------------
@@ -1613,7 +2223,9 @@ export async function bulkApply(
        FROM dm_draft_proposals
       WHERE draft_id = $1
         AND status IN ('pending', 'edited')
-      ORDER BY order_index ASC, created_at ASC`,
+      ORDER BY CASE WHEN kind = 'award_currency' THEN 0 ELSE 1 END,
+               order_index ASC,
+               created_at ASC`,
     [draftId]
   );
 
@@ -1668,4 +2280,356 @@ export async function bulkApply(
 function truncateOneLine(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
+
+// ---------------------------------------------------------------------------
+// transfer_currency — move currency between two characters
+// ---------------------------------------------------------------------------
+
+async function applyTransferCurrencyBetweenChars(
+  p: z.infer<typeof TransferCurrencyBetweenCharsSchema>,
+  ctx: WorldActionContext
+): Promise<ApplyActionResult> {
+  const denoms = ['cp', 'sp', 'ep', 'gp', 'pp'] as const;
+  const amounts: Record<(typeof denoms)[number], number> = { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+  for (const d of denoms) amounts[d] = p[d] ?? 0;
+  const totalAbs = denoms.reduce((s, d) => s + amounts[d], 0);
+  if (totalAbs === 0) throw new AppError(400, 'No currency amount specified');
+
+  const [srcRes, tgtRes] = await Promise.all([
+    resolveCharacterByName(ctx.campaignId, p.sourceCharacterName),
+    resolveCharacterByName(ctx.campaignId, p.targetCharacterName),
+  ]);
+
+  if (!srcRes || 'candidates' in srcRes) {
+    throw new AppError(400, `Could not uniquely identify source character "${p.sourceCharacterName}"`);
+  }
+  if (!tgtRes || 'candidates' in tgtRes) {
+    throw new AppError(400, `Could not uniquely identify target character "${p.targetCharacterName}"`);
+  }
+
+  const [{ rows: [src] }, { rows: [tgt] }] = await Promise.all([
+    query<{ name: string; currency: Record<string, number> | null }>(
+      `SELECT name, currency FROM characters WHERE id = $1 AND campaign_id = $2`,
+      [srcRes.id, ctx.campaignId]
+    ),
+    query<{ name: string; currency: Record<string, number> | null }>(
+      `SELECT name, currency FROM characters WHERE id = $1 AND campaign_id = $2`,
+      [tgtRes.id, ctx.campaignId]
+    ),
+  ]);
+  if (!src) throw new AppError(404, `Character "${p.sourceCharacterName}" not found`);
+  if (!tgt) throw new AppError(404, `Character "${p.targetCharacterName}" not found`);
+
+  const srcCurrent = src.currency ?? { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+  const negativeDeltas = Object.fromEntries(denoms.map((d) => [d, -amounts[d]])) as Record<(typeof denoms)[number], number>;
+  assertCurrencySolvent(srcCurrent, negativeDeltas, src.name);
+
+  const srcUpdated = { ...srcCurrent };
+  const tgtCurrent = tgt.currency ?? { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+  const tgtUpdated = { ...tgtCurrent };
+  for (const d of denoms) {
+    srcUpdated[d] = (srcCurrent[d] ?? 0) - amounts[d];
+    tgtUpdated[d] = (tgtCurrent[d] ?? 0) + amounts[d];
+  }
+
+  await Promise.all([
+    query(
+      `UPDATE characters SET currency = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(srcUpdated), srcRes.id]
+    ),
+    query(
+      `UPDATE characters SET currency = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(tgtUpdated), tgtRes.id]
+    ),
+  ]);
+
+  const parts = denoms.filter((d) => amounts[d] > 0).map((d) => `${amounts[d]} ${d}`);
+  const reason = p.reason ? ` (${p.reason})` : '';
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId: ctx.sessionId,
+    sceneId: ctx.sceneId,
+    category: await categoryForCurrentMode(ctx.campaignId),
+    eventType: 'currency_awarded',
+    actor: { userId: ctx.actorUserId, characterId: srcRes.id },
+    visibility: 'public',
+    originatedVia: ctx.originatedVia,
+    summary: `${src.name} gave ${parts.join(', ')} to ${tgt.name}${reason}.`,
+    data: { sourceCharacterId: srcRes.id, targetCharacterId: tgtRes.id, amounts, reason: p.reason ?? null },
+    refs: [
+      { entityType: 'character', entityId: srcRes.id, label: src.name },
+      { entityType: 'character', entityId: tgtRes.id, label: tgt.name },
+    ],
+  });
+  return { event };
+}
+
+// ---------------------------------------------------------------------------
+// transfer_item — move an item from one character's inventory to another
+// ---------------------------------------------------------------------------
+
+async function applyTransferItemBetweenChars(
+  p: z.infer<typeof TransferItemBetweenCharsSchema>,
+  ctx: WorldActionContext
+): Promise<ApplyActionResult> {
+  const [srcRes, tgtRes] = await Promise.all([
+    resolveCharacterByName(ctx.campaignId, p.sourceCharacterName),
+    resolveCharacterByName(ctx.campaignId, p.targetCharacterName),
+  ]);
+
+  if (!srcRes || 'candidates' in srcRes) {
+    throw new AppError(400, `Could not uniquely identify source character "${p.sourceCharacterName}"`);
+  }
+  if (!tgtRes || 'candidates' in tgtRes) {
+    throw new AppError(400, `Could not uniquely identify target character "${p.targetCharacterName}"`);
+  }
+
+  const [{ rows: [src] }, { rows: [tgt] }] = await Promise.all([
+    query<{ name: string; inventory: unknown }>(
+      `SELECT name, inventory FROM characters WHERE id = $1 AND campaign_id = $2`,
+      [srcRes.id, ctx.campaignId]
+    ),
+    query<{ name: string; inventory: unknown }>(
+      `SELECT name, inventory FROM characters WHERE id = $1 AND campaign_id = $2`,
+      [tgtRes.id, ctx.campaignId]
+    ),
+  ]);
+  if (!src) throw new AppError(404, `Character "${p.sourceCharacterName}" not found`);
+  if (!tgt) throw new AppError(404, `Character "${p.targetCharacterName}" not found`);
+
+  const srcItems: Array<Record<string, unknown>> = Array.isArray(src.inventory)
+    ? [...src.inventory as Array<Record<string, unknown>>]
+    : [];
+
+  const nameLower = p.itemName.toLowerCase();
+  const srcIdx = srcItems.findIndex(
+    (it) => typeof it.name === 'string' && it.name.toLowerCase().includes(nameLower)
+  );
+  if (srcIdx < 0) {
+    throw new AppError(
+      400,
+      `"${src.name}" does not have "${p.itemName}" in their inventory.`
+    );
+  }
+
+  const srcItem = srcItems[srcIdx];
+  const currentQty = typeof srcItem.quantity === 'number' ? srcItem.quantity : 1;
+  if (p.quantity > currentQty) {
+    throw new AppError(
+      400,
+      `"${src.name}" only has ${currentQty}× ${srcItem.name} — cannot transfer ${p.quantity}.`
+    );
+  }
+
+  // Remove/decrement from source
+  if (currentQty - p.quantity <= 0) {
+    srcItems.splice(srcIdx, 1);
+  } else {
+    srcItems[srcIdx] = { ...srcItem, quantity: currentQty - p.quantity };
+  }
+
+  // Add/increment on target
+  const tgtItems: Array<Record<string, unknown>> = Array.isArray(tgt.inventory)
+    ? [...tgt.inventory as Array<Record<string, unknown>>]
+    : [];
+  const tgtIdx = tgtItems.findIndex(
+    (it) => typeof it.name === 'string' && it.name.toLowerCase() === (srcItem.name as string).toLowerCase()
+  );
+  if (tgtIdx >= 0) {
+    const tgtQty = typeof tgtItems[tgtIdx].quantity === 'number' ? tgtItems[tgtIdx].quantity as number : 1;
+    tgtItems[tgtIdx] = { ...tgtItems[tgtIdx], quantity: tgtQty + p.quantity };
+  } else {
+    tgtItems.push({ ...srcItem, itemId: crypto.randomUUID(), quantity: p.quantity });
+  }
+
+  await Promise.all([
+    query(
+      `UPDATE characters SET inventory = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(srcItems), srcRes.id]
+    ),
+    query(
+      `UPDATE characters SET inventory = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(tgtItems), tgtRes.id]
+    ),
+  ]);
+
+  const resolvedName = typeof srcItem.name === 'string' ? srcItem.name : p.itemName;
+  const reason = p.reason ? ` (${p.reason})` : '';
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId: ctx.sessionId,
+    sceneId: ctx.sceneId,
+    category: await categoryForCurrentMode(ctx.campaignId),
+    eventType: 'item_awarded',
+    actor: { userId: ctx.actorUserId, characterId: srcRes.id },
+    visibility: 'public',
+    originatedVia: ctx.originatedVia,
+    summary: `${src.name} gave ${p.quantity > 1 ? `${p.quantity}× ` : ''}${resolvedName} to ${tgt.name}${reason}.`,
+    data: {
+      sourceCharacterId: srcRes.id,
+      targetCharacterId: tgtRes.id,
+      itemName: resolvedName,
+      quantity: p.quantity,
+      reason: p.reason ?? null,
+    },
+    refs: [
+      { entityType: 'character', entityId: srcRes.id, label: src.name },
+      { entityType: 'character', entityId: tgtRes.id, label: tgt.name },
+      { entityType: 'item', entityId: null, label: resolvedName },
+    ],
+  });
+  return { event };
+}
+
+// ---------------------------------------------------------------------------
+// 21. activate_class_feature
+// ---------------------------------------------------------------------------
+
+type ActivateClassFeaturePayload = z.infer<typeof ActivateClassFeaturePayloadSchema>;
+
+async function applyActivateClassFeatureWorld(
+  p: ActivateClassFeaturePayload,
+  ctx: WorldActionContext,
+): Promise<ApplyActionResult> {
+  // Load the character
+  const { rows: [ch] } = await query<{ name: string; features: unknown; level: number }>(
+    `SELECT name, features, level FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [p.characterId, ctx.campaignId],
+  );
+  if (!ch) throw new AppError(404, `Character not found: ${p.characterId}`);
+
+  const features: Array<Record<string, unknown>> = Array.isArray(ch.features) ? ch.features as Array<Record<string, unknown>> : [];
+  const normalised = p.featureSlug.trim().toLowerCase().replace(/^class-[a-z]+-/, '');
+  const idx = features.findIndex((f) => {
+    const storedSlug = ((f.slug ?? '') as string).toLowerCase().replace(/^class-[a-z]+-/, '');
+    const storedName = ((f.name ?? f.featureName ?? '') as string).toLowerCase();
+    return storedSlug === normalised || storedName === p.featureName.toLowerCase();
+  });
+
+  if (idx === -1) throw new AppError(404, `Feature "${p.featureName}" not found on ${ch.name}`);
+  const feature = features[idx];
+  const remaining = (feature.usesRemaining as number | null) ?? 0;
+  if (remaining <= 0) throw new AppError(409, `No uses remaining for ${p.featureName} on ${ch.name}`);
+
+  const newRemaining = remaining - 1;
+  features[idx] = { ...feature, usesRemaining: newRemaining };
+  await query(
+    `UPDATE characters SET features = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+    [JSON.stringify(features), p.characterId],
+  );
+
+  // If the character has an active encounter combatant, create the active-feature row
+  const fx = resolveFeature(p.featureSlug);
+  if (fx?.activationType === 'sustained') {
+    const { rows: [combatant] } = await query<{ combatantId: string; currentRound: number }>(
+      `SELECT ec.id AS "combatantId", e.current_round AS "currentRound"
+         FROM encounter_combatants ec
+         JOIN encounters e ON e.id = ec.encounter_id
+        WHERE ec.character_id = $1
+          AND e.campaign_id = $2
+          AND e.status = 'active'
+          AND ec.is_defeated = FALSE
+        LIMIT 1`,
+      [p.characterId, ctx.campaignId],
+    );
+    if (combatant) {
+      const expiresAtRound = fx.durationRounds != null
+        ? combatant.currentRound + fx.durationRounds
+        : null;
+      const metadata: Record<string, unknown> = {};
+      if (p.markedTargetId) metadata.markedTargetId = p.markedTargetId;
+      const { rows: [enc] } = await query<{ encounterId: string }>(
+        `SELECT ec.encounter_id AS "encounterId"
+           FROM encounter_combatants ec
+          WHERE ec.id = $1`,
+        [combatant.combatantId],
+      );
+      if (enc) {
+        await query(
+          `UPDATE combatant_active_features SET is_active = FALSE
+            WHERE combatant_id = $1 AND encounter_id = $2 AND feature_slug = $3 AND is_active = TRUE`,
+          [combatant.combatantId, enc.encounterId, normalised],
+        );
+        await query(
+          `INSERT INTO combatant_active_features
+             (encounter_id, combatant_id, character_id, feature_slug, feature_name,
+              activated_at_round, expires_at_round, metadata)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [enc.encounterId, combatant.combatantId, p.characterId, normalised, fx.name,
+           combatant.currentRound, expiresAtRound, JSON.stringify(metadata)],
+        );
+        if (fx.breaksConcentration) {
+          await query(
+            `UPDATE concentration_tracking SET is_active = FALSE
+              WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = TRUE`,
+            [combatant.combatantId, enc.encounterId],
+          );
+        }
+      }
+    }
+  }
+
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId: ctx.sessionId,
+    sceneId: ctx.sceneId,
+    category: await categoryForCurrentMode(ctx.campaignId),
+    eventType: 'feature_activated',
+    actor: { userId: ctx.actorUserId, characterId: p.characterId },
+    visibility: 'public',
+    originatedVia: ctx.originatedVia,
+    summary: `${ch.name} used ${p.featureName}. Uses remaining: ${newRemaining}.`,
+    data: { characterId: p.characterId, featureSlug: p.featureSlug, featureName: p.featureName },
+    refs: [{ entityType: 'character', entityId: p.characterId, label: ch.name }],
+  });
+  return { event };
+}
+
+// ---------------------------------------------------------------------------
+// 22. deactivate_class_feature
+// ---------------------------------------------------------------------------
+
+type DeactivateClassFeaturePayload = z.infer<typeof DeactivateClassFeaturePayloadSchema>;
+
+async function applyDeactivateClassFeatureWorld(
+  p: DeactivateClassFeaturePayload,
+  ctx: WorldActionContext,
+): Promise<ApplyActionResult> {
+  const { rows: [ch] } = await query<{ name: string }>(
+    `SELECT name FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [p.characterId, ctx.campaignId],
+  );
+  if (!ch) throw new AppError(404, `Character not found: ${p.characterId}`);
+
+  const normalised = p.featureSlug.trim().toLowerCase().replace(/^class-[a-z]+-/, '');
+  await query(
+    `UPDATE combatant_active_features SET is_active = FALSE
+       FROM encounter_combatants ec
+       JOIN encounters e ON e.id = encounter_id
+      WHERE combatant_active_features.combatant_id = ec.id
+        AND ec.character_id = $1
+        AND e.campaign_id = $2
+        AND combatant_active_features.feature_slug = $3
+        AND combatant_active_features.is_active = TRUE`,
+    [p.characterId, ctx.campaignId, normalised],
+  );
+
+  const fx = resolveFeature(p.featureSlug);
+  const featureName = fx?.name ?? p.featureSlug;
+
+  const event = await emitTimelineEvent({
+    campaignId: ctx.campaignId,
+    sessionId: ctx.sessionId,
+    sceneId: ctx.sceneId,
+    category: await categoryForCurrentMode(ctx.campaignId),
+    eventType: 'feature_deactivated',
+    actor: { userId: ctx.actorUserId, characterId: p.characterId },
+    visibility: 'public',
+    originatedVia: ctx.originatedVia,
+    summary: `${ch.name}'s ${featureName} ended.`,
+    data: { characterId: p.characterId, featureSlug: normalised },
+    refs: [{ entityType: 'character', entityId: p.characterId, label: ch.name }],
+  });
+  return { event };
 }

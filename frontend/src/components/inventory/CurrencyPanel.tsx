@@ -61,12 +61,13 @@ interface AdjustFormProps {
 function AdjustForm({ denom, current, campaignId, characterId, onClose }: AdjustFormProps) {
   const queryClient = useQueryClient();
   const [amount, setAmount] = useState(1);
+  const [amountStr, setAmountStr] = useState('1');
   const [mode, setMode] = useState<'receive' | 'spend'>('receive');
   const [note, setNote] = useState('');
   const [validationError, setValidationError] = useState('');
 
   const updateMutation = useMutation({
-    mutationFn: (data: Partial<PersonalCurrency>) =>
+    mutationFn: (data: Partial<PersonalCurrency> & { note?: string }) =>
       characters.updateCurrency(campaignId, characterId, data),
     onSuccess: () => {
       void queryClient.invalidateQueries({
@@ -91,7 +92,7 @@ function AdjustForm({ denom, current, campaignId, characterId, onClose }: Adjust
       return;
     }
     setValidationError('');
-    updateMutation.mutate({ [denom]: next });
+    updateMutation.mutate({ [denom]: next, ...(note.trim() ? { note: note.trim() } : {}) });
   }
 
   return (
@@ -129,15 +130,25 @@ function AdjustForm({ denom, current, campaignId, characterId, onClose }: Adjust
           variant="outline"
           size="sm"
           className="h-8 w-8 p-0 shrink-0"
-          onClick={() => setAmount((a) => Math.max(1, a - 1))}
+          onClick={() => { const n = Math.max(1, amount - 1); setAmount(n); setAmountStr(String(n)); }}
         >
           −
         </Button>
         <Input
           type="number"
           min={1}
-          value={amount}
-          onChange={(e) => setAmount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+          value={amountStr}
+          onChange={(e) => {
+            setAmountStr(e.target.value);
+            const n = parseInt(e.target.value, 10);
+            if (!isNaN(n) && n >= 1) setAmount(n);
+          }}
+          onBlur={() => {
+            const n = parseInt(amountStr, 10);
+            const clamped = isNaN(n) || n < 1 ? 1 : n;
+            setAmount(clamped);
+            setAmountStr(String(clamped));
+          }}
           className="text-center h-8"
         />
         <Button
@@ -145,7 +156,7 @@ function AdjustForm({ denom, current, campaignId, characterId, onClose }: Adjust
           variant="outline"
           size="sm"
           className="h-8 w-8 p-0 shrink-0"
-          onClick={() => setAmount((a) => a + 1)}
+          onClick={() => { const n = amount + 1; setAmount(n); setAmountStr(String(n)); }}
         >
           +
         </Button>
@@ -189,6 +200,7 @@ function ConvertForm({ currency, campaignId, characterId, onClose }: ConvertForm
   const [from, setFrom] = useState<Denom>('gp');
   const [to, setTo] = useState<Denom>('sp');
   const [amount, setAmount] = useState(1);
+  const [amountStr, setAmountStr] = useState('1');
   const [error, setError] = useState('');
 
   const updateMutation = useMutation({
@@ -251,8 +263,18 @@ function ConvertForm({ currency, campaignId, characterId, onClose }: ConvertForm
           <Input
             type="number"
             min={1}
-            value={amount}
-            onChange={(e) => setAmount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+            value={amountStr}
+            onChange={(e) => {
+              setAmountStr(e.target.value);
+              const n = parseInt(e.target.value, 10);
+              if (!isNaN(n) && n >= 1) setAmount(n);
+            }}
+            onBlur={() => {
+              const n = parseInt(amountStr, 10);
+              const clamped = isNaN(n) || n < 1 ? 1 : n;
+              setAmount(clamped);
+              setAmountStr(String(clamped));
+            }}
             className="h-8 text-sm text-center"
           />
         </div>

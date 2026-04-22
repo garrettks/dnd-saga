@@ -34,6 +34,8 @@ export const queryKeys = {
       ['characters', campaignId, characterId, 'currency'] as const,
     currencyHistory: (campaignId: string, characterId: string) =>
       ['characters', campaignId, characterId, 'currency', 'history'] as const,
+    conditions: (campaignId: string, characterId: string) =>
+      ['characters', campaignId, characterId, 'conditions'] as const,
   },
 
   sessions: {

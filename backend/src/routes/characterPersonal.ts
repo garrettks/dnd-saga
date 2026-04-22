@@ -11,6 +11,7 @@ import { assertRole } from './campaigns';
 import { publish } from '../events';
 import { reindexCharacter } from './characters';
 import { emitTimelineEvent } from '../services/timeline';
+import { applyAction, WorldActionSchema } from '../services/worldActions';
 
 const router = Router({ mergeParams: true });
 
@@ -266,7 +267,10 @@ const CurrencySchema = z.object({
   ep: z.number().int().min(0).optional(),
   gp: z.number().int().min(0).optional(),
   pp: z.number().int().min(0).optional(),
+  note: z.string().max(500).optional(),
 });
+
+const DENOM_LABELS: Record<string, string> = { cp: 'Copper', sp: 'Silver', ep: 'Electrum', gp: 'Gold', pp: 'Platinum' };
 
 // PATCH /v1/campaigns/:campaignId/characters/:characterId/currency
 router.patch('/currency', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -274,7 +278,8 @@ router.patch('/currency', requireAuth, async (req: AuthRequest, res: Response) =
   await assertOwnsCharacter(req.user!.userId, campaignId, characterId);
 
   const body = CurrencySchema.parse(req.body);
-  if (!Object.keys(body).length) throw new AppError(400, 'No fields to update');
+  const { note, ...denomUpdates } = body;
+  if (!Object.keys(denomUpdates).length) throw new AppError(400, 'No fields to update');
 
   const { rows: [ch] } = await query(
     `SELECT currency FROM characters WHERE id = $1 AND campaign_id = $2`,
@@ -284,11 +289,11 @@ router.patch('/currency', requireAuth, async (req: AuthRequest, res: Response) =
 
   const current = ch.currency ?? { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
   const updated = {
-    cp: body.cp ?? current.cp ?? 0,
-    sp: body.sp ?? current.sp ?? 0,
-    ep: body.ep ?? current.ep ?? 0,
-    gp: body.gp ?? current.gp ?? 0,
-    pp: body.pp ?? current.pp ?? 0,
+    cp: denomUpdates.cp ?? current.cp ?? 0,
+    sp: denomUpdates.sp ?? current.sp ?? 0,
+    ep: denomUpdates.ep ?? current.ep ?? 0,
+    gp: denomUpdates.gp ?? current.gp ?? 0,
+    pp: denomUpdates.pp ?? current.pp ?? 0,
   };
 
   await query(
@@ -296,6 +301,25 @@ router.patch('/currency', requireAuth, async (req: AuthRequest, res: Response) =
      WHERE id = $2 AND campaign_id = $3`,
     [JSON.stringify(updated), characterId, campaignId]
   );
+
+  // Emit one timeline event per denomination that changed so history is queryable.
+  const denoms = ['cp', 'sp', 'ep', 'gp', 'pp'] as const;
+  for (const d of denoms) {
+    const delta = updated[d] - (current[d] ?? 0);
+    if (delta === 0) continue;
+    const label = DENOM_LABELS[d];
+    const sign = delta > 0 ? '+' : '';
+    await emitTimelineEvent({
+      campaignId,
+      category: 'adventuring',
+      eventType: 'currency_awarded',
+      actor: { userId: req.user!.userId, characterId },
+      originatedVia: 'player_action',
+      summary: `${sign}${delta} ${label}${note ? ` — ${note}` : ''}`,
+      data: { denomination: d, amount: delta, note: note ?? null },
+      refs: [{ entityType: 'character', entityId: characterId }],
+    });
+  }
 
   await publish(campaignId, 'character.resources_updated', { campaignId, characterId });
   await reindexCharacter(campaignId, characterId);
@@ -313,11 +337,10 @@ router.get('/currency/history', requireAuth, async (req: AuthRequest, res: Respo
   await assertOwnsCharacter(req.user!.userId, campaignId, characterId);
 
   const { rows } = await query(
-    `SELECT te.id AS "eventId",
-            te.event_type AS "eventType",
-            te.event_data AS "eventData",
-            te.summary,
-            te.occurred_at AS "createdAt"
+    `SELECT te.event_data->>'denomination' AS denomination,
+            (te.event_data->>'amount')::int  AS amount,
+            te.event_data->>'note'           AS note,
+            te.occurred_at                   AS "createdAt"
        FROM campaign_timeline_events te
        LEFT JOIN timeline_event_refs r
          ON r.event_id = te.id AND r.entity_type = 'character'
@@ -329,6 +352,32 @@ router.get('/currency/history', requireAuth, async (req: AuthRequest, res: Respo
     [campaignId, characterId]
   );
   res.json(rows);
+});
+
+// POST /v1/campaigns/:campaignId/characters/:characterId/items/:itemId/use
+router.post('/items/:itemId/use', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, itemId } = req.params;
+  await assertOwnsCharacter(req.user!.userId, campaignId, characterId);
+
+  const action = WorldActionSchema.parse({
+    kind: 'item_used',
+    payload: { characterId, itemId },
+  });
+
+  const { rows: [camp] } = await query<{ sid: string | null }>(
+    `SELECT active_session_id AS sid FROM campaigns WHERE id = $1`,
+    [campaignId]
+  );
+
+  const out = await applyAction(action, {
+    campaignId,
+    sessionId: camp?.sid ?? null,
+    actorUserId: req.user!.userId,
+    originatedVia: 'player_action',
+  });
+
+  await reindexCharacter(campaignId, characterId);
+  res.json({ eventId: out.event.eventId, summary: out.event.summary });
 });
 
 // ---------------------------------------------------------------------------

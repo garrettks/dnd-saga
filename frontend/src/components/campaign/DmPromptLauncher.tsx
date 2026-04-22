@@ -30,7 +30,9 @@ export function DmPromptLauncher({ campaignId, members }: Props) {
   const players = members.filter((m) => m.role === 'player');
   const [selected, setSelected] = useState<string[]>(() => players.map((p) => p.userId));
   const [label, setLabel] = useState('Perception');
-  const [dice, setDice] = useState('1d20');
+  const [diceCount, setDiceCount] = useState(1);
+  const [diceSides, setDiceSides] = useState(20);
+  const dice = `${diceCount}d${diceSides}`;
   const [type, setType] = useState<'check' | 'save' | 'custom'>('check');
 
   const mutation = useMutation({
@@ -51,7 +53,8 @@ export function DmPromptLauncher({ campaignId, members }: Props) {
 
   function applyQuick(q: (typeof QUICK_CHECKS)[number]) {
     setLabel(q.label);
-    setDice(q.dice);
+    setDiceCount(1);
+    setDiceSides(20);
     setType(q.type);
   }
 
@@ -73,11 +76,23 @@ export function DmPromptLauncher({ campaignId, members }: Props) {
           />
           <div className="flex items-center gap-2">
             <Input
-              value={dice}
-              onChange={(e) => setDice(e.target.value)}
-              placeholder="1d20"
-              className="h-7 text-xs w-24"
+              type="number"
+              min={1}
+              max={20}
+              value={diceCount}
+              onChange={(e) => setDiceCount(Math.max(1, parseInt(e.target.value, 10) || 1))}
+              className="h-8 text-sm font-semibold w-14 text-center"
             />
+            <span className="text-xs text-muted-foreground">×</span>
+            <select
+              value={diceSides}
+              onChange={(e) => setDiceSides(parseInt(e.target.value, 10))}
+              className="h-7 rounded-md border border-input bg-background px-2 text-xs"
+            >
+              {[4, 6, 8, 10, 12, 20, 100].map((s) => (
+                <option key={s} value={s}>d{s}</option>
+              ))}
+            </select>
             <select
               value={type}
               onChange={(e) => setType(e.target.value as typeof type)}

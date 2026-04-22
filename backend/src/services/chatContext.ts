@@ -1,4 +1,4 @@
-// Shared helpers for conversational AI endpoints (advisor + DM scribe query).
+// Shared helpers for conversational AI endpoints (advisor + DM AI ask).
 //
 // These utilities centralize three concerns:
 //

@@ -8,8 +8,8 @@ import {
   Users,
   Sparkles,
   Backpack,
-  Map,
   ScrollText,
+  CalendarDays,
   BarChart2,
   Settings,
 } from 'lucide-react';
@@ -49,7 +49,7 @@ function getPlayerTabs(campaignId: string, showSpells: boolean): Tab[] {
   }
   tabs.push(
     { icon: Backpack, label: 'Inventory', path: `/campaigns/${campaignId}/inventory` },
-    { icon: Map, label: 'Timeline', path: `/campaigns/${campaignId}/timeline` },
+    { icon: ScrollText, label: 'Lore', path: `/campaigns/${campaignId}/timeline` },
     { icon: Settings, label: 'Settings', path: `/campaigns/${campaignId}/settings` },
   );
   return tabs;
@@ -58,9 +58,9 @@ function getPlayerTabs(campaignId: string, showSpells: boolean): Tab[] {
 function getDmTabs(campaignId: string): Tab[] {
   return [
     { icon: Users, label: 'Party', path: `/campaigns/${campaignId}/party` },
-    { icon: ScrollText, label: 'Sessions', path: `/campaigns/${campaignId}/sessions` },
+    { icon: CalendarDays, label: 'Sessions', path: `/campaigns/${campaignId}/sessions` },
     { icon: BarChart2, label: 'Stats', path: `/campaigns/${campaignId}/stats` },
-    { icon: Map, label: 'Timeline', path: `/campaigns/${campaignId}/timeline` },
+    { icon: ScrollText, label: 'Lore', path: `/campaigns/${campaignId}/timeline` },
     { icon: Settings, label: 'Settings', path: `/campaigns/${campaignId}/settings` },
   ];
 }

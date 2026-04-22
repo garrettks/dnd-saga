@@ -43,6 +43,12 @@ export interface EncounterCombatant {
     hasUsableItems: boolean;
     hasAttacks: boolean;
   };
+  activeFeatures?: Array<{
+    featureSlug: string;
+    featureName: string;
+    expiresAtRound: number | null;
+    metadata: Record<string, unknown>;
+  }>;
 }
 
 interface CombatantCardProps {
@@ -154,6 +160,23 @@ export function CombatantCard({
       {/* Conditions */}
       {combatant.conditions.length > 0 && (
         <ConditionIcons conditions={combatant.conditions} />
+      )}
+
+      {/* Active class features (Rage, Hunter's Mark, etc.) */}
+      {combatant.activeFeatures && combatant.activeFeatures.length > 0 && (
+        <div className="flex flex-wrap gap-1">
+          {combatant.activeFeatures.map((af) => (
+            <span
+              key={af.featureSlug}
+              className="inline-flex items-center gap-1 rounded-full border border-amber-700 bg-amber-950 px-2 py-0.5 text-[10px] uppercase tracking-wide text-amber-300"
+            >
+              ⚡ {af.featureName}
+              {af.expiresAtRound != null && (
+                <span className="text-amber-500">r{af.expiresAtRound}</span>
+              )}
+            </span>
+          ))}
+        </div>
       )}
 
       {isEnemy && combatant.playerProfile && (

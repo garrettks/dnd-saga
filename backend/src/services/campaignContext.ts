@@ -1,17 +1,15 @@
 // Shared campaign-context assembly for conversational AI endpoints.
 //
 // Used by:
-//   - POST /v1/campaigns/:campaignId/dm-scribe/query   (DM, includeDm: true)
+//   - POST /v1/campaigns/:campaignId/dm-ai/ask   (DM, includeDm: true)
 //   - POST /v1/campaigns/:campaignId/characters/:characterId/advisor
 //       (player, includeDm: false, viewerCharacterId set)
 //
 // DM-only data (dm_notes, dm_only timeline events) is gated behind
 // `includeDm`. Player contexts never see it.
 //
-// Phase 1 note: `scribe_entries`, `session_events`, `dm_scribe_entries`,
-// and `dm_timeline_events` were replaced by the unified
-// `campaign_timeline_events` table. The narrative slabs below now read
-// from the timeline (visibility-filtered).
+// Phase 1 note: legacy narrative tables were dropped in migration 021 and
+// replaced by `campaign_timeline_events` (visibility-filtered below).
 //
 // Budgeting strategy:
 //   - When a question is supplied we lean on vector retrieval for
@@ -45,6 +43,8 @@ export interface CampaignContextOptions {
   // sections are skipped. Defaults to ~5000 which leaves room for system
   // instructions + chat history + response on an 8k-window model.
   tokenBudget?: number;
+  // Max chars per inline retrieval chunk. Lower = smaller prompt. Default 350.
+  inlineChunkChars?: number;
 }
 
 export interface CampaignContextResult {
@@ -148,6 +148,7 @@ interface InteractionSceneRow {
 }
 
 interface DispositionRow {
+  npcId: string;
   npcName: string;
   characterName: string | null;
   disposition: string;
@@ -249,7 +250,7 @@ const FIELD_CAPS = {
   dmNotes: 300,
   questDescription: 300,
   sessionSummary: 400,
-  scribeEntry: 500,
+  timelineSummary: 500,
   eventData: 300,
 } as const;
 
@@ -293,15 +294,50 @@ class SectionBuffer {
   }
 }
 
+/** DM-only compact id ↔ name lines for structured LLM actions (UUIDs must match payloads). */
+function buildDmEntityIdSection(
+  characters: CharacterRow[],
+  npcs: { id: string; name: string }[],
+  locations: { id: string; name: string }[],
+  factions: { id: string; name: string }[],
+  quests: { id: string; name: string }[]
+): string[] {
+  const lines: string[] = [
+    '',
+    'ENTITY UUIDS (for <action> JSON and log_event.refs — copy exactly; never invent):',
+  ];
+  const pushBlock = (title: string, rows: { id: string; name: string }[], max: number) => {
+    const sorted = [...rows].sort((a, b) => a.name.localeCompare(b.name));
+    lines.push('', `${title} (${sorted.length}${sorted.length >= max ? '+' : ''}):`);
+    const slice = sorted.slice(0, max);
+    for (const r of slice) {
+      lines.push(`  ${r.id}  ${r.name}`);
+    }
+    if (sorted.length > max) {
+      lines.push(`  … and ${sorted.length - max} more not shown`);
+    }
+  };
+
+  const partyChars = characters
+    .map((c) => ({ id: c.id, name: c.name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  pushBlock('Characters (party)', partyChars, 40);
+  pushBlock('NPCs', npcs, 120);
+  pushBlock('Locations', locations, 100);
+  pushBlock('Factions', factions, 60);
+  pushBlock('Quests', quests, 40);
+  lines.push('');
+  return lines;
+}
+
 export async function buildCampaignContext(
   campaignId: string,
   opts: CampaignContextOptions
 ): Promise<CampaignContextResult> {
   // When a question is supplied, vector retrieval carries the narrative
   // detail. In that mode the structured slabs only exist to provide roster
-  // and state grounding, so we drop the redundant narrative tables (scribe
-  // entries, session events, DM notes) entirely — the vector chunks already
-  // cover them — and further trim roster tables.
+  // and state grounding, so we drop redundant long narrative slabs — the vector
+  // chunks already cover them — and further trim roster tables.
   const hasRetrieval = Boolean(
     (opts.question && opts.question.trim()) || opts.questionVector
   );
@@ -346,6 +382,7 @@ export async function buildCampaignContext(
     interactionScenesRes,
     dispositionsRes,
     characterConditionsRes,
+    activeFeaturesRes,
     publicTimelineRes,
   ] = await Promise.all([
     query<CampaignRow>(
@@ -453,7 +490,8 @@ export async function buildCampaignContext(
       [campaignId]
     ),
     query<DispositionRow>(
-      `SELECT n.name AS "npcName",
+      `SELECT n.id AS "npcId",
+              n.name AS "npcName",
               ch.name AS "characterName",
               d.disposition
          FROM npc_dispositions d
@@ -475,6 +513,18 @@ export async function buildCampaignContext(
         WHERE c.campaign_id = $1
         ORDER BY cc.applied_at DESC
         LIMIT 60`,
+      [campaignId]
+    ),
+    query<{ characterName: string; featureName: string; expiresAtRound: number | null }>(
+      `SELECT ch.name AS "characterName",
+              caf.feature_name AS "featureName",
+              caf.expires_at_round AS "expiresAtRound"
+         FROM combatant_active_features caf
+         JOIN encounter_combatants ec ON ec.id = caf.combatant_id
+         JOIN characters ch ON ch.id = ec.character_id
+         JOIN encounters e ON e.id = caf.encounter_id
+        WHERE e.campaign_id = $1 AND caf.is_active = TRUE AND e.status = 'active'
+        ORDER BY ch.name ASC`,
       [campaignId]
     ),
     limits.timelinePublic > 0
@@ -502,44 +552,75 @@ export async function buildCampaignContext(
     return { text: fallback, estimatedTokens: estimateTokens(fallback), sectionsOmitted: [] };
   }
 
-  // Vector retrieval — runs only when the caller has a question.
-  // Failures are non-fatal: we log and fall back to structured context only.
-  // We bumped the default limit from 5→8: the inline trim to 900 chars
-  // means 8 hits is still only ~1.8k tokens, and recall matters more
-  // than precision at this stage of the pipeline.
-  let relevantChunks: Awaited<ReturnType<typeof searchCampaignEmbeddings>> = [];
-  if (hasRetrieval) {
-    try {
-      relevantChunks = await searchCampaignEmbeddings({
-        campaignId,
-        question: opts.question ?? '',
-        includeDm: opts.includeDm,
-        limit: opts.searchLimit ?? 8,
-        queryVector: opts.questionVector,
-      });
-    } catch (err) {
-      console.error('campaign embedding search failed; falling back to structured context only', err);
-    }
-  }
+  // Run DM entity ID queries, DM timeline, and vector search in parallel with
+  // each other (the main 14-query batch above already completed).
+  const [dmIdResults, dmTimelineRes, relevantChunks] = await Promise.all([
+    opts.includeDm
+      ? Promise.all([
+          query<{ id: string; name: string }>(
+            `SELECT id, name FROM npcs WHERE campaign_id = $1 ORDER BY name ASC LIMIT 120`,
+            [campaignId]
+          ),
+          query<{ id: string; name: string }>(
+            `SELECT id, name FROM locations WHERE campaign_id = $1 ORDER BY name ASC LIMIT 100`,
+            [campaignId]
+          ),
+          query<{ id: string; name: string }>(
+            `SELECT id, name FROM factions WHERE campaign_id = $1 ORDER BY name ASC LIMIT 60`,
+            [campaignId]
+          ),
+          query<{ id: string; title: string }>(
+            `SELECT id, title FROM quests WHERE campaign_id = $1 ORDER BY updated_at DESC LIMIT 40`,
+            [campaignId]
+          ),
+        ])
+      : Promise.resolve(null),
 
-  const dmTimeline: TimelineRow[] = [];
-  if (opts.includeDm && limits.timelineDm > 0) {
-    const dmRes = await query<TimelineRow>(
-      `SELECT te.category,
-              te.event_type AS "eventType",
-              te.summary,
-              te.occurred_at AS "occurredAt",
-              te.visibility,
-              s.name AS "sessionName"
-       FROM campaign_timeline_events te
-       LEFT JOIN sessions s ON s.id = te.session_id
-       WHERE te.campaign_id = $1
-         AND te.visibility = 'dm_only'
-       ORDER BY te.occurred_at DESC
-       LIMIT ${limits.timelineDm}`,
-      [campaignId]
+    opts.includeDm && limits.timelineDm > 0
+      ? query<TimelineRow>(
+          `SELECT te.category,
+                  te.event_type AS "eventType",
+                  te.summary,
+                  te.occurred_at AS "occurredAt",
+                  te.visibility,
+                  s.name AS "sessionName"
+           FROM campaign_timeline_events te
+           LEFT JOIN sessions s ON s.id = te.session_id
+           WHERE te.campaign_id = $1
+             AND te.visibility = 'dm_only'
+           ORDER BY te.occurred_at DESC
+           LIMIT ${limits.timelineDm}`,
+          [campaignId]
+        )
+      : Promise.resolve(null),
+
+    // Vector retrieval — failures are non-fatal; fall back to structured context.
+    hasRetrieval
+      ? searchCampaignEmbeddings({
+          campaignId,
+          question: opts.question ?? '',
+          includeDm: opts.includeDm,
+          limit: opts.searchLimit ?? 8,
+          queryVector: opts.questionVector,
+        }).catch((err) => {
+          console.error('campaign embedding search failed; falling back to structured context only', err);
+          return [] as Awaited<ReturnType<typeof searchCampaignEmbeddings>>;
+        })
+      : Promise.resolve([] as Awaited<ReturnType<typeof searchCampaignEmbeddings>>),
+  ]);
+
+  const dmTimeline: TimelineRow[] = dmTimelineRes?.rows ?? [];
+
+  let dmEntityIdLines: string[] | null = null;
+  if (dmIdResults) {
+    const [npcIdRows, locIdRows, facIdRows, questIdRows] = dmIdResults;
+    dmEntityIdLines = buildDmEntityIdSection(
+      charactersRes.rows,
+      npcIdRows.rows,
+      locIdRows.rows,
+      facIdRows.rows,
+      questIdRows.rows.map((q) => ({ id: q.id, name: q.title }))
     );
-    dmTimeline.push(...dmRes.rows);
   }
 
   // ---- Build text blocks ---------------------------------------------------
@@ -559,10 +640,9 @@ export async function buildCampaignContext(
 
   // Vector-retrieval hits. Highest signal per token when present.
   if (relevantChunks.length > 0) {
-    // Stored chunks can be up to MAX_CONTENT_CHARS (1600). That's
-    // generous for recall but expensive for prompt-eval — inline we only
-    // need the gist. 900 chars per hit is a decent balance.
-    const INLINE_CHUNK_CHARS = 900;
+    // Stored chunks can be up to MAX_CONTENT_CHARS (1600). Trim aggressively
+    // for prompt-eval cost — 350 chars is enough for the model to match entity IDs.
+    const INLINE_CHUNK_CHARS = opts.inlineChunkChars ?? 350;
     const retrievalLines: string[] = ['', 'Most relevant records for this question (semantic search):'];
     for (const hit of relevantChunks) {
       const content = hit.content.length > INLINE_CHUNK_CHARS
@@ -590,6 +670,10 @@ export async function buildCampaignContext(
   }
   // Forced: the model needs the roster to reason about "who's in the party".
   buf.push('party', partyLines, { force: true });
+
+  if (dmEntityIdLines) {
+    buf.push('entity-ids', dmEntityIdLines, { force: true });
+  }
 
   // Current location callout — short and essential for "where are we?"
   // questions. Forced through.
@@ -720,16 +804,18 @@ export async function buildCampaignContext(
   }
   buf.push('interaction-scenes', sceneLines);
 
-  const dispositionLines: string[] = ['', 'NPC dispositions:'];
+  const dispositionLines: string[] = ['', 'NPC dispositions (current attitudes):'];
   if (dispositionsRes.rows.length === 0) {
-    dispositionLines.push('- (none)');
+    dispositionLines.push('- (none recorded)');
   } else {
     for (const d of dispositionsRes.rows) {
       const audience = d.characterName ? `toward ${d.characterName}` : 'toward party';
-      dispositionLines.push(`- ${d.npcName}: ${d.disposition} (${audience})`);
+      dispositionLines.push(
+        `- ${d.npcName} (ENTITY UUID: ${d.npcId}): ${d.disposition} (${audience})`
+      );
     }
   }
-  buf.push('npc-dispositions', dispositionLines);
+  buf.push('npc-dispositions', dispositionLines, { force: true });
 
   const conditionLines: string[] = ['', 'Character conditions:'];
   if (characterConditionsRes.rows.length === 0) {
@@ -744,7 +830,16 @@ export async function buildCampaignContext(
   }
   buf.push('character-conditions', conditionLines);
 
-  // Public timeline (replaces the legacy scribe + session_events slabs).
+  if (activeFeaturesRes.rows.length > 0) {
+    const activeFeatLines: string[] = ['', 'Active features in combat:'];
+    for (const af of activeFeaturesRes.rows) {
+      const expiry = af.expiresAtRound != null ? ` (ends round ${af.expiresAtRound})` : '';
+      activeFeatLines.push(`- ${af.characterName} — ${af.featureName}${expiry}`);
+    }
+    buf.push('active-combat-features', activeFeatLines);
+  }
+
+  // Public timeline (replaces legacy session_events).
   // Skipped entirely when vector retrieval is active — semantic hits already
   // surface the relevant entries.
   if (limits.timelinePublic > 0) {
@@ -755,14 +850,14 @@ export async function buildCampaignContext(
       for (const e of publicTimelineRes.rows) {
         const when = new Date(e.occurredAt).toISOString().slice(0, 16).replace('T', ' ');
         const sess = e.sessionName ? ` [${e.sessionName}]` : '';
-        const summary = clampText(e.summary, FIELD_CAPS.scribeEntry) ?? '';
+        const summary = clampText(e.summary, FIELD_CAPS.timelineSummary) ?? '';
         timelineLines.push(`- ${when}${sess} ${e.category}/${e.eventType}: ${summary}`);
       }
     }
     buf.push('timeline-public', timelineLines);
   }
 
-  // DM-only timeline events (replaces the legacy dm_scribe / dm_timeline
+  // DM-only timeline events (replaces legacy DM narrative tables).
   // slabs). Lowest priority — vector retrieval already surfaces relevant
   // entries when a question is supplied.
   if (opts.includeDm && limits.timelineDm > 0) {
@@ -772,7 +867,7 @@ export async function buildCampaignContext(
     } else {
       for (const e of dmTimeline) {
         const when = new Date(e.occurredAt).toISOString().slice(0, 16).replace('T', ' ');
-        const summary = clampText(e.summary, FIELD_CAPS.scribeEntry) ?? '';
+        const summary = clampText(e.summary, FIELD_CAPS.timelineSummary) ?? '';
         dmLines.push(`- ${when} ${e.category}/${e.eventType}: ${summary}`);
       }
     }

@@ -20,7 +20,7 @@ router.post('/encounters/:encounterId/events', requireAuth, async (req: AuthRequ
     targetCombatantId: z.string().uuid().optional(),
     value: z.number().int().min(0),
     damageType: z.string().optional(),
-    source: z.enum(['manual', 'scribe']),
+    source: z.enum(['manual', 'import']),
   }).parse(req.body);
 
   await query(
@@ -44,17 +44,29 @@ router.get('/encounters/:encounterId/stats', requireAuth, async (req: AuthReques
     [encounterId]
   );
 
-  if (role !== 'dm') {
-    if (!stats?.isShared) throw new AppError(403, 'Stats not shared');
-    // Redact enemy entries
-    const safe = {
-      ...stats,
-      perCombatant: ((stats.perCombatant as unknown[]) ?? []).filter((c: unknown) => (c as Record<string, unknown>).type !== 'enemy'),
+  function shapeStats(perCombatant: unknown[], totalsRaw: unknown) {
+    const t = (totalsRaw as Record<string, number>) ?? {};
+    return {
+      totalDamageDealt:  t.totalDamageDealt  ?? 0,
+      totalDamageTaken:  t.totalDamageTaken  ?? 0,
+      totalHealingDone:  t.totalHealingDone  ?? 0,
+      totalKills:        t.totalKills        ?? 0,
+      characters: perCombatant,
     };
-    return res.json(safe);
   }
 
-  res.json(stats ?? { encounterId, perCombatant: [], totals: {}, isShared: false });
+  if (!stats) {
+    return res.json(shapeStats([], {}));
+  }
+
+  if (role !== 'dm') {
+    if (!stats.isShared) throw new AppError(403, 'Stats not shared');
+    const safePerCombatant = ((stats.perCombatant as unknown[]) ?? [])
+      .filter((c: unknown) => (c as Record<string, unknown>).type !== 'enemy');
+    return res.json(shapeStats(safePerCombatant, stats.totals));
+  }
+
+  res.json(shapeStats((stats.perCombatant as unknown[]) ?? [], stats.totals));
 });
 
 // PATCH /v1/campaigns/:campaignId/encounters/:encounterId/stats/share

@@ -1,9 +1,9 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { SlidersHorizontal, Star } from 'lucide-react';
-import { characters, dmAdjust } from '@/lib/api';
+import { SlidersHorizontal, Star, Search } from 'lucide-react';
+import { characters, dmAdjust, rules } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Button } from '@/components/ui/button';
 import {
@@ -15,8 +15,9 @@ import {
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
+import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
-import type { Character } from '@/lib/api';
+import type { Character, ItemSearchResult } from '@/lib/api';
 
 interface Props {
   campaignId: string;
@@ -43,6 +44,18 @@ export function DmAdjustPanel({ campaignId, className }: Props) {
   const [conditionName, setConditionName] = useState('');
   const [itemName, setItemName] = useState('');
   const [itemQty, setItemQty] = useState('1');
+  const [itemSearchInput, setItemSearchInput] = useState('');
+  const [itemSelected, setItemSelected] = useState(false);
+  const [debouncedItemSearch, setDebouncedItemSearch] = useState('');
+
+  useEffect(() => {
+    if (itemSelected || itemSearchInput.trim().length < 2) {
+      setDebouncedItemSearch('');
+      return;
+    }
+    const handle = setTimeout(() => setDebouncedItemSearch(itemSearchInput.trim()), 250);
+    return () => clearTimeout(handle);
+  }, [itemSearchInput, itemSelected]);
   const [cp, setCp] = useState('0');
   const [sp, setSp] = useState('0');
   const [ep, setEp] = useState('0');
@@ -52,6 +65,14 @@ export function DmAdjustPanel({ campaignId, className }: Props) {
   const { data: roster = [] } = useQuery({
     queryKey: queryKeys.characters.list(campaignId),
     queryFn: () => characters.list(campaignId),
+  });
+
+  const { data: itemSearchResults = [], isFetching: itemSearchFetching } = useQuery({
+    queryKey: ['rules', 'items', 'search', debouncedItemSearch],
+    queryFn: () => rules.itemsSearch(debouncedItemSearch, 8),
+    enabled: action === 'item' && debouncedItemSearch.length >= 2,
+    staleTime: 60_000,
+    select: (d) => d.results,
   });
 
   const { data: conditions = [] } = useQuery({
@@ -151,6 +172,8 @@ export function DmAdjustPanel({ campaignId, className }: Props) {
     setConditionName('');
     setItemName('');
     setItemQty('1');
+    setItemSearchInput('');
+    setItemSelected(false);
     setCp('0');
     setSp('0');
     setEp('0');
@@ -325,7 +348,49 @@ export function DmAdjustPanel({ campaignId, className }: Props) {
 
           {action === 'item' && (
             <div className="space-y-2">
-              <Input value={itemName} onChange={(e) => setItemName(e.target.value)} placeholder="Item name" />
+              <div className="space-y-1">
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none" />
+                  <Input
+                    value={itemSearchInput}
+                    onChange={(e) => {
+                      setItemSearchInput(e.target.value);
+                      setItemName(e.target.value);
+                      setItemSelected(false);
+                    }}
+                    placeholder="Search SRD items or type a custom name…"
+                    className="pl-9"
+                    autoFocus
+                  />
+                </div>
+                {itemSearchFetching && debouncedItemSearch.length >= 2 && (
+                  <div className="space-y-1 pt-1">
+                    {[0, 1, 2].map((n) => <Skeleton key={n} className="h-9 w-full" />)}
+                  </div>
+                )}
+                {!itemSearchFetching && itemSearchResults.length > 0 && !itemSelected && (
+                  <div className="rounded-md border border-border overflow-hidden divide-y divide-border/60 max-h-48 overflow-y-auto">
+                    {itemSearchResults.map((r: ItemSearchResult) => (
+                      <button
+                        key={`${r.source}:${r.slug}`}
+                        type="button"
+                        className="w-full text-left px-3 py-2 text-sm hover:bg-accent/60 transition-colors"
+                        onClick={() => {
+                          setItemName(r.name);
+                          setItemSearchInput(r.name);
+                          setItemSelected(true);
+                          if (!reason && r.description) setReason(r.description.slice(0, 120));
+                        }}
+                      >
+                        <span className="font-medium">{r.name}</span>
+                        {r.category && (
+                          <span className="ml-2 text-[11px] text-muted-foreground">{r.category}</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <Input value={itemQty} onChange={(e) => setItemQty(e.target.value)} inputMode="numeric" placeholder="Qty" />
               <Input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Description (optional)" />
             </div>

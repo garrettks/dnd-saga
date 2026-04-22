@@ -115,6 +115,19 @@ function MarkdownMessageImpl({
   streaming = false,
   className,
 }: MarkdownMessageProps) {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    if (streaming) {
+      return (
+        <div className={['text-sm text-muted-foreground', className ?? ''].join(' ')}>
+          <span className="inline-block w-1.5 h-3.5 bg-muted-foreground/60 animate-pulse rounded-sm align-middle mr-2" />
+          Drafting narration…
+        </div>
+      );
+    }
+    return null;
+  }
+
   return (
     <div
       className={[
@@ -123,7 +136,7 @@ function MarkdownMessageImpl({
       ].join(' ')}
     >
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
-        {content}
+        {trimmed}
       </ReactMarkdown>
       {streaming && (
         <span

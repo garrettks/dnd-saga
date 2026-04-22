@@ -8,11 +8,12 @@ import {
   scheduleDeleteEmbedding,
   scheduleDeleteEmbeddingsByPrefix,
 } from './campaignEmbeddings';
+import { query } from '../db/client';
 import { normalizeTraitDisplayName } from './traitNames';
 
 // ---- timeline events (structured narrative log) ----------------------------
 //
-// Replaces the legacy `scribe_entry` / `dm_scribe_entry` indexers. One row
+// Indexes timeline rows for RAG. One row
 // per `campaign_timeline_events` insert; the embedding visibility tracks the
 // row's `visibility` so DM-only events stay out of player-facing RAG hits.
 
@@ -60,6 +61,8 @@ export function indexNpc(params: {
   dmNotes?: string | null;
   factionName?: string | null;
   locationName?: string | null;
+  /** Party-wide + per-PC attitudes; included so Ask-mode RAG finds disposition answers. */
+  dispositionSummary?: string | null;
 }): void {
   const publicParts = [
     `NPC: ${params.name}`,
@@ -68,6 +71,9 @@ export function indexNpc(params: {
     params.locationName ? `Location: ${params.locationName}` : null,
     params.description ? `Description: ${params.description}` : null,
     params.notes ? `Notes: ${params.notes}` : null,
+    params.dispositionSummary?.trim()
+      ? `Dispositions / attitudes: ${params.dispositionSummary.trim()}`
+      : null,
   ].filter(Boolean);
 
   scheduleUpsertEmbedding({
@@ -80,17 +86,91 @@ export function indexNpc(params: {
   });
 
   if (params.dmNotes && params.dmNotes.trim()) {
+    const dmParts = [
+      `NPC: ${params.name}`,
+      params.dispositionSummary?.trim()
+        ? `Dispositions / attitudes: ${params.dispositionSummary.trim()}`
+        : null,
+      `DM notes: ${params.dmNotes}`,
+    ].filter(Boolean);
     scheduleUpsertEmbedding({
       campaignId: params.campaignId,
       sourceType: 'npc_dm',
       sourceId: params.npcId,
       visibility: 'dm',
       label: `NPC (DM notes): ${params.name}`,
-      content: `NPC: ${params.name}\nDM notes: ${params.dmNotes}`,
+      content: dmParts.join('\n'),
     });
   } else {
     scheduleDeleteEmbedding('npc_dm', params.npcId);
   }
+}
+
+/** Reload NPC row + disposition rows from DB and refresh embeddings (async-safe). */
+export async function reindexNpcFromDatabase(
+  campaignId: string,
+  npcId: string
+): Promise<void> {
+  const { rows: [npc] } = await query<{
+    name: string;
+    description: string | null;
+    status: string | null;
+    notes: string | null;
+    dmNotes: string | null;
+    factionName: string | null;
+    locationName: string | null;
+  }>(
+    `SELECT n.name, n.description, n.status, n.notes,
+            n.dm_notes AS "dmNotes",
+            f.name AS "factionName",
+            l.name AS "locationName"
+       FROM npcs n
+       LEFT JOIN factions f ON f.id = n.faction_id
+       LEFT JOIN locations l ON l.id = n.location_id
+      WHERE n.id = $1 AND n.campaign_id = $2`,
+    [npcId, campaignId]
+  );
+  if (!npc) return;
+
+  const { rows: dispRows } = await query<{
+    disposition: string;
+    characterId: string | null;
+    characterName: string | null;
+  }>(
+    `SELECT d.disposition,
+            d.character_id AS "characterId",
+            ch.name AS "characterName"
+       FROM npc_dispositions d
+       LEFT JOIN characters ch ON ch.id = d.character_id
+      WHERE d.npc_id = $1
+      ORDER BY d.character_id NULLS FIRST`,
+    [npcId]
+  );
+
+  const dispositionSummary =
+    dispRows.length === 0
+      ? null
+      : dispRows
+          .map((d) => {
+            const aud = d.characterId
+              ? `toward ${d.characterName ?? 'PC'}`
+              : 'toward party';
+            return `${d.disposition} ${aud}`;
+          })
+          .join('; ');
+
+  indexNpc({
+    campaignId,
+    npcId,
+    name: npc.name,
+    description: npc.description,
+    status: npc.status,
+    notes: npc.notes,
+    dmNotes: npc.dmNotes,
+    factionName: npc.factionName,
+    locationName: npc.locationName,
+    dispositionSummary,
+  });
 }
 
 export function removeNpc(npcId: string): void {

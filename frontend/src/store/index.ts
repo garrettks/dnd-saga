@@ -86,6 +86,9 @@ interface DndStore {
   /** Open DM narration draft id for the assistant panel. */
   dmDraftId: string | null;
   setDmDraftId: (draftId: string | null) => void;
+  /** When opening the DM assistant from combat, start on Table log (narrate tab value). */
+  dmAssistTab: 'ask' | 'narrate';
+  setDmAssistTab: (tab: 'ask' | 'narrate') => void;
   assistantBubblePosition: AssistantBubblePosition;
   assistantOpen: boolean;
   setAssistantBubblePosition: (position: AssistantBubblePosition) => void;
@@ -157,6 +160,8 @@ export const useDndStore = create<DndStore>()(
       setPendingCheckRequestCount: (n) => set({ pendingCheckRequestCount: Math.max(0, n) }),
       dmDraftId: null,
       setDmDraftId: (draftId) => set({ dmDraftId: draftId }),
+      dmAssistTab: 'ask',
+      setDmAssistTab: (tab) => set({ dmAssistTab: tab }),
       assistantBubblePosition: { x: 16, y: 88 },
       assistantOpen: false,
       setAssistantBubblePosition: (position) => set({ assistantBubblePosition: position }),

@@ -70,14 +70,18 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     );
     where.push(`te.visibility = 'public'`);
     where.push(
-      `(te.scene_id IS NULL OR EXISTS (
-         SELECT 1
-           FROM interaction_scene_participants isp
-          WHERE isp.scene_id = te.scene_id
-            AND (
-              (isp.participant_type = 'character' AND isp.participant_id = $${i++})
-            )
-       ))`
+      `(
+         te.scene_id IS NULL
+         OR (te.event_data->>'playerAudience') = 'campaign'
+         OR EXISTS (
+           SELECT 1
+             FROM interaction_scene_participants isp
+            WHERE isp.scene_id = te.scene_id
+              AND (
+                (isp.participant_type = 'character' AND isp.participant_id = $${i++})
+              )
+         )
+       )`
     );
     params.push(member?.characterId ?? null);
   }

@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(grep -E \"\\\\.\\(ts|js\\)$\")",
+      "Bash(grep -E \"\\\\.\\(ts|tsx|js\\)$\")",
+      "Bash(system_profiler SPHardwareDataType)",
+      "Bash(ollama list *)",
+      "Bash(curl -s http://localhost:11434/api/ps)",
+      "Bash(python3 -m json.tool)",
+      "Bash(ollama pull *)",
+      "Bash(grep -E \"\\\\.\\(tsx|ts|jsx|js\\)$\")",
+      "Bash(grep -E \"\\\\.\\(sql|ts\\)$\")",
+      "Bash(grep -E \"\\\\.\\(ts|js|sql\\)$\")",
+      "Bash(grep -A 60 \"SELECT$\" /Users/garrett/Code/DnD/backend/src/routes/characters.ts)",
+      "Bash(grep -E \"\\\\.\\(tsx|ts\\)$\")",
+      "Bash(docker compose *)",
+      "Bash(awk -F: '{print $1}')",
+      "Bash(node -e \"const fr = require\\('./src/services/featureResolvers'\\); console.log\\('rage:', JSON.stringify\\(fr.resolveFeature\\('rage'\\)\\)\\); console.log\\('class-barbarian-rage:', JSON.stringify\\(fr.resolveFeature\\('class-barbarian-rage'\\)\\)\\); console.log\\('resistances:', fr.collectFeatureResistances\\(['rage']\\)\\); console.log\\('bonus:', fr.computeFeatureDamageBonus\\([{slug:'rage',metadata:{}}], 'slashing', 5\\)\\);\")",
+      "Bash(npx ts-node *)",
+      "Bash(echo \"EXIT:$?\")",
+      "Bash(awk -F: '{print NR\": \"$0}')",
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/fire-bolt\")",
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/fireball\")",
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/cure-wounds\")",
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/magic-missile\")",
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/misty-step\")"
+    ]
+  }
+}

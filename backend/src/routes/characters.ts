@@ -101,6 +101,22 @@ function parseProfileJson(value: unknown): unknown {
 }
 
 // Assembles a compact, readable profile block for the viewer's own character.
+function buildSpellSlotBlock(
+  spellSlots:    Record<string, number> | null,
+  spellSlotsMax: Record<string, number> | null,
+): string | null {
+  if (!spellSlots || !spellSlotsMax) return null;
+  const levels = Object.keys(spellSlotsMax)
+    .map(Number)
+    .filter((n) => !isNaN(n) && (spellSlotsMax[String(n)] ?? 0) > 0)
+    .sort((a, b) => a - b);
+  if (levels.length === 0) return null;
+  const rows = levels.map(
+    (lvl) => `  L${lvl}: ${spellSlots[String(lvl)] ?? 0} / ${spellSlotsMax[String(lvl)]} remaining`
+  );
+  return `Spell slots:\n${rows.join('\n')}`;
+}
+
 // Order: class breakdown → racial/feat/background/subclass/class features with
 // clamped descriptions → proficiencies → personality. Features with empty
 // descriptions degrade to a name-only list so the model at least knows they
@@ -267,8 +283,6 @@ const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }, // 5MB
 });
 const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
-const ADVISOR_RATE_LIMIT = 20;
-const advisorUsageBySession = new Map<string, number>();
 
 // GET /v1/campaigns/:campaignId/characters
 //
@@ -399,7 +413,9 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
        active_conditions AS "activeConditions",
        inspiration,
        spellcasting,
-       attacks
+       attacks,
+       hit_dice_current AS "hitDiceCurrent",
+       arcane_recovery_used AS "arcaneRecoveryUsed"
      FROM characters
      WHERE id = $1 AND campaign_id = $2`,
     [characterId, campaignId]
@@ -413,6 +429,104 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
     const { characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con } = character;
     return res.json({ characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con });
   }
+
+  // Merge custom attacks (authored manually) into the DDB-derived attacks array.
+  const { rows: customRows } = await query<{
+    id: string;
+    name: string;
+    abilityModifier: string;
+    proficient: boolean;
+    attackBonusOverride: number | null;
+    damage: string | null;
+    damageType: string | null;
+    secondaryDamage: string | null;
+    secondaryDamageType: string | null;
+    isMelee: boolean;
+    rangeNormal: number | null;
+    rangeLong: number | null;
+    aoeType: string | null;
+    aoeSize: number | null;
+    properties: string[];
+    isSpell: boolean;
+    saveAbility: string | null;
+    saveDcOverride: number | null;
+    notes: string | null;
+    displayOrder: number;
+  }>(
+    `SELECT
+       id,
+       name,
+       ability_modifier   AS "abilityModifier",
+       proficient,
+       attack_bonus_override AS "attackBonusOverride",
+       damage,
+       damage_type        AS "damageType",
+       secondary_damage   AS "secondaryDamage",
+       secondary_damage_type AS "secondaryDamageType",
+       is_melee           AS "isMelee",
+       range_normal       AS "rangeNormal",
+       range_long         AS "rangeLong",
+       aoe_type           AS "aoeType",
+       aoe_size           AS "aoeSize",
+       properties,
+       is_spell           AS "isSpell",
+       save_ability       AS "saveAbility",
+       save_dc_override   AS "saveDcOverride",
+       notes,
+       display_order      AS "displayOrder"
+     FROM character_custom_attacks
+    WHERE character_id = $1 AND campaign_id = $2
+    ORDER BY display_order, created_at`,
+    [characterId, campaignId]
+  );
+
+  const abilityMods: Record<string, number> = {
+    str: Math.floor(((character.str ?? 10) - 10) / 2),
+    dex: Math.floor(((character.dex ?? 10) - 10) / 2),
+    con: Math.floor(((character.con ?? 10) - 10) / 2),
+    int: Math.floor(((character.int ?? 10) - 10) / 2),
+    wis: Math.floor(((character.wis ?? 10) - 10) / 2),
+    cha: Math.floor(((character.cha ?? 10) - 10) / 2),
+    none: 0,
+  };
+  const prof = character.proficiencyBonus ?? 2;
+
+  const customAttacks = customRows.map((r) => {
+    const attackBonus =
+      r.attackBonusOverride !== null && r.attackBonusOverride !== undefined
+        ? r.attackBonusOverride
+        : (abilityMods[r.abilityModifier] ?? 0) + (r.proficient ? prof : 0);
+
+    const range = r.rangeNormal
+      ? r.rangeLong
+        ? `${r.rangeNormal}/${r.rangeLong} ft`
+        : `${r.rangeNormal} ft`
+      : r.isMelee
+        ? '5 ft'
+        : null;
+
+    return {
+      id: r.id,
+      name: r.name,
+      attackBonus,
+      damage: r.damage,
+      damageType: r.damageType,
+      secondaryDamage: r.secondaryDamage,
+      secondaryDamageType: r.secondaryDamageType,
+      range,
+      properties: r.properties ?? [],
+      source: 'custom',
+      isMelee: r.isMelee,
+      isSpell: r.isSpell,
+      saveDc: r.saveDcOverride,
+      saveAbility: r.saveAbility,
+      aoeType: r.aoeType,
+      aoeSize: r.aoeSize,
+      notes: r.notes,
+    };
+  });
+
+  character.attacks = [...(character.attacks ?? []), ...customAttacks];
 
   res.json(character);
 });
@@ -667,11 +781,14 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     proficiencies: unknown;
     multiclass: unknown;
     personality: unknown;
+    spell_slots:     Record<string, number> | null;
+    spell_slots_max: Record<string, number> | null;
   }>(
     `SELECT owner_user_id, name, class, subclass, level, race, background,
             str, dex, con, int, wis, cha,
             hp_current, hp_max, spells, features, inventory, currency,
-            traits, proficiencies, multiclass, personality
+            traits, proficiencies, multiclass, personality,
+            spell_slots, spell_slots_max
      FROM characters
      WHERE id = $1 AND campaign_id = $2`,
     [characterId, campaignId]
@@ -690,24 +807,10 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     maxChars: 4000,
   });
 
-  const { rows: [campaignRow] } = await query<{ activeSessionId: string | null }>(
-    `SELECT active_session_id AS "activeSessionId"
-     FROM campaigns
-     WHERE id = $1`,
-    [campaignId]
-  );
-  const scopeSessionId = campaignRow?.activeSessionId ?? 'no-session';
-  const usageKey = `${campaignId}:${scopeSessionId}:${userId}`;
-  const used = advisorUsageBySession.get(usageKey) ?? 0;
-  if (used >= ADVISOR_RATE_LIMIT) {
-    throw new AppError(429, "You've reached your Advisor limit for this session");
-  }
-
   const isToolResultTurn = message.startsWith('[TOOL RESULTS]');
   const identityIntent = isToolResultTurn ? null : detectIdentityIntent(message);
 
   if (identityIntent) {
-    advisorUsageBySession.set(usageKey, used + 1);
     res.status(200);
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -768,6 +871,7 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     : '(none)';
 
   const runtimeFeatures = summarizeNamedArray(character.features);
+  const spellSlotBlock = buildSpellSlotBlock(character.spell_slots, character.spell_slots_max);
   const subclassLabel = character.subclass ? ` (${character.subclass})` : '';
   const profileBlock = buildCharacterProfileBlock({
     traits: character.traits,
@@ -790,6 +894,7 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     character.race ? `Race: ${character.race}` : null,
     character.background ? `Background: ${character.background}` : null,
     runtimeFeatures ? `Limited-use resources: ${runtimeFeatures}` : null,
+    spellSlotBlock ?? null,
     '',
     '--- CANONICAL CHARACTER FACTS ---',
     `Class: ${character.class}`,
@@ -819,8 +924,6 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     ...history.map((turn) => ({ role: turn.role, content: turn.content })),
     { role: 'user', content: message },
   ];
-
-  advisorUsageBySession.set(usageKey, used + 1);
 
   res.status(200);
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -913,6 +1016,9 @@ router.post('/:characterId/advisor/actions/apply', requireAuth, async (req: Auth
   try {
     const result = await applyAction(campaignId, characterId, body.action);
     await reindexCharacter(campaignId, characterId);
+    for (const id of result.sideEffectCharacterIds ?? []) {
+      await reindexCharacter(campaignId, id);
+    }
     res.json(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to apply action';
@@ -1025,6 +1131,12 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
     ]
   );
 
+  // Ensure hit_dice_current is initialized on first sync (never overwrite manually-tracked value)
+  await query(
+    `UPDATE characters SET hit_dice_current = level WHERE id = $1 AND hit_dice_current IS NULL`,
+    [characterId]
+  );
+
   await publish(campaignId, 'character.resources_updated', {
     campaignId,
     characterId, source: 'ddb_sync',
@@ -1033,6 +1145,131 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
   await reindexCharacter(campaignId, characterId);
 
   res.json(updated);
+});
+
+// ---------- Custom attacks ----------
+
+const CustomAttackSchema = z.object({
+  name:                 z.string().min(1).max(100),
+  abilityModifier:      z.enum(['str', 'dex', 'con', 'int', 'wis', 'cha', 'none']).default('str'),
+  proficient:           z.boolean().default(true),
+  attackBonusOverride:  z.number().int().nullable().optional(),
+  damage:               z.string().max(50).nullable().optional(),
+  damageType:           z.string().max(50).nullable().optional(),
+  secondaryDamage:      z.string().max(50).nullable().optional(),
+  secondaryDamageType:  z.string().max(50).nullable().optional(),
+  isMelee:              z.boolean().default(true),
+  rangeNormal:          z.number().int().positive().nullable().optional(),
+  rangeLong:            z.number().int().positive().nullable().optional(),
+  aoeType:              z.enum(['cone', 'sphere', 'cube', 'line', 'cylinder']).nullable().optional(),
+  aoeSize:              z.number().int().positive().nullable().optional(),
+  properties:           z.array(z.string()).default([]),
+  isSpell:              z.boolean().default(false),
+  saveAbility:          z.enum(['Str', 'Dex', 'Con', 'Int', 'Wis', 'Cha']).nullable().optional(),
+  saveDcOverride:       z.number().int().min(1).max(30).nullable().optional(),
+  notes:                z.string().max(500).nullable().optional(),
+  displayOrder:         z.number().int().default(0),
+});
+
+async function assertCharacterOwnerOrDm(
+  userId: string,
+  campaignId: string,
+  characterId: string,
+): Promise<void> {
+  const role = await assertRole(userId, campaignId, 'any');
+  if (role === 'dm') return;
+  const { rows: [owned] } = await query(
+    `SELECT 1 FROM characters WHERE id = $1 AND campaign_id = $2 AND owner_user_id = $3`,
+    [characterId, campaignId, userId]
+  );
+  if (!owned) throw new AppError(403, 'Not your character');
+}
+
+// POST /v1/campaigns/:campaignId/characters/:characterId/attacks
+router.post('/:characterId/attacks', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+
+  const body = CustomAttackSchema.parse(req.body);
+
+  const { rows: [attack] } = await query<{ id: string }>(
+    `INSERT INTO character_custom_attacks (
+       character_id, campaign_id, name,
+       ability_modifier, proficient, attack_bonus_override,
+       damage, damage_type, secondary_damage, secondary_damage_type,
+       is_melee, range_normal, range_long,
+       aoe_type, aoe_size, properties, is_spell,
+       save_ability, save_dc_override, notes, display_order
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21
+     )
+     RETURNING id`,
+    [
+      characterId, campaignId, body.name,
+      body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
+      body.damage ?? null, body.damageType ?? null,
+      body.secondaryDamage ?? null, body.secondaryDamageType ?? null,
+      body.isMelee, body.rangeNormal ?? null, body.rangeLong ?? null,
+      body.aoeType ?? null, body.aoeSize ?? null,
+      body.properties, body.isSpell,
+      body.saveAbility ?? null, body.saveDcOverride ?? null,
+      body.notes ?? null, body.displayOrder,
+    ]
+  );
+
+  res.status(201).json({ id: attack.id });
+});
+
+// PUT /v1/campaigns/:campaignId/characters/:characterId/attacks/:attackId
+router.put('/:characterId/attacks/:attackId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, attackId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+
+  const body = CustomAttackSchema.parse(req.body);
+
+  const { rowCount } = await query(
+    `UPDATE character_custom_attacks SET
+       name = $1, ability_modifier = $2, proficient = $3, attack_bonus_override = $4,
+       damage = $5, damage_type = $6, secondary_damage = $7, secondary_damage_type = $8,
+       is_melee = $9, range_normal = $10, range_long = $11,
+       aoe_type = $12, aoe_size = $13, properties = $14, is_spell = $15,
+       save_ability = $16, save_dc_override = $17, notes = $18, display_order = $19,
+       updated_at = NOW()
+     WHERE id = $20 AND character_id = $21 AND campaign_id = $22`,
+    [
+      body.name, body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
+      body.damage ?? null, body.damageType ?? null,
+      body.secondaryDamage ?? null, body.secondaryDamageType ?? null,
+      body.isMelee, body.rangeNormal ?? null, body.rangeLong ?? null,
+      body.aoeType ?? null, body.aoeSize ?? null,
+      body.properties, body.isSpell,
+      body.saveAbility ?? null, body.saveDcOverride ?? null,
+      body.notes ?? null, body.displayOrder,
+      attackId, characterId, campaignId,
+    ]
+  );
+
+  if (!rowCount) throw new AppError(404, 'Custom attack not found');
+  res.status(204).end();
+});
+
+// DELETE /v1/campaigns/:campaignId/characters/:characterId/attacks/:attackId
+router.delete('/:characterId/attacks/:attackId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, attackId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+
+  const { rowCount } = await query(
+    `DELETE FROM character_custom_attacks
+      WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [attackId, characterId, campaignId]
+  );
+
+  if (!rowCount) throw new AppError(404, 'Custom attack not found');
+  res.status(204).end();
 });
 
 export default router;

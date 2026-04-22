@@ -6,7 +6,7 @@ todos:
     content: "Migrations: 021 drop legacy scribe/timeline; 022 campaign_timeline_events + timeline_event_refs; 023 location_details (with quest_id hook) + party-wide reveals; 024 interaction_scenes + participants + npc_dispositions; 025 skill_check_requests (+ group_check) + results; 026 dm_narration_drafts + draft_proposals; 027 characters.inspiration + characters.passive_overrides; 028 character_conditions (Phase 2); 029 expand event_type whitelist with turn_advanced / opportunity_attack / transient_effect_applied|removed / ac_revealed (Phase 2)"
     status: pending
   - id: timeline_service
-    content: "Build backend/src/services/timeline.ts emitTimelineEvent helper (refs, scene_id, originated_via, visibility) + AppSync publish + embedding indexer"
+    content: Build backend/src/services/timeline.ts emitTimelineEvent helper (refs, scene_id, originated_via, visibility) + AppSync publish + embedding indexer
     status: pending
   - id: world_actions_service
     content: "Build backend/src/services/worldActions.ts: zod-validated action schemas (~19 kinds incl. grant/spend_inspiration; see §2 for the full list) + applyAction + bulk applyDraft (best-effort sequential). Shared by DM AI Narrate and direct DM endpoints."
@@ -18,16 +18,16 @@ todos:
     content: "New routes: timeline.ts, locationDetails.ts, interactionScenes.ts, skillCheckRequests.ts, dmAdjust.ts (out-of-combat HP/conditions/currency/loot). Strip player scribe + DM record from sessions.ts/dmScribe.ts."
     status: pending
   - id: wire_world_emits
-    content: "Hook emitTimelineEvent into encounters.ts (combat actions), locations.ts (location_set, location CRUD), rest.ts (rest events), npcs.ts/quests.ts/factions.ts (CRUD -> dm_only events)"
+    content: Hook emitTimelineEvent into encounters.ts (combat actions), locations.ts (location_set, location CRUD), rest.ts (rest events), npcs.ts/quests.ts/factions.ts (CRUD -> dm_only events)
     status: pending
   - id: campaign_context
-    content: "Update services/campaignContext.ts to read campaign_timeline_events + interaction_scenes + npc_dispositions; drop scribe_entries / session_events / dm_scribe / dm_timeline reads"
+    content: Update services/campaignContext.ts to read campaign_timeline_events + interaction_scenes + npc_dispositions; drop scribe_entries / session_events / dm_scribe / dm_timeline reads
     status: pending
   - id: appsync_keys
     content: "AppSync events + dispatch + invalidations: timeline.event_created, location.detail_*, scene.*, disposition.changed, skill_check.*, dm_draft.proposal_added, dm_draft.applied"
     status: pending
   - id: timeline_ui
-    content: "Rewrite timeline page + TimelineView with category chips, entity filter, EntityChip-rendered summaries, DM per-entry visibility toggle (eye / edit / delete menu)"
+    content: Rewrite timeline page + TimelineView with category chips, entity filter, EntityChip-rendered summaries, DM per-entry visibility toggle (eye / edit / delete menu)
     status: pending
   - id: entity_drawers
     content: "Extend EntityDrawer with new entity types: location_detail, spell, item, combatant, interaction_scene, character. Drawer-on-drawer stacking."
@@ -39,28 +39,28 @@ todos:
     content: "Build player gameplay screen: location summary + visible details with Request Check, scene banner pill (excluded if not participant), combat collapsible log drawer in CombatView"
     status: pending
   - id: scene_flow
-    content: "Build interaction scene start dialog (PCs+NPCs+location+name) + active-scene context for DM AI extract + scene-end dialog (DM final summary). Banner pill for active scene (participants only)."
+    content: Build interaction scene start dialog (PCs+NPCs+location+name) + active-scene context for DM AI extract + scene-end dialog (DM final summary). Banner pill for active scene (participants only).
     status: pending
   - id: combat_log_drawer
-    content: "Add collapsible live combat log drawer to CombatView; round summary header always visible; full action ticker on expand"
+    content: Add collapsible live combat log drawer to CombatView; round summary header always visible; full action ticker on expand
     status: pending
   - id: dm_ai_panel
-    content: "Replace scribe/DmQueryMode -> assistant/DmAiPanel with Ask / Narrate mode toggle. Ask = existing RAG. Narrate = chat above + Draft Changes panel below; Apply All atomic; per-card edit/delete; draft persists across reloads."
+    content: Replace scribe/DmQueryMode -> assistant/DmAiPanel with Ask / Narrate mode toggle. Ask = existing RAG. Narrate = chat above + Draft Changes panel below; Apply All atomic; per-card edit/delete; draft persists across reloads.
     status: pending
   - id: delete_dead_scribe
-    content: "Delete scribe routes/components/store fields/api endpoints + StartSessionDialog scribe-keeper select + player advisor's now-unused proposal types"
+    content: Delete scribe routes/components/store fields/api endpoints + StartSessionDialog scribe-keeper select + player advisor's now-unused proposal types
     status: pending
   - id: passive_scores
-    content: "Compute passive scores (10 + skill mod) per PC via existing character derived stats; surface on Run Check dialog target rows; expose GET /campaigns/:id/party/passives endpoint"
+    content: Compute passive scores (10 + skill mod) per PC via existing character derived stats; surface on Run Check dialog target rows; expose GET /campaigns/:id/party/passives endpoint
     status: pending
   - id: group_check
-    content: "Group check toggle on Run Check dialog; server resolves pass/fail by half-party-success rule; emits a single skill_check.resolved event with group flag in event_data"
+    content: Group check toggle on Run Check dialog; server resolves pass/fail by half-party-success rule; emits a single skill_check.resolved event with group flag in event_data
     status: pending
   - id: inspiration
-    content: "Add inspiration boolean to characters; widget on character chip in Adjust panel + on player CharacterSheet; grant/spend buttons; AI actions grant_inspiration / spend_inspiration; emits inspiration_granted / inspiration_spent events"
+    content: Add inspiration boolean to characters; widget on character chip in Adjust panel + on player CharacterSheet; grant/spend buttons; AI actions grant_inspiration / spend_inspiration; emits inspiration_granted / inspiration_spent events
     status: pending
   - id: quest_hook_link
-    content: "location_details.quest_id FK; Compile Reveal UI shows linked quest; revealing a detail with a quest also surfaces a quest hook card to players + emits quest_introduced if quest was hidden"
+    content: location_details.quest_id FK; Compile Reveal UI shows linked quest; revealing a detail with a quest also surfaces a quest hook card to players + emits quest_introduced if quest was hidden
     status: pending
   - id: session_recap
     content: "Session end flow: 'Generate recap' button calls POST /sessions/:id/recap which uses DM AI Ask mode against that session's public timeline + active scenes + dispositions; result saved to sessions.summary; offered to DM as editable before save"

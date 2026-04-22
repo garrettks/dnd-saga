@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { encounters } from '@/lib/api';
+import { encounters, interactionScenes } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import { TurnOrderList } from '@/components/combat/TurnOrderList';
@@ -13,7 +13,7 @@ import { DmEnemyActionPanel } from './DmEnemyActionPanel';
 import { PlayerTurnActions } from '@/components/combat/PlayerTurnActions';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
-import { Swords, SkipForward, PlayCircle } from 'lucide-react';
+import { Swords, SkipForward, PlayCircle, ChevronDown, ChevronUp, MessageCircle } from 'lucide-react';
 import type { EncounterDetail } from '@/components/combat/CombatView';
 
 interface DmCombatPanelProps {
@@ -24,7 +24,10 @@ interface DmCombatPanelProps {
 export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
   const advanceTurn = useDndStore((s) => s.advanceTurn);
   const currentUserId = useDndStore((s) => s.currentUser?.userId ?? null);
+  const setAssistantOpen = useDndStore((s) => s.setAssistantOpen);
+  const setDmAssistTab = useDndStore((s) => s.setDmAssistTab);
   const [pcActionSheetOpen, setPcActionSheetOpen] = useState(false);
+  const [scenePanelOpen, setScenePanelOpen] = useState(false);
 
   // Load encounter data
   const { data: encounter, isLoading, isError } = useQuery<EncounterDetail>({
@@ -32,6 +35,13 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
     queryFn: () => encounters.get(campaignId, encounterId) as Promise<EncounterDetail>,
     refetchInterval: 5_000,
   });
+
+  const { data: scenes = [] } = useQuery({
+    queryKey: queryKeys.interactionScenes.list(campaignId),
+    queryFn: () => interactionScenes.list(campaignId),
+    refetchInterval: 8_000,
+  });
+  const activeScene = scenes.find((s) => s.status === 'active');
 
   // Keep Zustand turn state in sync with server. Runs in an effect so we
   // don't write to the store during render (which triggers React's warning
@@ -152,16 +162,46 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
 
       {/* Shared turn order (hidden during rolling phase since initiative panel
           already shows the equivalent roster). */}
-      {!isRolling && (
-        <section>
-          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
-            Turn Order
-          </p>
-          <TurnOrderList
-            campaignId={campaignId}
-            encounterId={encounterId}
-            combatants={encounter.combatants}
-          />
+      {activeScene && (
+        <section className="rounded-lg border border-violet-500/40 bg-violet-950/25 overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setScenePanelOpen((v) => !v)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left hover:bg-violet-950/40 transition-colors"
+          >
+            <div className="min-w-0">
+              <p className="text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+                Interaction scene
+              </p>
+              <p className="text-sm font-medium text-foreground truncate">{activeScene.name}</p>
+            </div>
+            {scenePanelOpen ? (
+              <ChevronUp className="h-4 w-4 text-violet-300 shrink-0" />
+            ) : (
+              <ChevronDown className="h-4 w-4 text-violet-300 shrink-0" />
+            )}
+          </button>
+          {scenePanelOpen && (
+            <div className="px-3 pb-3 space-y-2 border-t border-violet-500/20">
+              <p className="text-xs text-muted-foreground pt-2">
+                Parley or negotiation can run alongside combat. Use Table log to paste a short
+                summary — the AI proposes drafts you can apply without leaving this screen.
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="w-full gap-2 bg-violet-900/50 border-violet-700/50"
+                onClick={() => {
+                  setDmAssistTab('narrate');
+                  setAssistantOpen(true);
+                }}
+              >
+                <MessageCircle className="h-4 w-4" />
+                Open DM AI (Table log)
+              </Button>
+            </div>
+          )}
         </section>
       )}
 
@@ -214,6 +254,19 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
             combatants={encounter.combatants}
             open={pcActionSheetOpen}
             onOpenChange={setPcActionSheetOpen}
+          />
+        </section>
+      )}
+
+      {!isRolling && (
+        <section>
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+            Turn Order
+          </p>
+          <TurnOrderList
+            campaignId={campaignId}
+            encounterId={encounterId}
+            combatants={encounter.combatants}
           />
         </section>
       )}
