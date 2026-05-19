@@ -1,8 +1,8 @@
 'use client';
 
-import { useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { encounters, skillCheckRequests } from '@/lib/api';
+import { useRef, useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { campaigns, encounters, skillCheckRequests } from '@/lib/api';
 import { useDndStore } from '@/store';
 import { queryClient, queryKeys } from '@/lib/queryClient';
 import {
@@ -18,6 +18,30 @@ import { InitiativeEntry } from './InitiativeEntry';
 import { AttackPrompt } from './AttackPrompt';
 import type { EncounterCombatant } from './CombatantCard';
 import type { EncounterDetail } from './CombatView';
+import type { DicePrompt } from '@/store';
+
+type AdvantageMode = 'none' | 'advantage' | 'disadvantage';
+
+function parseD20BonusFromDice(dice: string): number {
+  const m = dice.trim().match(/^1d20([+-]\d+)$/i);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function resolvePromptModifier(prompt: DicePrompt): number {
+  if (typeof prompt.meta?.skillModifier === 'number') return prompt.meta.skillModifier;
+  if (typeof prompt.meta?.modifier === 'number') return prompt.meta.modifier;
+  return parseD20BonusFromDice(prompt.dice ?? '');
+}
+
+function isPrimaryD20Roll(dice: string | undefined): boolean {
+  return /^1d20([+-]\d+)?$/i.test((dice ?? '').trim());
+}
+
+function pickD20(mode: AdvantageMode, a: number, b: number | null): number {
+  if (b == null || mode === 'none') return a;
+  if (mode === 'disadvantage') return Math.min(a, b);
+  return Math.max(a, b);
+}
 
 interface DicePromptSheetProps {
   campaignId?: string;
@@ -32,20 +56,26 @@ function GenericDicePrompt({
   combatants: EncounterCombatant[];
 }) {
   void combatants;
-  const { activeDicePrompt, setDicePrompt } = useDndStore();
+  const { activeDicePrompt, setDicePrompt, dicePromptAwaitingDm, setDicePromptAwaitingDm } = useDndStore();
+  const qc = useQueryClient();
   const prompt = activeDicePrompt;
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
   const [value, setValue] = useState('');
   const [d20b, setD20b] = useState('');
-  const [spendInspiration, setSpendInspiration] = useState(false);
   const [resultText, setResultText] = useState<string | null>(null);
+
+  function clearPendingPrompt() {
+    const pendingId = promptRef.current?.meta?.pendingPromptId;
+    if (typeof pendingId === 'string' && pendingId && campaignId) {
+      campaigns.clearPendingDicePrompt(campaignId, pendingId).catch(() => {});
+      qc.invalidateQueries({ queryKey: ['dice-prompts', 'pending', campaignId] });
+    }
+  }
 
   const encounterId = prompt?.encounterId ?? '';
   const combatantId = prompt?.combatantId ?? '';
-  const promptModifier = typeof prompt?.meta?.skillModifier === 'number'
-    ? prompt.meta.skillModifier
-    : typeof prompt?.meta?.modifier === 'number'
-      ? prompt.meta.modifier
-      : 0;
+  const promptModifier = prompt ? resolvePromptModifier(prompt) : 0;
 
   const dieSides = (() => {
     const m = prompt?.dice?.match(/d(\d+)/i);
@@ -57,17 +87,56 @@ function GenericDicePrompt({
   const characterId =
     typeof prompt?.meta?.characterId === 'string' ? prompt.meta.characterId : null;
   const inspirationAvailable = prompt?.meta?.inspirationAvailable === true;
+  const pendingPromptId =
+    typeof prompt?.meta?.pendingPromptId === 'string' ? prompt.meta.pendingPromptId : null;
+
+  const isStructuredSkillCheck =
+    prompt?.type === 'check' && requestId && characterId && prompt.meta?.skill != null;
+
+  const rawAdv: AdvantageMode = (prompt?.advantage ?? 'none') as AdvantageMode;
+  const advantageMode: AdvantageMode = rawAdv;
+
+  const primaryD20 = isPrimaryD20Roll(prompt?.dice);
+  const needsTwoD20 =
+    primaryD20 &&
+    (advantageMode === 'advantage' || advantageMode === 'disadvantage');
+
+  const rollCap = primaryD20 ? Math.min(20, dieSides) : dieSides;
+
+  const isConcentration = prompt?.meta?.kind === 'concentration';
+  const conSaveMod =
+    typeof prompt?.meta?.conSaveModifier === 'number' ? prompt.meta.conSaveModifier : null;
 
   const deathSaveMutation = useMutation({
     mutationFn: (roll: number) =>
       encounters.deathSave(campaignId, encounterId, combatantId, roll),
-    onSuccess: () => {
+    onSuccess: (result) => {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
+      if (result.inspirationUsed) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      }
+      clearPendingPrompt();
       setDicePrompt(null);
     },
   });
+
+  const concentrationMutation = useMutation({
+    mutationFn: (roll: number) =>
+      encounters.concentrationSave(campaignId, encounterId, combatantId, roll),
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+      });
+      if (result.inspirationUsed) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      }
+      clearPendingPrompt();
+      setDicePrompt(null);
+    },
+  });
+
   const perceptionCheckMutation = useMutation({
     mutationFn: (roll: number) =>
       encounters.perceptionCheck(campaignId, encounterId, combatantId, roll),
@@ -75,9 +144,17 @@ function GenericDicePrompt({
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
-      setResultText(result.success ? 'You notice something useful.' : 'You do not glean new details.');
+      setResultText(
+        `${result.success ? 'You notice something useful.' : 'You do not glean new details.'}${
+          result.inspirationUsed ? ` Inspiration auto-used${result.inspirationD20 ? ` (rolled ${result.inspirationD20})` : ''}.` : ''
+        }`
+      );
+      if (result.inspirationUsed) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      }
       setTimeout(() => {
         setResultText(null);
+        clearPendingPrompt();
         setDicePrompt(null);
       }, 1000);
     },
@@ -87,42 +164,72 @@ function GenericDicePrompt({
     mutationFn: () => {
       const d1 = parseInt(value, 10);
       if (isNaN(d1) || !requestId || !characterId) throw new Error('bad input');
-      let d20 = d1;
-      let d20FaceValue2: number | undefined;
-      if (spendInspiration) {
-        const d2 = parseInt(d20b, 10);
-        if (isNaN(d2)) throw new Error('second d20');
-        d20FaceValue2 = d2;
-        d20 = Math.max(d1, d2);
+      let d2: number | undefined;
+      if (needsTwoD20) {
+        const second = parseInt(d20b, 10);
+        if (isNaN(second)) throw new Error('second d20');
+        d2 = second;
       }
-      const total = d20 + promptModifier;
+      const chosen = pickD20(advantageMode, d1, d2 ?? null);
+      const total = chosen + promptModifier;
       return skillCheckRequests.submitResult(campaignId, requestId, {
         characterId,
         total,
         d20: d1,
-        d20FaceValue2,
-        spendInspiration: spendInspiration || undefined,
+        d20FaceValue2: d2,
+        advantage: rawAdv,
       });
     },
     onSuccess: (r) => {
-      setResultText(r.passed ? 'Success!' : 'Does not meet the DC.');
+      setResultText(
+        `${r.passed ? 'Success!' : 'Does not meet the DC.'}${
+          r.inspirationUsed ? ` Inspiration auto-used${r.inspirationD20 ? ` (rolled ${r.inspirationD20})` : ''}.` : ''
+        }`
+      );
       queryClient.invalidateQueries({ queryKey: queryKeys.skillCheckRequests.all(campaignId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.timeline.all(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      if (characterId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) });
+      }
       setTimeout(() => {
         setResultText(null);
+        clearPendingPrompt();
         setDicePrompt(null);
       }, 1200);
     },
   });
 
+  const submitResultMutation = useMutation({
+    mutationFn: (data: { total: number; d20?: number; d20FaceValue2?: number }) => {
+      if (!pendingPromptId) throw new Error('no prompt id');
+      return campaigns.submitDicePromptResult(campaignId, pendingPromptId, data);
+    },
+    onSuccess: (r) => {
+      if (r.inspirationUsed) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      }
+      setDicePromptAwaitingDm(true);
+    },
+  });
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const parsed = parseInt(value, 10);
-    if (isNaN(parsed)) return;
-    const total = parsed + promptModifier;
+    if (!prompt) return;
+    const v1 = parseInt(value, 10);
+    if (isNaN(v1) || v1 < 1 || v1 > rollCap) return;
+
+    let v2: number | null = null;
+    if (needsTwoD20) {
+      const p = parseInt(d20b, 10);
+      if (isNaN(p) || p < 1 || p > rollCap) return;
+      v2 = p;
+    }
+
+    const dieFace = primaryD20 ? pickD20(advantageMode, v1, v2) : v1;
 
     if (
-      prompt?.type === 'check' &&
+      prompt.type === 'check' &&
       requestId &&
       characterId &&
       prompt.meta?.skill != null
@@ -131,19 +238,77 @@ function GenericDicePrompt({
       return;
     }
 
-    if (prompt?.type === 'save' && combatantId && encounterId) {
-      deathSaveMutation.mutate(total);
-    } else if (prompt?.meta?.kind === 'perception_reveal' && combatantId && encounterId) {
+    if (isConcentration && combatantId && encounterId) {
+      concentrationMutation.mutate(dieFace);
+      return;
+    }
+
+    if (prompt.type === 'save' && combatantId && encounterId && !isConcentration) {
+      deathSaveMutation.mutate(dieFace);
+      return;
+    }
+
+    const total = dieFace + promptModifier;
+
+    if (prompt.meta?.kind === 'perception_reveal' && combatantId && encounterId) {
       perceptionCheckMutation.mutate(total);
     } else {
-      setDicePrompt(null);
+      submitResultMutation.mutate({
+        total,
+        d20: primaryD20 ? v1 : undefined,
+        d20FaceValue2: primaryD20 && v2 != null ? v2 : undefined,
+      });
     }
   }
 
   if (!prompt) return null;
 
-  const isStructuredSkillCheck =
-    prompt.type === 'check' && requestId && characterId && prompt.meta?.skill != null;
+  const v1Preview = parseInt(value, 10);
+  const v2Preview = parseInt(d20b, 10);
+  const previewChosen =
+    primaryD20 && needsTwoD20 && !isNaN(v1Preview) && !isNaN(v2Preview)
+      ? pickD20(advantageMode, v1Preview, v2Preview)
+      : !isNaN(v1Preview)
+        ? v1Preview
+        : null;
+  const previewTotal =
+    previewChosen !== null &&
+    (!needsTwoD20 || !isNaN(v2Preview)) &&
+    !isConcentration &&
+    promptModifier !== 0
+      ? previewChosen + promptModifier
+      : null;
+  const previewConTotal =
+    isConcentration &&
+    previewChosen !== null &&
+    (!needsTwoD20 || !isNaN(v2Preview)) &&
+    conSaveMod != null
+      ? previewChosen + conSaveMod
+      : null;
+
+  const firstDieOk =
+    value !== '' &&
+    !isNaN(v1Preview) &&
+    v1Preview >= 1 &&
+    v1Preview <= rollCap;
+  const secondDieOk =
+    !needsTwoD20 ||
+    (d20b.trim() !== '' &&
+      !isNaN(v2Preview) &&
+      v2Preview >= 1 &&
+      v2Preview <= rollCap);
+
+  // Show "awaiting DM" state after result submitted
+  if (dicePromptAwaitingDm) {
+    return (
+      <div className="flex flex-col items-center gap-3 py-6 text-center">
+        <DieIcon dice={prompt.dice} size={56} />
+        <p className="text-sm font-semibold text-foreground">Roll submitted</p>
+        {resultText && <p className="text-xs text-amber-300">{resultText}</p>}
+        <p className="text-xs text-muted-foreground">Waiting for the DM…</p>
+      </div>
+    );
+  }
 
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
@@ -157,17 +322,45 @@ function GenericDicePrompt({
         <p className="text-xs text-muted-foreground">
           Dice: <span className="font-semibold text-sky-400">{prompt.dice}</span>
         </p>
-        {promptModifier !== 0 && (
+        {primaryD20 && advantageMode !== 'none' && (
+          <p className="text-xs text-amber-300/90">
+            {advantageMode === 'advantage'
+              ? 'Roll two d20s — use the higher result.'
+              : 'Roll two d20s — use the lower result.'}
+          </p>
+        )}
+        {primaryD20 && inspirationAvailable && (
+          <p className="text-xs text-amber-300/90">
+            Inspiration will be auto-used for best-of-two when you submit.
+          </p>
+        )}
+        {isConcentration && conSaveMod != null && (
           <p className="text-xs text-muted-foreground">
-            Modifier: <span className="font-semibold text-emerald-400">{promptModifier >= 0 ? `+${promptModifier}` : promptModifier}</span>
-            {' '}({value ? `total ${Number(value) + promptModifier}` : 'enter roll'})
+            CON save bonus (added when you submit):{' '}
+            <span className="font-semibold text-emerald-400">
+              {conSaveMod >= 0 ? `+${conSaveMod}` : conSaveMod}
+            </span>
+          </p>
+        )}
+        {!isConcentration && promptModifier !== 0 && (
+          <p className="text-xs text-muted-foreground">
+            Modifier:{' '}
+            <span className="font-semibold text-emerald-400">
+              {promptModifier >= 0 ? `+${promptModifier}` : promptModifier}
+            </span>
+            {previewTotal !== null && (
+              <>
+                {' '}
+                <span className="text-muted-foreground">→ total {previewTotal}</span>
+              </>
+            )}
           </p>
         )}
         <Input
           type="number"
           min={1}
-          max={dieSides}
-          placeholder={`1–${dieSides}`}
+          max={rollCap}
+          placeholder={primaryD20 ? `d20 (1–${rollCap})` : `1–${rollCap}`}
           value={value}
           onChange={(e) => setValue(e.target.value)}
           className="text-center text-xl font-bold h-12"
@@ -175,41 +368,43 @@ function GenericDicePrompt({
         />
       </div>
 
-      {isStructuredSkillCheck && inspirationAvailable && (
-        <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
-          <input
-            type="checkbox"
-            checked={spendInspiration}
-            onChange={(e) => {
-              setSpendInspiration(e.target.checked);
-              if (!e.target.checked) setD20b('');
-            }}
-            className="h-4 w-4 rounded border-border"
+      {needsTwoD20 && (
+        <div className="space-y-1">
+          <label className="text-xs font-medium text-muted-foreground">Second d20</label>
+          <Input
+            type="number"
+            min={1}
+            max={rollCap}
+            placeholder={`1–${rollCap}`}
+            value={d20b}
+            onChange={(e) => setD20b(e.target.value)}
+            className="text-center text-lg font-bold h-11"
           />
-          Spend inspiration for advantage (roll twice, take higher)
-        </label>
+        </div>
       )}
 
-      {isStructuredSkillCheck && spendInspiration && (
-        <Input
-          type="number"
-          min={1}
-          max={dieSides}
-          placeholder={`1–${dieSides}`}
-          value={d20b}
-          onChange={(e) => setD20b(e.target.value)}
-          className="text-center text-lg font-bold h-11"
-        />
-      )}
+      {isConcentration &&
+        previewConTotal !== null &&
+        typeof prompt.meta?.dc === 'number' && (
+          <p className="text-xs text-zinc-400 text-center">
+            Check total {previewConTotal} vs DC {prompt.meta.dc as number}
+          </p>
+        )}
 
       {deathSaveMutation.isError && (
         <p className="text-xs text-red-400">Failed to record save. Try again.</p>
+      )}
+      {concentrationMutation.isError && (
+        <p className="text-xs text-red-400">Failed to record concentration save. Try again.</p>
       )}
       {perceptionCheckMutation.isError && (
         <p className="text-xs text-red-400">Failed to submit perception check.</p>
       )}
       {skillCheckMutation.isError && (
         <p className="text-xs text-red-400">Failed to submit check. Verify totals.</p>
+      )}
+      {submitResultMutation.isError && (
+        <p className="text-xs text-red-400">Failed to submit roll. Try again.</p>
       )}
       {resultText && (
         <p className="text-xs text-emerald-400">{resultText}</p>
@@ -219,14 +414,20 @@ function GenericDicePrompt({
         type="submit"
         className="w-full"
         disabled={
-          !value
+          !firstDieOk
+          || !secondDieOk
           || deathSaveMutation.isPending
+          || concentrationMutation.isPending
           || perceptionCheckMutation.isPending
           || skillCheckMutation.isPending
-          || Boolean(isStructuredSkillCheck && spendInspiration && !d20b.trim())
+          || submitResultMutation.isPending
         }
       >
-        {deathSaveMutation.isPending || perceptionCheckMutation.isPending || skillCheckMutation.isPending
+        {deathSaveMutation.isPending
+        || concentrationMutation.isPending
+        || perceptionCheckMutation.isPending
+        || skillCheckMutation.isPending
+        || submitResultMutation.isPending
           ? 'Recording…'
           : 'Confirm'}
       </Button>
@@ -238,8 +439,24 @@ export function DicePromptSheet({
   campaignId: campaignIdProp,
   combatants: combatantsProp,
 }: DicePromptSheetProps = {}) {
-  const { activeDicePrompt, setDicePrompt, activeCampaignId, activeEncounterId } =
+  const { activeDicePrompt, setDicePrompt, activeCampaignId, activeEncounterId, dicePromptAwaitingDm } =
     useDndStore();
+  const qc = useQueryClient();
+  const activePromptRef = useRef(activeDicePrompt);
+  activePromptRef.current = activeDicePrompt;
+
+  function handleClose() {
+    // Prevent closing while waiting for the DM to dismiss
+    if (dicePromptAwaitingDm) return;
+
+    const pendingId = activePromptRef.current?.meta?.pendingPromptId;
+    const cid = campaignIdProp ?? activeCampaignId ?? '';
+    if (typeof pendingId === 'string' && pendingId && cid) {
+      campaigns.clearPendingDicePrompt(cid, pendingId).catch(() => {});
+      qc.invalidateQueries({ queryKey: ['dice-prompts', 'pending', cid] });
+    }
+    setDicePrompt(null);
+  }
 
   const campaignId = campaignIdProp ?? activeCampaignId ?? '';
   const encounterId = activeDicePrompt?.encounterId ?? activeEncounterId ?? '';
@@ -259,10 +476,12 @@ export function DicePromptSheet({
 
   function getTitle(): string {
     if (!activeDicePrompt) return '';
+    if (dicePromptAwaitingDm) return 'Awaiting DM';
     switch (activeDicePrompt.type) {
       case 'initiative': return 'Roll Initiative';
       case 'attack':     return activeDicePrompt.label || 'Make an Attack';
-      case 'save':       return 'Death Saving Throw';
+      case 'save':
+        return activeDicePrompt.label || 'Saving throw';
       case 'check':      return activeDicePrompt.label || 'Ability Check';
       case 'custom':     return activeDicePrompt.label || 'Roll Dice';
       default:           return activeDicePrompt.label || 'Roll Dice';
@@ -272,7 +491,7 @@ export function DicePromptSheet({
   if (!campaignId) return null;
 
   return (
-    <Sheet open={isOpen} onOpenChange={(open) => { if (!open) setDicePrompt(null); }}>
+    <Sheet open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
       <SheetContent
         side="bottom"
         className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90vh] overflow-y-auto"

@@ -2,6 +2,7 @@
 
 import { queryClient } from './queryClient';
 import { queryKeys } from './queryClient';
+import { getApiOrigin } from './api';
 import { useDndStore } from '@/store';
 import type { DicePrompt, OpportunityAttackOffer } from '@/store';
 
@@ -123,6 +124,15 @@ function dispatch(ev: AppSyncEvent) {
           ev.payload.encounterId as string,
         ),
       });
+      const characterId = ev.payload.characterId as string | undefined;
+      if (characterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, characterId),
+        });
+      }
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.characters.list(campaignId),
+      });
       break;
     }
     case 'encounter.engagement_changed': {
@@ -180,6 +190,12 @@ function dispatch(ev: AppSyncEvent) {
           campaignId,
           ev.payload.characterId as string,
         ),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.party.passives(campaignId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.all(campaignId),
       });
       break;
     }
@@ -241,6 +257,21 @@ function dispatch(ev: AppSyncEvent) {
         break;
       }
       store.setDicePrompt(prompt);
+      break;
+    }
+
+    // Player submitted a roll result — DM invalidates active results query
+    case 'dice.prompt_result': {
+      const { campaignId: cid } = ev.payload as { campaignId: string };
+      queryClient.invalidateQueries({ queryKey: ['dice-prompts', 'active', cid] });
+      break;
+    }
+
+    // DM dismissed all prompts — clear player sheet
+    case 'dice.prompts_dismissed': {
+      const { campaignId: cid } = ev.payload as { campaignId: string };
+      store.setDicePrompt(null);
+      queryClient.invalidateQueries({ queryKey: ['dice-prompts', 'pending', cid] });
       break;
     }
 
@@ -468,9 +499,9 @@ function connectSocketIO(channel: string) {
 
   store.setWsStatus('connecting');
 
-  // Derive the server origin from the API URL (strip /v1 path)
-  const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001/v1';
-  const origin = apiUrl.replace(/\/v1\/?$/, '');
+  // getApiOrigin() rewrites localhost → current page hostname so phone/LAN
+  // access works correctly (same logic api.ts uses for fetch calls).
+  const origin = getApiOrigin();
 
   import('socket.io-client').then(({ io }) => {
     const socket = io(origin, { path: '/ws', transports: ['websocket'] });

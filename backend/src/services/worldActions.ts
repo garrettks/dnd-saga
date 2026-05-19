@@ -1950,6 +1950,10 @@ async function setInspiration(
     `UPDATE characters SET inspiration = $1, updated_at = NOW() WHERE id = $2`,
     [granted, p.characterId]
   );
+  await publish(ctx.campaignId, 'character.resources_updated', {
+    campaignId: ctx.campaignId,
+    characterId: p.characterId,
+  });
 
   const reason = p.reason ? ` (${p.reason})` : '';
   const event = await emitTimelineEvent({

@@ -3,10 +3,11 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
-import { MapPin, ScrollText, Sparkles } from 'lucide-react';
-import { locations, locationDetails, skillCheckRequests, quests } from '@/lib/api';
+import { MapPin, ScrollText, Sparkles, Zap } from 'lucide-react';
+import { locations, locationDetails, skillCheckRequests, quests, characters } from '@/lib/api';
 import type { LocationDetailRow, SkillCheckRequestRow } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
+import { SpellSlotPips } from '@/components/character/SpellSlotPips';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -99,6 +100,35 @@ export function PlayerGameplayCard({ campaignId, sessionId, characterId }: Props
       ),
     [myRequests]
   );
+
+  const { data: charDetail } = useQuery({
+    queryKey: characterId
+      ? queryKeys.characters.detail(campaignId, characterId)
+      : ['characters', campaignId, 'none'],
+    queryFn: () => characters.get(campaignId, characterId!),
+    enabled: !!characterId,
+  });
+
+  const slotLevels = useMemo(() => {
+    if (!charDetail?.spellSlotsMax) return [];
+    return Object.entries(charDetail.spellSlotsMax)
+      .map(([lvl, max]) => ({ level: Number(lvl), max: Number(max) }))
+      .filter((s) => s.max > 0)
+      .sort((a, b) => a.level - b.level);
+  }, [charDetail]);
+
+  const slotMutation = useMutation({
+    mutationFn: (newSlots: Record<string, number>) =>
+      characters.updateResources(campaignId, characterId!, { spellSlots: newSlots }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId!) });
+    },
+  });
+
+  function handleSlotToggle(level: number, newCurrent: number) {
+    const current = charDetail?.spellSlots ?? {};
+    slotMutation.mutate({ ...current, [String(level)]: newCurrent });
+  }
 
   const createRequestMut = useMutation({
     mutationFn: () =>
@@ -247,6 +277,35 @@ export function PlayerGameplayCard({ campaignId, sessionId, characterId }: Props
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {slotLevels.length > 0 && (
+        <div className="rounded-lg border border-border bg-card p-4 space-y-2">
+          <div className="flex items-center gap-1.5">
+            <Zap className="h-4 w-4 text-blue-400" />
+            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+              Spell slots
+            </p>
+          </div>
+          <div className="space-y-1">
+            {slotLevels.map(({ level, max }) => {
+              const ordinals = ['1st','2nd','3rd','4th','5th','6th','7th','8th','9th'];
+              const current = Number(charDetail?.spellSlots?.[String(level)] ?? max);
+              return (
+                <div key={level} className="flex items-center gap-3">
+                  <span className="text-xs text-muted-foreground w-7 shrink-0">{ordinals[level - 1]}</span>
+                  <SpellSlotPips
+                    level={level}
+                    current={current}
+                    max={max}
+                    onToggle={(val) => handleSlotToggle(level, val)}
+                    isUpdating={slotMutation.isPending}
+                  />
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
 

@@ -74,6 +74,8 @@ interface DndStore {
   // UI state
   activeDicePrompt: DicePrompt | null;
   setDicePrompt: (prompt: DicePrompt | null) => void;
+  dicePromptAwaitingDm: boolean;
+  setDicePromptAwaitingDm: (v: boolean) => void;
   opportunityOffers: OpportunityAttackOffer[];
   pushOpportunityOffer: (offer: OpportunityAttackOffer) => void;
   dismissOpportunityOffer: (threatenerId: string, moverId: string) => void;
@@ -87,8 +89,8 @@ interface DndStore {
   dmDraftId: string | null;
   setDmDraftId: (draftId: string | null) => void;
   /** When opening the DM assistant from combat, start on Table log (narrate tab value). */
-  dmAssistTab: 'ask' | 'narrate';
-  setDmAssistTab: (tab: 'ask' | 'narrate') => void;
+  dmAssistTab: 'ask' | 'narrate' | 'build';
+  setDmAssistTab: (tab: 'ask' | 'narrate' | 'build') => void;
   assistantBubblePosition: AssistantBubblePosition;
   assistantOpen: boolean;
   setAssistantBubblePosition: (position: AssistantBubblePosition) => void;
@@ -137,7 +139,10 @@ export const useDndStore = create<DndStore>()(
 
       // UI state
       activeDicePrompt: null,
-      setDicePrompt: (prompt) => set({ activeDicePrompt: prompt }),
+      setDicePrompt: (prompt) =>
+        set({ activeDicePrompt: prompt, ...(prompt === null ? { dicePromptAwaitingDm: false } : {}) }),
+      dicePromptAwaitingDm: false,
+      setDicePromptAwaitingDm: (v) => set({ dicePromptAwaitingDm: v }),
       opportunityOffers: [],
       pushOpportunityOffer: (offer) =>
         set((state) => ({

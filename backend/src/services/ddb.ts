@@ -1,7 +1,9 @@
 // Shared D&D Beyond character parsing utilities.
 // Used by both the live sync endpoint (characters.ts) and the
 // DM JSON import endpoint (members.ts).
+import type { QueryResult, QueryResultRow } from 'pg';
 import { computeDdbSnapshot } from './ddbCompute';
+import { query } from '../db/client';
 
 export interface DdbAbilityScore { value: number }
 export interface DdbModifier {
@@ -74,6 +76,15 @@ export interface DdbTraits {
   appearance?: string | null;
 }
 
+export interface DdbNotes {
+  backstory?: string | null;
+  allies?: string | null;
+  enemies?: string | null;
+  treasures?: string | null;
+  personalPossessions?: string | null;
+  otherHoldings?: string | null;
+}
+
 export interface DdbCharacterData {
   id: number;
   name: string;
@@ -102,6 +113,7 @@ export interface DdbCharacterData {
   feats?: DdbFeat[];
   alignmentId?: number | null;
   traits?: DdbTraits | null;
+  notes?: DdbNotes | null;
   currencies: { cp: number; sp: number; ep: number; gp: number; pp: number };
   spells: { class?: DdbSpell[]; known?: DdbSpell[]; race?: DdbSpell[]; feat?: DdbSpell[]; item?: DdbSpell[]; background?: DdbSpell[] };
   inventory: DdbItem[];
@@ -467,6 +479,7 @@ export function mapDdbToCharacter(d: DdbCharacterData) {
     proficiencies: JSON.stringify(proficiencies),
     multiclass: JSON.stringify(multiclass),
     personality: JSON.stringify(personality),
+    backstory: d.notes?.backstory?.trim() || null,
     // Raw objects are handy for callers that want to feed the embeddings
     // pipeline directly without re-parsing JSON.
     _traits: traits,
@@ -483,4 +496,335 @@ export function extractDdbData(raw: unknown): DdbCharacterData {
     return obj.data as DdbCharacterData;
   }
   return obj as unknown as DdbCharacterData;
+}
+
+interface CombatSyncRunner {
+  query<T extends QueryResultRow = QueryResultRow>(text: string, params?: unknown[]): Promise<QueryResult<T>>;
+}
+const defaultCombatSyncRunner: CombatSyncRunner = { query };
+
+interface DdbWeaponSyncRow {
+  sourceRef: string;
+  name: string;
+  category: string | null;
+  damage: string | null;
+  damageType: string | null;
+  rangeNormal: number | null;
+  rangeLong: number | null;
+  properties: string[];
+  sourceData: Record<string, unknown>;
+  displayOrder: number;
+  equipped: boolean;
+  abilityModifier: 'str' | 'dex';
+  proficient: boolean;
+}
+
+interface DdbActionSyncRow {
+  sourceRef: string;
+  name: string;
+  abilityModifier: 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha' | 'none';
+  proficient: boolean;
+  damage: string | null;
+  damageType: string | null;
+  isMelee: boolean;
+  rangeNormal: number | null;
+  rangeLong: number | null;
+  properties: string[];
+  isSpell: boolean;
+  sourceData: Record<string, unknown>;
+  displayOrder: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+function asNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function ddbSlug(input: string): string {
+  return input.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'item';
+}
+
+function abilityByStatId(value: unknown): DdbActionSyncRow['abilityModifier'] {
+  switch (value) {
+    case 1: return 'str';
+    case 2: return 'dex';
+    case 3: return 'con';
+    case 4: return 'int';
+    case 5: return 'wis';
+    case 6: return 'cha';
+    default: return 'none';
+  }
+}
+
+function damageTypeById(value: unknown): string | null {
+  switch (value) {
+    case 1: return 'bludgeoning';
+    case 2: return 'piercing';
+    case 3: return 'slashing';
+    case 4: return 'necrotic';
+    case 5: return 'radiant';
+    case 6: return 'lightning';
+    case 7: return 'thunder';
+    case 8: return 'fire';
+    case 9: return 'cold';
+    case 10: return 'poison';
+    case 11: return 'psychic';
+    case 12: return 'acid';
+    case 13: return 'force';
+    default: return null;
+  }
+}
+
+function extractProperties(def: Record<string, unknown>): string[] {
+  const props = Array.isArray(def.properties) ? def.properties : [];
+  return props
+    .map((p) => asRecord(p)?.name)
+    .filter((name): name is string => typeof name === 'string' && name.trim().length > 0);
+}
+
+function extractDdbWeapons(d: DdbCharacterData): DdbWeaponSyncRow[] {
+  const out: DdbWeaponSyncRow[] = [];
+  let displayOrder = 0;
+
+  for (const item of d.inventory ?? []) {
+    const rawItem = item as unknown as Record<string, unknown>;
+    const def = asRecord(rawItem.definition);
+    if (!def || asString(def.filterType)?.toLowerCase() !== 'weapon') continue;
+
+    const name = asString(def.name) ?? 'Weapon';
+    const damage = asRecord(def.damage);
+    const properties = extractProperties(def);
+    const attackType = asNumber(def.attackType);
+    const rangeNormal = asNumber(def.range);
+    const rangeLong = asNumber(def.longRange);
+    const sourceId =
+      asString(rawItem.id) ??
+      asString(rawItem.entityId) ??
+      asString(def.id) ??
+      asString(def.slug) ??
+      `${ddbSlug(name)}-${displayOrder}`;
+
+    const isRanged = attackType === 2;
+    const finesse = properties.some((p) => p.toLowerCase() === 'finesse');
+
+    out.push({
+      sourceRef: `inventory:${sourceId}`,
+      name,
+      category: asString(def.type) ?? asString(def.category) ?? null,
+      damage: asString(damage?.diceString)
+        ?? (asNumber(damage?.diceCount) && asNumber(damage?.diceValue)
+          ? `${asNumber(damage?.diceCount)}d${asNumber(damage?.diceValue)}`
+          : null),
+      damageType: asString(damage?.damageType)?.toLowerCase() ?? null,
+      rangeNormal,
+      rangeLong,
+      properties,
+      sourceData: { item: rawItem },
+      displayOrder: displayOrder++,
+      equipped: Boolean(rawItem.equipped),
+      abilityModifier: isRanged && !finesse ? 'dex' : 'str',
+      proficient: true,
+    });
+  }
+
+  return out;
+}
+
+function extractDdbActions(d: DdbCharacterData): DdbActionSyncRow[] {
+  const out: DdbActionSyncRow[] = [];
+  let displayOrder = 1000;
+
+  for (const [bucketName, bucket] of Object.entries(d.actions ?? {})) {
+    for (const action of bucket ?? []) {
+      const raw = action as Record<string, unknown>;
+      const name = asString(raw.name);
+      if (!name) continue;
+      if (!raw.displayAsAttack && !raw.attackTypeRange) continue;
+
+      const dice = asRecord(raw.dice);
+      const diceString = asString(dice?.diceString)
+        ?? (asNumber(dice?.diceCount) && asNumber(dice?.diceValue)
+          ? `${asNumber(dice?.diceCount)}d${asNumber(dice?.diceValue)}`
+          : null);
+      const range = asRecord(raw.range);
+      const attackTypeRange = asNumber(raw.attackTypeRange);
+      const sourceId =
+        asString(raw.id) ??
+        asString(raw.componentId) ??
+        `${bucketName}:${ddbSlug(name)}:${displayOrder}`;
+
+      out.push({
+        sourceRef: `action:${sourceId}`,
+        name,
+        abilityModifier: abilityByStatId(raw.abilityModifierStatId),
+        proficient: raw.isProficient === true,
+        damage: diceString,
+        damageType: damageTypeById(raw.damageTypeId),
+        isMelee: attackTypeRange !== 2,
+        rangeNormal: asNumber(range?.range) ?? asNumber(raw.range),
+        rangeLong: asNumber(range?.longRange) ?? asNumber(raw.longRange),
+        properties: [],
+        isSpell: bucketName === 'spell',
+        sourceData: { bucket: bucketName, action: raw },
+        displayOrder: displayOrder++,
+      });
+    }
+  }
+
+  return out;
+}
+
+async function upsertDdbWeapon(
+  runner: CombatSyncRunner,
+  characterId: string,
+  campaignId: string,
+  weapon: DdbWeaponSyncRow,
+): Promise<string> {
+  const { rows: [row] } = await runner.query<{ id: string }>(
+    `INSERT INTO character_weapons (
+       character_id, campaign_id, name, category, damage, damage_type,
+       range_normal, range_long, properties, notes, display_order,
+       source, source_ref, source_synced_at, source_data, is_customized
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10,
+       'ddb', $11, NOW(), $12::jsonb, FALSE
+     )
+     ON CONFLICT (character_id, campaign_id, source, source_ref)
+       WHERE source_ref IS NOT NULL
+     DO UPDATE SET
+       source_synced_at = NOW(),
+       source_data = EXCLUDED.source_data,
+       name = CASE WHEN character_weapons.is_customized THEN character_weapons.name ELSE EXCLUDED.name END,
+       category = CASE WHEN character_weapons.is_customized THEN character_weapons.category ELSE EXCLUDED.category END,
+       damage = CASE WHEN character_weapons.is_customized THEN character_weapons.damage ELSE EXCLUDED.damage END,
+       damage_type = CASE WHEN character_weapons.is_customized THEN character_weapons.damage_type ELSE EXCLUDED.damage_type END,
+       range_normal = CASE WHEN character_weapons.is_customized THEN character_weapons.range_normal ELSE EXCLUDED.range_normal END,
+       range_long = CASE WHEN character_weapons.is_customized THEN character_weapons.range_long ELSE EXCLUDED.range_long END,
+       properties = CASE WHEN character_weapons.is_customized THEN character_weapons.properties ELSE EXCLUDED.properties END,
+       display_order = CASE WHEN character_weapons.is_customized THEN character_weapons.display_order ELSE EXCLUDED.display_order END,
+       updated_at = NOW()
+     RETURNING id`,
+    [
+      characterId, campaignId, weapon.name, weapon.category, weapon.damage, weapon.damageType,
+      weapon.rangeNormal, weapon.rangeLong, weapon.properties, weapon.displayOrder,
+      weapon.sourceRef, JSON.stringify(weapon.sourceData),
+    ],
+  );
+  return row.id;
+}
+
+async function upsertDdbAttackProfile(
+  runner: CombatSyncRunner,
+  characterId: string,
+  campaignId: string,
+  input: {
+    sourceRef: string;
+    weaponId: string | null;
+    name: string;
+    abilityModifier: DdbActionSyncRow['abilityModifier'];
+    proficient: boolean;
+    damage: string | null;
+    damageType: string | null;
+    isMelee: boolean;
+    rangeNormal: number | null;
+    rangeLong: number | null;
+    properties: string[];
+    isSpell: boolean;
+    sourceData: Record<string, unknown>;
+    displayOrder: number;
+  },
+): Promise<void> {
+  await runner.query(
+    `INSERT INTO character_attack_profiles (
+       character_id, campaign_id, weapon_id, name,
+       ability_modifier, proficient, attack_bonus_override,
+       damage, damage_type, secondary_damage, secondary_damage_type,
+       is_melee, range_normal, range_long, aoe_type, aoe_size,
+       properties, is_spell, save_ability, save_dc_override, notes,
+       display_order, source, source_ref, source_synced_at, source_data, is_customized
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, NULL, $7, $8, NULL, NULL,
+       $9, $10, $11, NULL, NULL, $12, $13, NULL, NULL, NULL,
+       $14, 'ddb', $15, NOW(), $16::jsonb, FALSE
+     )
+     ON CONFLICT (character_id, campaign_id, source, source_ref)
+       WHERE source_ref IS NOT NULL
+     DO UPDATE SET
+       source_synced_at = NOW(),
+       source_data = EXCLUDED.source_data,
+       weapon_id = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.weapon_id ELSE EXCLUDED.weapon_id END,
+       name = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.name ELSE EXCLUDED.name END,
+       ability_modifier = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.ability_modifier ELSE EXCLUDED.ability_modifier END,
+       proficient = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.proficient ELSE EXCLUDED.proficient END,
+       damage = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.damage ELSE EXCLUDED.damage END,
+       damage_type = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.damage_type ELSE EXCLUDED.damage_type END,
+       is_melee = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.is_melee ELSE EXCLUDED.is_melee END,
+       range_normal = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.range_normal ELSE EXCLUDED.range_normal END,
+       range_long = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.range_long ELSE EXCLUDED.range_long END,
+       properties = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.properties ELSE EXCLUDED.properties END,
+       is_spell = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.is_spell ELSE EXCLUDED.is_spell END,
+       display_order = CASE WHEN character_attack_profiles.is_customized THEN character_attack_profiles.display_order ELSE EXCLUDED.display_order END,
+       updated_at = NOW()`,
+    [
+      characterId, campaignId, input.weaponId, input.name, input.abilityModifier, input.proficient,
+      input.damage, input.damageType, input.isMelee, input.rangeNormal, input.rangeLong,
+      input.properties, input.isSpell, input.displayOrder, input.sourceRef,
+      JSON.stringify(input.sourceData),
+    ],
+  );
+}
+
+export async function syncDdbCombatConfig(
+  characterId: string,
+  campaignId: string,
+  ddbRaw: DdbCharacterData,
+  runner: CombatSyncRunner = defaultCombatSyncRunner,
+): Promise<{ weapons: number; attackProfiles: number }> {
+  const weapons = extractDdbWeapons(ddbRaw);
+  const weaponIdsBySourceRef = new Map<string, string>();
+
+  for (const weapon of weapons) {
+    const id = await upsertDdbWeapon(runner, characterId, campaignId, weapon);
+    weaponIdsBySourceRef.set(weapon.sourceRef, id);
+    if (weapon.equipped) {
+      await upsertDdbAttackProfile(runner, characterId, campaignId, {
+        sourceRef: `weapon-attack:${weapon.sourceRef}`,
+        weaponId: id,
+        name: weapon.name,
+        abilityModifier: weapon.abilityModifier,
+        proficient: weapon.proficient,
+        damage: null,
+        damageType: null,
+        isMelee: !weapon.rangeNormal || weapon.rangeNormal <= 5,
+        rangeNormal: null,
+        rangeLong: null,
+        properties: [],
+        isSpell: false,
+        sourceData: weapon.sourceData,
+        displayOrder: weapon.displayOrder,
+      });
+    }
+  }
+
+  const actions = extractDdbActions(ddbRaw);
+  for (const action of actions) {
+    await upsertDdbAttackProfile(runner, characterId, campaignId, {
+      ...action,
+      weaponId: null,
+    });
+  }
+
+  return {
+    weapons: weapons.length,
+    attackProfiles: weapons.filter((w) => w.equipped).length + actions.length,
+  };
 }

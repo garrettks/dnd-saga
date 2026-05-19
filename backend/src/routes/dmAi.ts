@@ -8,13 +8,16 @@ import { assertRole } from './campaigns';
 import { createChatProvider } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
 import { clampHistory } from '../services/chatContext';
-import { bulkApply, WorldActionSchema } from '../services/worldActions';
+import { applyAction, bulkApply, WorldActionSchema } from '../services/worldActions';
 import { resolveCharacterByName } from '../services/characterNameResolver';
 import {
   getOrCreateOpenDraft,
   runDmNarrationExtract,
 } from '../services/dmNarrationExtract';
 import { publish } from '../events';
+import { indexLocation, reindexNpcFromDatabase } from '../services/campaignEmbeddingWrites';
+import { emitTimelineEvent } from '../services/timeline';
+import { runWorldBuildChat } from '../services/worldBuildChat';
 
 const router = Router({ mergeParams: true });
 
@@ -536,6 +539,205 @@ router.post('/drafts/:draftId/apply', requireAuth, async (req: AuthRequest, res:
   });
 
   res.json({ draftId, outcomes });
+});
+
+// ─── World Builder ───────────────────────────────────────────────────────────
+
+const BuildSchema = z.object({
+  message: z.string().min(1).max(4000),
+  conversationHistory: z.array(z.object({
+    role: z.enum(['user', 'assistant']),
+    content: z.string().min(1).max(4000),
+  })).max(20).default([]),
+  entityHint: z.enum(['location', 'npc', 'location_detail']).optional(),
+});
+
+const BuildApplyLocationSchema = z.object({
+  name: z.string().min(1).max(100),
+  description: z.string().optional(),
+  parentLocationId: z.string().uuid().optional(),
+  notes: z.string().optional(),
+  dmNotes: z.string().optional(),
+  showInWorldRoster: z.boolean().optional(),
+});
+
+const BuildApplyNpcSchema = z.object({
+  name: z.string().min(1).max(100),
+  description: z.string().optional(),
+  locationId: z.string().uuid().optional(),
+  notes: z.string().optional(),
+  dmNotes: z.string().optional(),
+  showInWorldRoster: z.boolean().optional(),
+  travelsWithParty: z.boolean().optional(),
+});
+
+const BuildApplyLocationDetailSchema = z.object({
+  name: z.string().min(1).max(200),
+  locationId: z.string().uuid(),
+  visibleSummary: z.string().max(2000).optional(),
+  hiddenDescription: z.string().max(5000).optional(),
+  skill: z.enum([
+    'perception', 'investigation', 'arcana', 'history', 'nature',
+    'religion', 'insight', 'medicine', 'survival', 'other',
+  ]).optional(),
+  dc: z.number().int().min(1).max(40).optional(),
+});
+
+const BuildApplySchema = z.object({
+  kind: z.enum(['location', 'npc', 'location_detail']),
+  payload: z.record(z.unknown()),
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/build
+router.post('/build', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+  const body = BuildSchema.parse(req.body ?? {});
+
+  res.status(200);
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeEvent = (event: Record<string, unknown>) => {
+    res.write(JSON.stringify(event) + '\n');
+  };
+
+  try {
+    await runWorldBuildChat(
+      {
+        campaignId,
+        message: body.message,
+        conversationHistory: body.conversationHistory,
+        entityHint: body.entityHint,
+      },
+      {
+        onStatus: (message) => writeEvent({ type: 'status', message }),
+        onChunk: (text) => writeEvent({ type: 'chunk', text }),
+        onProposal: (proposal) => writeEvent({ type: 'proposal', proposal }),
+      }
+    );
+    writeEvent({ type: 'done' });
+  } catch (err) {
+    writeEvent({
+      type: 'error',
+      message: err instanceof Error ? err.message : 'World build failed',
+    });
+  } finally {
+    res.end();
+  }
+});
+
+// POST /v1/campaigns/:campaignId/dm-ai/build/apply
+router.post('/build/apply', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const dmUserId = req.user!.userId;
+  await assertRole(dmUserId, campaignId, 'dm');
+
+  const { kind, payload } = BuildApplySchema.parse(req.body ?? {});
+
+  if (kind === 'location') {
+    const body = BuildApplyLocationSchema.parse(payload);
+    const showWorld = body.showInWorldRoster ?? false;
+
+    const { rows: [location] } = await query<{ id: string; name: string }>(
+      `INSERT INTO locations (campaign_id, name, description, parent_location_id, notes, dm_notes, is_current_party_location, show_in_world_roster)
+       VALUES ($1,$2,$3,$4,$5,$6,FALSE,$7)
+       RETURNING id, name`,
+      [campaignId, body.name, body.description ?? null, body.parentLocationId ?? null,
+       body.notes ?? null, body.dmNotes ?? null, showWorld]
+    );
+
+    indexLocation({
+      campaignId,
+      locationId: location.id,
+      name: body.name,
+      description: body.description ?? null,
+      notes: body.notes ?? null,
+      dmNotes: body.dmNotes ?? null,
+      isCurrent: false,
+    });
+
+    await emitTimelineEvent({
+      campaignId,
+      category: 'adventuring',
+      eventType: 'dm_note',
+      actor: { userId: dmUserId },
+      visibility: 'dm_only',
+      originatedVia: 'dm_ai_build',
+      summary: `DM created location: ${body.name}`,
+      data: { locationId: location.id },
+      refs: [{ entityType: 'location', entityId: location.id, label: body.name }],
+    });
+
+    await publish(campaignId, 'world.location_created', { locationId: location.id, name: location.name });
+    return res.status(201).json({ id: location.id, name: location.name });
+  }
+
+  if (kind === 'npc') {
+    const body = BuildApplyNpcSchema.parse(payload);
+    const travels = body.travelsWithParty ?? false;
+    const showInWorldRoster = travels ? true : (body.showInWorldRoster ?? false);
+
+    const { rows: [npc] } = await query<{ id: string; name: string }>(
+      `INSERT INTO npcs (campaign_id, name, description, status, location_id, notes, dm_notes, show_in_world_roster, travels_with_party)
+       VALUES ($1,$2,$3,'alive',$4,$5,$6,$7,$8)
+       RETURNING id, name`,
+      [campaignId, body.name, body.description ?? null, body.locationId ?? null,
+       body.notes ?? null, body.dmNotes ?? null, showInWorldRoster, travels]
+    );
+
+    await reindexNpcFromDatabase(campaignId, npc.id);
+
+    await emitTimelineEvent({
+      campaignId,
+      category: 'adventuring',
+      eventType: 'npc_introduced',
+      actor: { userId: dmUserId },
+      visibility: 'dm_only',
+      originatedVia: 'dm_ai_build',
+      summary: `DM created NPC: ${body.name}`,
+      data: { npcId: npc.id, locationId: body.locationId ?? null },
+      refs: [{ entityType: 'npc', entityId: npc.id, label: body.name }],
+    });
+
+    await publish(campaignId, 'world.npc_created', { npcId: npc.id, name: npc.name });
+    return res.status(201).json({ id: npc.id, name: npc.name });
+  }
+
+  if (kind === 'location_detail') {
+    const body = BuildApplyLocationDetailSchema.parse(payload);
+
+    const action = WorldActionSchema.parse({
+      kind: 'create_location_detail',
+      payload: {
+        locationId: body.locationId,
+        name: body.name,
+        visibleSummary: body.visibleSummary,
+        hiddenDescription: body.hiddenDescription,
+        skill: body.skill ?? 'perception',
+        dc: body.dc ?? null,
+        questId: null,
+      },
+    });
+
+    const result = await applyAction(action, {
+      campaignId,
+      actorUserId: dmUserId,
+      originatedVia: 'dm_ai_build',
+    });
+
+    await publish(campaignId, 'world.location_detail_created', {
+      detailId: result.resultId,
+      locationId: body.locationId,
+    });
+
+    return res.status(201).json({ id: result.resultId, name: body.name });
+  }
+
+  throw new AppError(400, 'Unknown kind');
 });
 
 export default router;

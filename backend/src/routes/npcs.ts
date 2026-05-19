@@ -3,13 +3,49 @@ import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
 import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
-import { query } from '../db/client';
+import { getClient, query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
 import { reindexNpcFromDatabase, removeNpc } from '../services/campaignEmbeddingWrites';
+import { reindexCharacter } from './characters';
 import { emitTimelineEvent } from '../services/timeline';
 
 const router = Router({ mergeParams: true });
+
+function numberFromProfile(
+  profile: Record<string, unknown> | null,
+  keys: string[],
+  fallback: number | null = null,
+): number | null {
+  if (!profile) return fallback;
+  for (const key of keys) {
+    const raw = profile[key];
+    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+    if (typeof raw === 'string') {
+      const parsed = Number.parseInt(raw, 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return fallback;
+}
+
+function stringFromProfile(profile: Record<string, unknown> | null, keys: string[]): string | null {
+  if (!profile) return null;
+  for (const key of keys) {
+    const raw = profile[key];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return null;
+}
+
+function arrayFromProfile(profile: Record<string, unknown> | null, keys: string[]): unknown[] | null {
+  if (!profile) return null;
+  for (const key of keys) {
+    const raw = profile[key];
+    if (Array.isArray(raw)) return raw;
+  }
+  return null;
+}
 
 const StatBlockRefSchema = z
   .object({
@@ -60,6 +96,7 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
             (n.dm_notes IS NOT NULL) AS "dmNotesAvailable",
             n.show_in_world_roster AS "showInWorldRoster",
             n.travels_with_party AS "travelsWithParty",
+            n.linked_character_id AS "linkedCharacterId",
             CASE
               WHEN n.stat_block_profile IS NOT NULL AND jsonb_typeof(n.stat_block_profile) = 'object'
               THEN NULLIF(TRIM(BOTH ' · ' FROM CONCAT_WS(' · ',
@@ -157,7 +194,8 @@ router.get('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => {
             stat_block_profile AS "statBlockProfile",
             (stat_block_profile IS NOT NULL AND stat_block_profile != 'null'::jsonb) AS "hasStatBlock",
             show_in_world_roster AS "showInWorldRoster",
-            travels_with_party AS "travelsWithParty"
+            travels_with_party AS "travelsWithParty",
+            linked_character_id AS "linkedCharacterId"
      FROM npcs WHERE id = $1 AND campaign_id = $2`,
     [npcId, campaignId]
   );
@@ -199,6 +237,187 @@ router.get('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => {
   );
 
   res.json({ ...npc, dispositions });
+});
+
+const PromoteNpcSchema = z.object({
+  assignedUserId: z.string().uuid().nullable().optional(),
+});
+
+// POST /v1/campaigns/:campaignId/npcs/:npcId/promote-to-party
+router.post('/:npcId/promote-to-party', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, npcId } = req.params;
+  const userId = req.user!.userId;
+  await assertRole(userId, campaignId, 'dm');
+  const body = PromoteNpcSchema.parse(req.body ?? {});
+
+  if (body.assignedUserId) {
+    const { rows: [member] } = await query<{ ok: number }>(
+      `SELECT 1 AS ok
+         FROM campaign_members
+        WHERE campaign_id = $1 AND user_id = $2 AND role = 'player'`,
+      [campaignId, body.assignedUserId]
+    );
+    if (!member) throw new AppError(400, 'Assigned user must be a player in this campaign');
+  }
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const { rows: [npc] } = await client.query<{
+      npcId: string;
+      name: string;
+      notes: string | null;
+      statBlockProfile: Record<string, unknown> | null;
+      linkedCharacterId: string | null;
+    }>(
+      `SELECT id AS "npcId",
+              name,
+              notes,
+              stat_block_profile AS "statBlockProfile",
+              linked_character_id AS "linkedCharacterId"
+         FROM npcs
+        WHERE id = $1 AND campaign_id = $2
+        FOR UPDATE`,
+      [npcId, campaignId]
+    );
+    if (!npc) throw new AppError(404, 'NPC not found');
+
+    const { rows: [existing] } = await client.query<{
+      characterId: string;
+      name: string;
+      assignedUserId: string | null;
+    }>(
+      `SELECT id AS "characterId", name, assigned_user_id AS "assignedUserId"
+         FROM characters
+        WHERE campaign_id = $1
+          AND (id = $2 OR linked_npc_id = $3)
+        LIMIT 1`,
+      [campaignId, npc.linkedCharacterId, npcId]
+    );
+
+    if (existing) {
+      const assignedUserId =
+        body.assignedUserId === undefined ? existing.assignedUserId : body.assignedUserId;
+      const { rows: [updated] } = await client.query<{
+        characterId: string;
+        name: string;
+        kind: string;
+        linkedNpcId: string | null;
+        assignedUserId: string | null;
+      }>(
+        `UPDATE characters
+            SET kind = 'companion',
+                linked_npc_id = $1,
+                assigned_user_id = $2,
+                updated_at = NOW()
+          WHERE id = $3 AND campaign_id = $4
+          RETURNING id AS "characterId",
+                    name,
+                    kind,
+                    linked_npc_id AS "linkedNpcId",
+                    assigned_user_id AS "assignedUserId"`,
+        [npcId, assignedUserId, existing.characterId, campaignId]
+      );
+      await client.query(
+        `UPDATE npcs
+            SET linked_character_id = $1,
+                travels_with_party = TRUE,
+                show_in_world_roster = TRUE,
+                updated_at = NOW()
+          WHERE id = $2 AND campaign_id = $3`,
+        [updated.characterId, npcId, campaignId]
+      );
+      await client.query('COMMIT');
+      await Promise.all([
+        reindexCharacter(campaignId, updated.characterId),
+        reindexNpcFromDatabase(campaignId, npcId),
+      ]);
+      res.json(updated);
+      return;
+    }
+
+    const profile = npc.statBlockProfile;
+    const hpMax = numberFromProfile(profile, ['hp_max', 'hpMax', 'hit_points', 'hitPoints'], 1);
+    const hpCurrent = numberFromProfile(profile, ['hp_current', 'hpCurrent'], hpMax);
+    const ac = numberFromProfile(profile, ['ac', 'armor_class', 'armorClass'], null);
+    const speed = numberFromProfile(profile, ['speed'], 30);
+    const initiative = numberFromProfile(profile, ['initiative_modifier', 'initiativeModifier'], 0);
+    const race = stringFromProfile(profile, ['race', 'type', 'creatureType']);
+    const attacks = arrayFromProfile(profile, ['attacks', 'actions']);
+
+    const { rows: [created] } = await client.query<{
+      characterId: string;
+      name: string;
+      kind: string;
+      linkedNpcId: string | null;
+      assignedUserId: string | null;
+    }>(
+      `INSERT INTO characters (
+         campaign_id, owner_user_id, kind, linked_npc_id, assigned_user_id,
+         name, class, level, race,
+         str, dex, con, int, wis, cha,
+         hp_current, hp_max, hp_temp, ac, speed, initiative_modifier, proficiency_bonus,
+         attacks, notes
+       )
+       VALUES (
+         $1, $2, 'companion', $3, $4,
+         $5, $6, 1, $7,
+         $8, $9, $10, $11, $12, $13,
+         $14, $15, 0, $16, $17, $18, 2,
+         $19::jsonb, $20
+       )
+       RETURNING id AS "characterId",
+                 name,
+                 kind,
+                 linked_npc_id AS "linkedNpcId",
+                 assigned_user_id AS "assignedUserId"`,
+      [
+        campaignId,
+        userId,
+        npcId,
+        body.assignedUserId ?? null,
+        npc.name,
+        stringFromProfile(profile, ['class', 'classes']) ?? 'Companion',
+        race,
+        numberFromProfile(profile, ['str', 'strength'], 10),
+        numberFromProfile(profile, ['dex', 'dexterity'], 10),
+        numberFromProfile(profile, ['con', 'constitution'], 10),
+        numberFromProfile(profile, ['int', 'intelligence'], 10),
+        numberFromProfile(profile, ['wis', 'wisdom'], 10),
+        numberFromProfile(profile, ['cha', 'charisma'], 10),
+        hpCurrent,
+        hpMax,
+        ac,
+        speed,
+        initiative,
+        JSON.stringify(attacks ?? []),
+        npc.notes,
+      ]
+    );
+
+    await client.query(
+      `UPDATE npcs
+          SET linked_character_id = $1,
+              travels_with_party = TRUE,
+              show_in_world_roster = TRUE,
+              updated_at = NOW()
+        WHERE id = $2 AND campaign_id = $3`,
+      [created.characterId, npcId, campaignId]
+    );
+
+    await client.query('COMMIT');
+    await Promise.all([
+      reindexCharacter(campaignId, created.characterId),
+      reindexNpcFromDatabase(campaignId, npcId),
+    ]);
+    res.status(201).json(created);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 const NpcPatchSchema = z.object({

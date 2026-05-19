@@ -55,6 +55,7 @@ export function RunCheckDialog({
   const [skill, setSkill] = useState<string>('perception');
   const [dc, setDc] = useState<string>('15');
   const [groupCheck, setGroupCheck] = useState(false);
+  const [rollAdvantage, setRollAdvantage] = useState<'none' | 'advantage' | 'disadvantage'>('none');
   const [selectedChars, setSelectedChars] = useState<string[]>([]);
 
   const { data: roster = [] } = useQuery({
@@ -88,6 +89,7 @@ export function RunCheckDialog({
     if (!open) {
       setPhase('configure');
       setLocalRequestId(null);
+      setRollAdvantage('none');
       return;
     }
     if (initialRequestId && inbound?.request) {
@@ -131,6 +133,7 @@ export function RunCheckDialog({
         characterIds: selectedChars,
         groupCheck,
         resolveWithPassives: opts.resolveWithPassives,
+        ...(opts.resolveWithPassives ? {} : { advantage: rollAdvantage }),
       });
       return { requestId: rid, out };
     },
@@ -200,6 +203,22 @@ export function RunCheckDialog({
                 className="mt-1"
                 inputMode="numeric"
               />
+            </div>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground">
+                Advantage / disadvantage
+              </label>
+              <select
+                value={rollAdvantage}
+                onChange={(e) =>
+                  setRollAdvantage(e.target.value as 'none' | 'advantage' | 'disadvantage')
+                }
+                className="mt-1 w-full h-9 rounded-md border border-input bg-background px-2 text-sm"
+              >
+                <option value="none">Normal</option>
+                <option value="advantage">Advantage</option>
+                <option value="disadvantage">Disadvantage</option>
+              </select>
             </div>
             <label className="flex items-center gap-2 text-sm cursor-pointer">
               <input

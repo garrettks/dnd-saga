@@ -12,6 +12,7 @@ import { publish } from '../events';
 import { reindexCharacter } from './characters';
 import { emitTimelineEvent } from '../services/timeline';
 import { applyAction, WorldActionSchema } from '../services/worldActions';
+import { assertCanEditCharacter } from '../services/characterAccess';
 
 const router = Router({ mergeParams: true });
 
@@ -24,12 +25,7 @@ async function assertOwnsCharacter(
   characterId: string
 ): Promise<void> {
   const role = await assertRole(userId, campaignId, 'any');
-  if (role === 'dm') return;
-  const { rows: [ch] } = await query(
-    `SELECT 1 FROM characters WHERE id = $1 AND campaign_id = $2 AND owner_user_id = $3`,
-    [characterId, campaignId, userId]
-  );
-  if (!ch) throw new AppError(403, 'Not your character');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
 }
 
 // ---------------------------------------------------------------------------

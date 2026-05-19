@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, MessageCircle, Sparkles } from 'lucide-react';
+import { Loader2, MessageCircle, Sparkles, Wand2 } from 'lucide-react';
 import { dmAi, type DmDraftProposalRow, type NdjsonEvent } from '@/lib/api';
 import { ItemMatchDialog } from '@/components/assistant/ItemMatchDialog';
 import { CharacterPickerDialog, type UnresolvedCharacterRef } from '@/components/assistant/CharacterPickerDialog';
@@ -13,6 +13,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { MarkdownMessage } from '@/components/ui/MarkdownMessage';
 import { stripNarrationActionDisplay } from '@/lib/narrationDisplay';
 import { ProposalCard } from '@/components/assistant/ProposalCard';
+import { WorldBuilderTab } from '@/components/assistant/WorldBuilderTab';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 
@@ -27,7 +28,7 @@ interface Props {
   sceneId: string | null;
   className?: string;
   /** Controlled tab when opening assistant (e.g. Table log from combat). */
-  assistTab?: 'ask' | 'narrate';
+  assistTab?: 'ask' | 'narrate' | 'build';
 }
 
 function hasUnresolvedRefs(p: DmDraftProposalRow): boolean {
@@ -45,7 +46,7 @@ export function DmAiPanel({
   const qc = useQueryClient();
   const setDmDraftId = useDndStore((s) => s.setDmDraftId);
 
-  const [mode, setMode] = useState<'ask' | 'narrate'>(assistTab);
+  const [mode, setMode] = useState<'ask' | 'narrate' | 'build'>(assistTab);
   const [input, setInput] = useState('');
   const [askHistory, setAskHistory] = useState<ChatTurn[]>([]);
   const [askStream, setAskStream] = useState('');
@@ -336,8 +337,8 @@ export function DmAiPanel({
       </div>
 
       {/* ── Tabs (fills all remaining space between header and input) ── */}
-      <Tabs value={mode} onValueChange={(v) => setMode(v as 'ask' | 'narrate')} className="flex flex-col flex-1 min-h-0">
-        <TabsList className="shrink-0 mx-3 mt-2 grid w-auto grid-cols-2">
+      <Tabs value={mode} onValueChange={(v) => setMode(v as 'ask' | 'narrate' | 'build')} className="flex flex-col flex-1 min-h-0">
+        <TabsList className="shrink-0 mx-3 mt-2 grid w-auto grid-cols-3">
           <TabsTrigger value="ask" className="text-xs gap-1">
             <MessageCircle className="h-3.5 w-3.5" />
             Ask
@@ -345,6 +346,10 @@ export function DmAiPanel({
           <TabsTrigger value="narrate" className="text-xs gap-1">
             <Sparkles className="h-3.5 w-3.5" />
             Table log
+          </TabsTrigger>
+          <TabsTrigger value="build" className="text-xs gap-1">
+            <Wand2 className="h-3.5 w-3.5" />
+            Build
           </TabsTrigger>
         </TabsList>
 
@@ -503,10 +508,16 @@ export function DmAiPanel({
             </div>
           </div>
         </TabsContent>
+
+        {/* Build tab — self-contained, has its own input */}
+        <TabsContent value="build" className="flex-1 flex flex-col min-h-0 mt-0 data-[state=inactive]:hidden">
+          <WorldBuilderTab campaignId={campaignId} />
+        </TabsContent>
       </Tabs>
 
       {/* ── Bottom area — always pinned, never pushed off-screen ── */}
-      {editing ? (
+      {/* Build tab has its own self-contained input */}
+      {mode !== 'build' && (editing ? (
         <div className="shrink-0 border-t border-border p-3 space-y-2 bg-muted/30">
           <p className="text-xs font-medium">Edit proposal payload</p>
           <textarea
@@ -557,7 +568,7 @@ export function DmAiPanel({
             )}
           </Button>
         </div>
-      )}
+      ))}
 
       {matchDialogProposal && draft?.id ? (
         <ItemMatchDialog

@@ -93,6 +93,73 @@ router.delete('/:itemId', requireAuth, async (req: AuthRequest, res: Response) =
   res.status(204).send();
 });
 
+// POST /v1/campaigns/:campaignId/inventory/transfer-from/:sourceCampaignId
+// Moves all party inventory (and optionally currency) from the source campaign
+// into this campaign. Caller must be DM of both campaigns.
+router.post('/transfer-from/:sourceCampaignId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, sourceCampaignId } = req.params;
+  const userId = req.user!.userId;
+
+  if (campaignId === sourceCampaignId) throw new AppError(400, 'Source and destination must differ');
+
+  await assertRole(userId, campaignId, 'dm');
+  await assertRole(userId, sourceCampaignId, 'dm');
+
+  const { includeCurrency } = z.object({
+    includeCurrency: z.boolean().optional(),
+  }).parse(req.body ?? {});
+
+  const { getClient } = await import('../db/client');
+  const client = await getClient();
+  let itemsMoved = 0;
+
+  try {
+    await client.query('BEGIN');
+
+    // Move items.
+    const { rowCount } = await client.query(
+      `INSERT INTO party_inventory (campaign_id, name, quantity, description, slug, source)
+       SELECT $1, name, quantity, description, slug, source
+         FROM party_inventory
+        WHERE campaign_id = $2`,
+      [campaignId, sourceCampaignId]
+    );
+    itemsMoved = rowCount ?? 0;
+
+    await client.query(
+      `DELETE FROM party_inventory WHERE campaign_id = $1`,
+      [sourceCampaignId]
+    );
+
+    // Optionally move currency.
+    if (includeCurrency) {
+      await client.query(
+        `INSERT INTO party_currency (campaign_id, cp, sp, ep, gp, pp)
+         SELECT $1, cp, sp, ep, gp, pp FROM party_currency WHERE campaign_id = $2
+         ON CONFLICT (campaign_id) DO UPDATE
+           SET cp = EXCLUDED.cp, sp = EXCLUDED.sp, ep = EXCLUDED.ep,
+               gp = EXCLUDED.gp, pp = EXCLUDED.pp, updated_at = NOW()`,
+        [campaignId, sourceCampaignId]
+      );
+      await client.query(
+        `UPDATE party_currency SET cp=0, sp=0, ep=0, gp=0, pp=0, updated_at=NOW()
+          WHERE campaign_id = $1`,
+        [sourceCampaignId]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await publish(campaignId, 'world.inventory_updated', { changeType: 'transferred', sourceCampaignId });
+  res.json({ itemsMoved });
+});
+
 // GET /v1/campaigns/:campaignId/currency
 router.get('/currency', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;

@@ -70,7 +70,7 @@ export function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
     });
   }
 
-  const isValid = form.name.trim() !== '' && form.hpMax > 0 && form.ac >= 0;
+  const isValid = form.name.trim() !== '' && form.hpMax > 0;
 
   return (
     <div className="rounded-lg border border-zinc-700 bg-zinc-900 p-4 space-y-3">
@@ -103,9 +103,11 @@ export function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
           <label className="text-xs text-muted-foreground">AC *</label>
           <Input
             type="number"
-            min={0}
             value={form.ac}
-            onChange={(e) => setField('ac', parseInt(e.target.value, 10) || 0)}
+            onChange={(e) => {
+              const val = parseInt(e.target.value, 10);
+              setField('ac', isNaN(val) ? 0 : val);
+            }}
             className="h-8 text-sm mt-1"
           />
         </div>
@@ -114,7 +116,10 @@ export function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
           <Input
             type="number"
             value={form.initiativeModifier}
-            onChange={(e) => setField('initiativeModifier', parseInt(e.target.value, 10) || 0)}
+            onChange={(e) => {
+              const val = parseInt(e.target.value, 10);
+              if (!isNaN(val)) setField('initiativeModifier', val);
+            }}
             className="h-8 text-sm mt-1"
           />
         </div>
@@ -338,7 +343,7 @@ export function EnemySetupStep({ campaignId, enemies, onChange }: EnemySetupStep
                     <div className="flex flex-wrap gap-2 text-xs text-muted-foreground mt-0.5">
                       <span>HP {enemy.hpMax}</span>
                       <span>AC {enemy.ac}</span>
-                      <span>Init +{enemy.initiativeModifier}</span>
+                      <span>Init {enemy.initiativeModifier >= 0 ? '+' : ''}{enemy.initiativeModifier}</span>
                       {enemy.cr && <span>CR {enemy.cr}</span>}
                       {enemy.creatureType && (
                         <Badge className="bg-zinc-800 text-zinc-400 border-zinc-700 text-[10px] px-1 py-0">

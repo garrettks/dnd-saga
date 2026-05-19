@@ -33,6 +33,7 @@ export function PlayerTurnActions({
 }: Props) {
   const { advanceTurn } = useDndStore();
   const [attackOpen, setAttackOpen] = useState(false);
+  const [attackSlot, setAttackSlot] = useState<'action' | 'bonus_action' | 'reaction'>('action');
   const [useItemOpen, setUseItemOpen] = useState(false);
   const [castSpellOpen, setCastSpellOpen] = useState(false);
   const nextTurnMutation = useMutation({
@@ -59,7 +60,10 @@ export function PlayerTurnActions({
         onOpenChange={onOpenChange}
         onEndTurn={() => nextTurnMutation.mutate()}
         endingTurn={nextTurnMutation.isPending}
-        onAttack={() => setAttackOpen(true)}
+        onAttack={(slot = 'action') => {
+          setAttackSlot(slot);
+          setAttackOpen(true);
+        }}
         onUseItem={() => setUseItemOpen(true)}
         onCastSpell={() => setCastSpellOpen(true)}
       />
@@ -69,6 +73,7 @@ export function PlayerTurnActions({
         attacker={combatant}
         combatants={combatants}
         open={attackOpen}
+        actionSlot={attackSlot}
         onOpenChange={setAttackOpen}
       />
       <UseItemDialog

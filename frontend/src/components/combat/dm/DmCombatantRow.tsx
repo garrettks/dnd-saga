@@ -2,7 +2,7 @@
 
 import { useState, useRef } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { encounters } from '@/lib/api';
+import { dmAdjust, encounters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
 import { HpBar } from '@/components/combat/HpBar';
 import { ConditionIcons } from '@/components/combat/ConditionIcons';
@@ -11,7 +11,7 @@ import { EditCombatantStatsDialog } from './EditCombatantStatsDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Shield, Eye, EyeOff, X, Plus, Zap, Sliders } from 'lucide-react';
+import { Shield, Eye, EyeOff, X, Plus, Zap, Sliders, Star } from 'lucide-react';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
 
 interface DmCombatantRowProps {
@@ -54,6 +54,35 @@ export function DmCombatantRow({
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
+      if (combatant.characterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, combatant.characterId),
+        });
+      }
+    },
+  });
+
+  const inspirationMutation = useMutation({
+    mutationFn: () =>
+      dmAdjust.apply(
+        campaignId,
+        combatant.inspiration ? 'spend_inspiration' : 'grant_inspiration',
+        {
+          characterId: combatant.characterId,
+          reason: combatant.inspiration ? 'DM removed inspiration in combat' : 'DM granted inspiration in combat',
+        }
+      ),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.timeline.all(campaignId) });
+      if (combatant.characterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, combatant.characterId),
+        });
+      }
     },
   });
 
@@ -102,6 +131,12 @@ export function DmCombatantRow({
       updateHpMutation.mutate({ hpCurrent: parsed });
     }
     setEditingHp(false);
+  }
+
+  function adjustHp(delta: number) {
+    if (combatant.hpCurrent == null || combatant.hpMax == null) return;
+    const next = Math.max(0, Math.min(combatant.hpCurrent + delta, combatant.hpMax));
+    if (next !== combatant.hpCurrent) updateHpMutation.mutate({ hpCurrent: next });
   }
 
   function handleHpKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
@@ -187,6 +222,19 @@ export function DmCombatantRow({
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          {combatant.characterId && (
+            <button
+              title={combatant.inspiration ? 'Spend/remove inspiration' : 'Grant inspiration'}
+              onClick={() => inspirationMutation.mutate()}
+              disabled={inspirationMutation.isPending}
+              className={`p-0.5 rounded hover:bg-zinc-800 transition-colors disabled:opacity-50 ${
+                combatant.inspiration ? 'text-amber-400' : 'text-zinc-600 hover:text-amber-300'
+              }`}
+            >
+              <Star size={14} fill={combatant.inspiration ? 'currentColor' : 'none'} />
+            </button>
+          )}
+
           {/* Initiative — click to edit */}
           <div
             className="flex items-center cursor-pointer"
@@ -288,6 +336,24 @@ export function DmCombatantRow({
             {updateHpMutation.isPending && (
               <span className="text-xs text-muted-foreground">saving…</span>
             )}
+          </div>
+          <div className="flex items-center gap-1">
+            {[-10, -5, -1, 1, 5, 10].map((delta) => (
+              <button
+                key={delta}
+                type="button"
+                onClick={() => adjustHp(delta)}
+                disabled={updateHpMutation.isPending}
+                className={`rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] transition-colors disabled:opacity-50 ${
+                  delta < 0
+                    ? 'text-red-300 hover:border-red-500 hover:bg-red-950/40'
+                    : 'text-emerald-300 hover:border-emerald-500 hover:bg-emerald-950/40'
+                }`}
+                title={`${delta > 0 ? 'Heal' : 'Damage'} ${Math.abs(delta)} HP`}
+              >
+                {delta > 0 ? `+${delta}` : delta}
+              </button>
+            ))}
           </div>
           <HpBar
             current={combatant.hpCurrent}

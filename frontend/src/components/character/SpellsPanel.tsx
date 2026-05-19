@@ -15,11 +15,11 @@ interface Spell {
   name: string;
   slug?: string;
   level: number; // 0 = cantrip
-  school?: string;
-  castingTime?: string;
-  range?: string;
-  components?: string;
-  duration?: string;
+  school?: string | null;
+  castingTime?: string | null;
+  range?: string | null;
+  components?: string[];
+  duration?: string | null;
   description?: string;
 }
 
@@ -235,6 +235,7 @@ export function SpellsPanel({ campaignId, characterId }: SpellsPanelProps) {
         type="spell"
         open={drawer.open}
         onClose={() => setDrawer({ open: false })}
+        characterSpells={character.spells ?? undefined}
       />
     </>
   );

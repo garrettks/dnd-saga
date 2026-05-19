@@ -179,10 +179,10 @@ export function CastSpellDialog({
 
   const sheetSpells: SheetSpell[] = useMemo(() => {
     const list: SheetSpell[] = [];
-    for (const raw of (charQ.data?.spells ?? []) as Array<Record<string, unknown>>) {
-      const name = typeof raw.name === 'string' ? raw.name : null;
-      const lvl = typeof raw.level === 'number' ? raw.level : 0;
-      if (name) list.push({ name, level: lvl });
+    for (const s of charQ.data?.spells ?? []) {
+      const name = s.name.trim();
+      if (!name) continue;
+      list.push({ name, level: s.level });
     }
     return list.sort((a, b) => a.level - b.level || a.name.localeCompare(b.name));
   }, [charQ.data]);

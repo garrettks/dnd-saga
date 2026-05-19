@@ -5,7 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Search, X } from 'lucide-react';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Skeleton } from '@/components/ui/skeleton';
-import { rules } from '@/lib/api';
+import { rules, type CharacterSpell } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 
 type RuleType = 'spell' | 'condition' | 'feat';
@@ -15,6 +15,7 @@ interface RulesLookupDrawerProps {
   type?: RuleType;
   open: boolean;
   onClose: () => void;
+  characterSpells?: CharacterSpell[];
 }
 
 // ---------- Typed shapes for rule results ----------
@@ -129,8 +130,8 @@ function SearchMode({ onSelect }: { onSelect: (slug: string, type: RuleType) => 
 
 // ---------- Detail view ----------
 
-function SpellDetailView({ slug }: { slug: string }) {
-  const { data, isLoading, isError } = useQuery<SpellDetail>({
+function SpellDetailView({ slug, characterSpells }: { slug: string; characterSpells?: CharacterSpell[] }) {
+  const { data: rulesData, isLoading, isError } = useQuery<SpellDetail>({
     queryKey: queryKeys.rules.spell(slug),
     queryFn: () => rules.spell(slug) as Promise<SpellDetail>,
     enabled: !!slug,
@@ -147,9 +148,29 @@ function SpellDetailView({ slug }: { slug: string }) {
     );
   }
 
-  if (isError || !data) {
+  // Fall back to DDB-stored character spell data for non-SRD spells
+  const fallback = (isError || !rulesData)
+    ? characterSpells?.find((s) => s.slug === slug)
+    : undefined;
+
+  const data: SpellDetail | undefined = rulesData ?? (fallback ? {
+    name: fallback.name,
+    desc: fallback.description || undefined,
+    higher_level: fallback.higherLevelDescription || undefined,
+    range: fallback.range ?? undefined,
+    components: fallback.components,
+    material: fallback.material ?? undefined,
+    ritual: fallback.ritual,
+    duration: fallback.duration ?? undefined,
+    concentration: fallback.concentration,
+    casting_time: fallback.castingTime ?? undefined,
+    level: fallback.level,
+    school: fallback.school ? { name: fallback.school } : undefined,
+  } : undefined);
+
+  if (!data) {
     return (
-      <p className="text-sm text-destructive">Failed to load spell details. Please try again.</p>
+      <p className="text-sm text-muted-foreground">Spell details not available for this entry.</p>
     );
   }
 
@@ -309,7 +330,7 @@ function FeatDetailView({ slug }: { slug: string }) {
 
 // ---------- Main drawer ----------
 
-export function RulesLookupDrawer({ slug, type = 'spell', open, onClose }: RulesLookupDrawerProps) {
+export function RulesLookupDrawer({ slug, type = 'spell', open, onClose, characterSpells }: RulesLookupDrawerProps) {
   const [selectedSlug, setSelectedSlug] = useState<string | undefined>(slug);
   const [selectedType, setSelectedType] = useState<RuleType>(type);
 
@@ -360,7 +381,7 @@ export function RulesLookupDrawer({ slug, type = 'spell', open, onClose }: Rules
             <SearchMode onSelect={handleSelect} />
           ) : (
             <>
-              {selectedType === 'spell' && <SpellDetailView slug={selectedSlug} />}
+              {selectedType === 'spell' && <SpellDetailView slug={selectedSlug} characterSpells={characterSpells} />}
               {selectedType === 'condition' && <ConditionDetailView slug={selectedSlug} />}
               {selectedType === 'feat' && <FeatDetailView slug={selectedSlug} />}
             </>

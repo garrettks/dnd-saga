@@ -38,6 +38,7 @@ export function FloatingAssistantBubble({
   const open = useDndStore((s) => s.assistantOpen);
   const setOpen = useDndStore((s) => s.setAssistantOpen);
   const setDmAssistTab = useDndStore((s) => s.setDmAssistTab);
+  const activeDicePrompt = useDndStore((s) => s.activeDicePrompt);
 
   const dragStateRef = useRef<{
     startX: number;
@@ -70,7 +71,7 @@ export function FloatingAssistantBubble({
     return () => window.removeEventListener('resize', onResize);
   }, [position.x, position.y, setPosition]);
 
-  if (!canOpen) return null;
+  if (!canOpen || activeDicePrompt) return null;
 
   return (
     <>

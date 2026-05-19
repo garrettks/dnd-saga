@@ -27,6 +27,7 @@ import { query } from '../db/client';
 import { searchCampaignEmbeddings } from './campaignEmbeddings';
 import { clampText, estimateTokens } from './chatContext';
 import { normalizeTraitDisplayName } from './traitNames';
+import { partyCharacterPredicate } from './partyRoster';
 
 export interface CampaignContextOptions {
   includeDm: boolean;
@@ -396,7 +397,7 @@ export async function buildCampaignContext(
               spells, inventory, currency,
               traits, proficiencies, multiclass
        FROM characters
-       WHERE campaign_id = $1
+       WHERE ${partyCharacterPredicate('characters')}
        ORDER BY name ASC`,
       [campaignId]
     ),

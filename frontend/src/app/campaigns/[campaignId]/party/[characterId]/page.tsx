@@ -4,16 +4,18 @@ import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { useQuery } from '@tanstack/react-query';
 import { ArrowLeft, ShieldOff } from 'lucide-react';
-import { campaigns } from '@/lib/api';
-import type { CampaignDetail } from '@/lib/api';
+import { campaigns, characters } from '@/lib/api';
+import type { CampaignDetail, CharacterDetail } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Skeleton } from '@/components/ui/skeleton';
 import { CharacterSheet } from '@/components/character/CharacterSheet';
+import { useDndStore } from '@/store';
 
 export default function PartyCharacterPage() {
   const params = useParams();
   const campaignId = params.campaignId as string;
   const characterId = params.characterId as string;
+  const currentUser = useDndStore((s) => s.currentUser);
 
   const {
     data: campaign,
@@ -23,6 +25,11 @@ export default function PartyCharacterPage() {
     queryKey: queryKeys.campaigns.detail(campaignId),
     queryFn: () => campaigns.get(campaignId),
     enabled: !!campaignId,
+  });
+  const { data: character, isLoading: characterLoading } = useQuery<CharacterDetail>({
+    queryKey: queryKeys.characters.detail(campaignId, characterId),
+    queryFn: () => characters.get(campaignId, characterId),
+    enabled: !!campaignId && !!characterId && !!campaign,
   });
 
   if (isLoading) {
@@ -43,16 +50,33 @@ export default function PartyCharacterPage() {
     );
   }
 
-  if (campaign.role !== 'dm') {
+  if (campaign.role !== 'dm' && characterLoading) {
+    return (
+      <main className="flex-1 p-4 pb-24 space-y-4">
+        <Skeleton className="h-6 w-40" />
+        <Skeleton className="h-64 w-full" />
+      </main>
+    );
+  }
+
+  const canOpenSheet =
+    campaign.role === 'dm' ||
+    (!!currentUser && character?.kind === 'companion' && character.assignedUserId === currentUser.userId);
+
+  if (!canOpenSheet) {
     return (
       <main className="flex-1 p-4 pb-24 flex flex-col items-center justify-center gap-2 text-center">
         <ShieldOff size={36} className="text-muted-foreground opacity-40" />
-        <p className="text-sm text-muted-foreground">This page is DM only.</p>
+        <p className="text-sm text-muted-foreground">You do not control this party member.</p>
       </main>
     );
   }
 
   const member = campaign.members.find((m) => m.characterId === characterId);
+  const assignedMember =
+    character?.assignedUserId
+      ? campaign.members.find((m) => m.userId === character.assignedUserId)
+      : undefined;
 
   return (
     <main className="flex-1 flex flex-col pb-20">
@@ -64,9 +88,13 @@ export default function PartyCharacterPage() {
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
           Back to Party
         </Link>
-        {member && (
+        {(member || character?.kind === 'companion') && (
           <span className="truncate text-xs text-muted-foreground">
-            Played by {member.displayName}
+            {member
+              ? `Played by ${member.displayName}`
+              : assignedMember
+                ? `Companion assigned to ${assignedMember.displayName}`
+                : 'Companion controlled by the DM'}
           </span>
         )}
       </div>

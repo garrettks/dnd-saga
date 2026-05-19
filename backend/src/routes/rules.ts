@@ -322,10 +322,82 @@ router.get('/spells', requireAuth, async (req: Request, res: Response) => {
   res.json(data);
 });
 
+// v1 uses "yes"/"no" strings for ritual/concentration and "1st-level" strings for level.
+const LEVEL_MAP: Record<string, number> = {
+  cantrip: 0, '1st-level': 1, '2nd-level': 2, '3rd-level': 3,
+  '4th-level': 4, '5th-level': 5, '6th-level': 6, '7th-level': 7,
+  '8th-level': 8, '9th-level': 9,
+};
+
+function normalizeOpen5eSpell(o: Record<string, unknown>): Record<string, unknown> {
+  const components = typeof o.components === 'string'
+    ? (o.components as string).split(/,\s*/).filter(Boolean)
+    : [];
+  const schoolStr = typeof o.school === 'string' ? o.school : '';
+  const schoolName = schoolStr ? schoolStr.charAt(0).toUpperCase() + schoolStr.slice(1) : null;
+  const toBool = (v: unknown) => v === true || v === 'yes';
+  const levelStr = typeof o.level === 'string' ? o.level.toLowerCase() : '';
+  return {
+    name: o.name ?? null,
+    desc: o.desc ? [o.desc] : [],
+    higher_level: o.higher_level ? [o.higher_level] : [],
+    range: o.range ?? null,
+    components,
+    material: o.material ?? null,
+    ritual: toBool(o.ritual),
+    duration: o.duration ?? null,
+    concentration: toBool(o.concentration),
+    casting_time: o.casting_time ?? null,
+    level: LEVEL_MAP[levelStr] ?? 0,
+    school: schoolName ? { name: schoolName } : null,
+  };
+}
+
+// Searches Open5e v1 by converting the slug to a search term, then finds the exact name match.
+// v2 uses compound keys (e.g. srd-2024_chromatic-orb) so direct slug lookup doesn't work there.
+async function fetchOpen5eSpell(slug: string): Promise<Record<string, unknown> | null> {
+  const searchTerm = slug.replace(/-/g, ' ');
+  try {
+    const data = await cachedFetch(
+      `https://api.open5e.com/v1/spells/?search=${encodeURIComponent(searchTerm)}&format=json`
+    ) as { results?: Array<Record<string, unknown>> };
+
+    // Slugify each result name and compare against our slug (and possessive-collapsed variant)
+    const collapsed = slug.replace(/-([a-z])(?=-)/g, '$1');
+    const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    return (data.results ?? []).find((s) => {
+      const nameSlug = slugify(typeof s.name === 'string' ? s.name : '');
+      return nameSlug === slug || nameSlug === collapsed;
+    }) ?? null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== '404') throw err;
+    return null;
+  }
+}
+
 // GET /v1/rules/spells/:slug
+// Tries dnd5eapi.co (SRD only) first; falls back to Open5e v2 (PHB, Xanathar's, Tasha's, etc.)
+// and normalises the Open5e shape to match the dnd5eapi schema the frontend expects.
 router.get('/spells/:slug', requireAuth, async (req: Request, res: Response) => {
-  const data = await cachedFetch(`${DND_API}/spells/${req.params.slug}`);
-  res.json(data);
+  const slug = req.params.slug;
+
+  // Primary: dnd5eapi.co (SRD)
+  try {
+    const data = await cachedFetch(`${DND_API}/spells/${slug}`);
+    res.json(data);
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== '404') throw err;
+  }
+
+  // Fallback: Open5e v2 (broader sourcebook coverage), tries both slug formats
+  const open5e = await fetchOpen5eSpell(slug);
+  if (open5e) {
+    res.json(normalizeOpen5eSpell(open5e));
+    return;
+  }
+
+  res.status(404).json({ error: `Spell "${slug}" not found in SRD or supplemental sources.` });
 });
 
 // GET /v1/rules/classes

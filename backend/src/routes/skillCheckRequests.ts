@@ -7,6 +7,7 @@ import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
 import { applyAction, WorldActionSchema } from '../services/worldActions';
+import { resolveD20WithInspiration } from '../services/inspirationRolls';
 
 const router = Router({ mergeParams: true });
 
@@ -161,6 +162,7 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
     groupCheck: z.boolean().default(false),
     /** When true, no dice prompts — results are written from passive Perception / Investigation / Insight only. */
     resolveWithPassives: z.boolean().optional(),
+    advantage: z.enum(['none', 'advantage', 'disadvantage']).optional().default('none'),
   }).parse(req.body ?? {});
 
   const { rows: [request] } = await query<{
@@ -185,7 +187,7 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
     passiveInvestigation: number;
     passiveInsight: number;
   }>(
-    `SELECT owner_user_id AS "userId",
+    `SELECT COALESCE(assigned_user_id, owner_user_id) AS "userId",
             c.id AS "characterId",
             c.skills AS skills,
             c.inspiration AS inspiration,
@@ -243,7 +245,7 @@ router.patch('/:requestId/run', requireAuth, async (req: AuthRequest, res: Respo
         type: 'check',
         label: `${request.skill} check — DC ${body.dc} (mod ${modLabel})`,
         dice: '1d20',
-        advantage: 'none',
+        advantage: body.advantage,
         meta: {
           requestId,
           characterId: target.characterId,
@@ -282,6 +284,7 @@ router.post('/:requestId/results', requireAuth, async (req: AuthRequest, res: Re
     d20: z.number().int().min(1).max(20),
     d20FaceValue2: z.number().int().min(1).max(20).optional(),
     spendInspiration: z.boolean().optional(),
+    advantage: z.enum(['none', 'advantage', 'disadvantage']).optional(),
   }).parse(req.body ?? {});
 
   const { rows: [request] } = await query<{
@@ -301,52 +304,52 @@ router.post('/:requestId/results', requireAuth, async (req: AuthRequest, res: Re
 
   const { rows: [ch] } = await query<{
     skills: unknown;
-    inspiration: boolean;
     ownerUserId: string | null;
+    kind: 'pc' | 'companion';
+    assignedUserId: string | null;
   }>(
-    `SELECT skills, inspiration, owner_user_id AS "ownerUserId"
+    `SELECT skills,
+            owner_user_id AS "ownerUserId",
+            COALESCE(kind, 'pc') AS kind,
+            assigned_user_id AS "assignedUserId"
        FROM characters WHERE id = $1 AND campaign_id = $2`,
     [body.characterId, campaignId]
   );
   if (!ch) throw new AppError(404, 'Character not found');
-  if (ch.ownerUserId !== req.user!.userId) {
+  if (
+    ch.ownerUserId !== req.user!.userId &&
+    !(ch.kind === 'companion' && ch.assignedUserId === req.user!.userId)
+  ) {
     throw new AppError(403, 'You can only submit rolls for your own character');
   }
 
   const mod = skillModifierFromRow(request.skill, ch.skills);
-  let effectiveD20 = body.d20;
-  if (body.d20FaceValue2 != null) {
-    effectiveD20 = Math.max(body.d20, body.d20FaceValue2);
-  }
-  const computedTotal = effectiveD20 + mod;
-  if (body.total !== computedTotal) {
-    throw new AppError(
-      400,
-      `Total must be d20 (${effectiveD20}) + modifier (${mod}) = ${computedTotal}`
-    );
-  }
 
-  if (body.spendInspiration) {
-    if (!ch.inspiration) {
-      throw new AppError(400, 'No inspiration to spend');
-    }
-    if (body.d20FaceValue2 == null) {
-      throw new AppError(400, 'Spend inspiration requires a second d20 (advantage)');
-    }
-    const spend = WorldActionSchema.parse({
-      kind: 'spend_inspiration',
-      payload: { characterId: body.characterId, reason: 'Advantage on skill check' },
-    });
-    await applyAction(spend, {
+  const rollMode: 'none' | 'advantage' | 'disadvantage' = body.advantage ?? 'none';
+  if (body.d20FaceValue2 == null && (rollMode === 'advantage' || rollMode === 'disadvantage')) {
+    throw new AppError(400, 'Advantage/disadvantage requires a second d20 face value');
+  }
+  const roll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: body.characterId,
+    primaryD20: body.d20,
+    secondaryD20: body.d20FaceValue2,
+    mode: rollMode,
+    reason: 'Automatic inspiration on skill check',
+    actionContext: {
       campaignId,
       sessionId: request.sessionId,
       actorUserId: req.user!.userId,
       originatedVia: 'player_action',
-    });
-    await publish(campaignId, 'character.resources_updated', {
-      campaignId,
-      characterId: body.characterId,
-    });
+    },
+  });
+  const effectiveD20 = roll.d20;
+  const computedTotal = effectiveD20 + mod;
+  if (!roll.inspirationUsed && body.total !== computedTotal) {
+    throw new AppError(
+      400,
+      `Total must be d20 (${effectiveD20}) + modifier (${mod}) = ${computedTotal}`
+    );
   }
 
   const passed = request.dc != null ? computedTotal >= request.dc : false;
@@ -366,9 +369,19 @@ router.post('/:requestId/results', requireAuth, async (req: AuthRequest, res: Re
     total: computedTotal,
     d20: effectiveD20,
     passed,
+    inspirationUsed: roll.inspirationUsed,
+    inspirationD20: roll.inspirationD20,
   });
 
-  res.status(201).json({ requestId, characterId: body.characterId, passed });
+  res.status(201).json({
+    requestId,
+    characterId: body.characterId,
+    passed,
+    total: computedTotal,
+    d20: effectiveD20,
+    inspirationUsed: roll.inspirationUsed,
+    inspirationD20: roll.inspirationD20,
+  });
 });
 
 // POST /v1/campaigns/:campaignId/skill-check-requests/:requestId/compile-reveal

@@ -220,10 +220,12 @@ export function CharacterAdvisorPanel({
   const [streamingContent, setStreamingContent] = useState('');
   const [streamingCitations, setStreamingCitations] = useState<Citation[]>([]);
   const [streamingProposals, setStreamingProposals] = useState<TrackedProposal[]>([]);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const pendingToolResultsRef = useRef<ToolResultEntry[]>([]);
   const historyRef = useRef<ConversationMessage[]>([]);
+  const shouldStickToBottomRef = useRef(true);
 
   useEffect(() => {
     historyRef.current = history;
@@ -232,7 +234,8 @@ export function CharacterAdvisorPanel({
   const isPending = isStreaming;
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!shouldStickToBottomRef.current) return;
+    bottomRef.current?.scrollIntoView({ behavior: 'auto' });
   }, [history.length, streamingContent, streamingProposals.length, isStreaming]);
 
   useEffect(() => {
@@ -461,7 +464,16 @@ export function CharacterAdvisorPanel({
 
   return (
     <div className={className ?? 'flex flex-col flex-1 min-h-0'}>
-      <div className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3">
+      <div
+        ref={scrollContainerRef}
+        onScroll={() => {
+          const el = scrollContainerRef.current;
+          if (!el) return;
+          const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+          shouldStickToBottomRef.current = distanceFromBottom <= 64;
+        }}
+        className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3"
+      >
         {visibleHistory.length === 0 && !isStreaming && (
           <p className="text-sm text-muted-foreground text-center py-8">
             Try: <em>&ldquo;add two healing potions to my inventory&rdquo;</em> or{' '}

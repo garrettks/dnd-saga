@@ -10,6 +10,7 @@ import { publish } from '../events';
 import { emitTimelineEvent } from '../services/timeline';
 import { sanitizeEnemyProfile } from '../services/enemyProfile';
 import { resolveSpell, resolveSpellFromDb } from '../services/spellResolvers';
+import { listPartyCharacterIds } from '../services/partyRoster';
 import {
   resolveFeature,
   collectFeatureResistances,
@@ -17,10 +18,78 @@ import {
   collectFeatureExtraDice,
   type ActiveFeatureRef,
 } from '../services/featureResolvers';
+import {
+  loadCharacterAttackOptions,
+  loadCombatRules,
+  pickAttack,
+  resolveAttackRules,
+  type CombatRuleReason,
+  type TargetCover,
+} from '../services/combatRulesEngine';
+import { resolveD20WithInspiration } from '../services/inspirationRolls';
 
 const router = Router({ mergeParams: true });
 
 type Runnable = Pick<PoolClient, 'query'>;
+type AttackRollDiceResult = {
+  faces: number;
+  value: number;
+  mode: 'add' | 'subtract';
+  source?: string;
+  ruleId?: string;
+};
+
+function rollAttackRuleDice(
+  dice: Array<{ count: number; faces: number; mode: 'add' | 'subtract'; source?: string; ruleId?: string }>,
+  providedFaces: number[] = [],
+): AttackRollDiceResult[] {
+  const results: AttackRollDiceResult[] = [];
+  let providedIdx = 0;
+  for (const die of dice) {
+    for (let i = 0; i < die.count; i += 1) {
+      const provided = providedFaces[providedIdx];
+      providedIdx += 1;
+      const value = Number.isInteger(provided) && provided >= 1 && provided <= die.faces
+        ? provided
+        : Math.floor(Math.random() * die.faces) + 1;
+      results.push({
+        faces: die.faces,
+        value,
+        mode: die.mode,
+        source: die.source,
+        ruleId: die.ruleId,
+      });
+    }
+  }
+  return results;
+}
+
+function attackRollDiceDelta(results: AttackRollDiceResult[]): number {
+  return results.reduce((sum, die) => sum + (die.mode === 'subtract' ? -die.value : die.value), 0);
+}
+
+/** Constitution saving throw modifier (ability mod + proficiency if CON saves are proficient). */
+function conSaveModifierFromSheet(row: {
+  con: number | null;
+  proficiency_bonus: number | null;
+  saving_throws: unknown;
+}): number {
+  let conMod = row.con != null ? Math.floor((row.con - 10) / 2) : 0;
+  const savingThrows = (row.saving_throws ?? {}) as
+    Record<string, { proficient?: boolean }> | Record<string, boolean> | null;
+  if (savingThrows && typeof savingThrows === 'object') {
+    const conSave = (savingThrows as Record<string, unknown>)['con'];
+    const proficient = typeof conSave === 'boolean'
+      ? conSave
+      : typeof conSave === 'object' && conSave !== null
+        ? Boolean((conSave as { proficient?: boolean }).proficient)
+        : false;
+    if (proficient && row.proficiency_bonus != null) {
+      conMod += row.proficiency_bonus;
+    }
+  }
+  return conMod;
+}
 
 // If every non-defeated combatant has an initiative, flip the encounter phase
 // from 'rolling_initiative' to 'active', seed current_turn_combatant_id to the
@@ -138,6 +207,24 @@ async function assertEncounterActive(encounterId: string) {
   }
 }
 
+// Keep linked character sheets in sync with combat-state HP so damage/healing
+// is reflected outside the encounter UI immediately (not only when combat ends).
+async function syncLinkedCharacterHpFromCombatant(combatantId: string): Promise<string | null> {
+  const { rows: [updated] } = await query<{ characterId: string }>(
+    `UPDATE characters c
+        SET hp_current = ec.hp_current,
+            hp_max     = COALESCE(ec.hp_max, c.hp_max),
+            hp_temp    = COALESCE(ec.hp_temp, 0),
+            updated_at = NOW()
+       FROM encounter_combatants ec
+      WHERE ec.id = $1
+        AND ec.character_id = c.id
+    RETURNING c.id AS "characterId"`,
+    [combatantId]
+  );
+  return updated?.characterId ?? null;
+}
+
 // If the combatant is currently concentrating, compute the DC for the
 // Constitution save (max of 10 and floor(damage/2) per PHB), persist it, and
 // publish `combatant.concentration_check_required` so the UI can prompt.
@@ -152,12 +239,22 @@ async function maybeTriggerConcentrationCheck(
     id: string;
     spellName: string;
     ownerUserId: string | null;
+    characterId: string | null;
+    inspiration: boolean | null;
     combatantName: string;
+    con: number | null;
+    proficiency_bonus: number | null;
+    saving_throws: unknown;
   }>(
     `SELECT ct.id,
             ct.spell_name AS "spellName",
-            ch.owner_user_id AS "ownerUserId",
-            ec.name AS "combatantName"
+            COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId",
+            ch.id AS "characterId",
+            ch.inspiration,
+            ec.name AS "combatantName",
+            ch.con,
+            ch.proficiency_bonus,
+            ch.saving_throws
        FROM concentration_tracking ct
        JOIN encounter_combatants ec ON ec.id = ct.combatant_id
        LEFT JOIN characters ch ON ch.id = ec.character_id
@@ -170,6 +267,11 @@ async function maybeTriggerConcentrationCheck(
     `UPDATE concentration_tracking SET pending_dc = $1 WHERE id = $2`,
     [dc, active.id]
   );
+  const conSaveModifier = conSaveModifierFromSheet({
+    con: active.con,
+    proficiency_bonus: active.proficiency_bonus,
+    saving_throws: active.saving_throws,
+  });
   await publish(campaignId, 'combatant.concentration_check_required', {
     campaignId,
     encounterId,
@@ -186,10 +288,14 @@ async function maybeTriggerConcentrationCheck(
       type: 'save',
       label: `${active.combatantName} — Concentration (${active.spellName}) DC ${dc}`,
       dice: '1d20',
+      advantage: 'none',
       meta: {
         kind: 'concentration',
         spellName: active.spellName,
+        characterId: active.characterId,
+        inspirationAvailable: active.inspiration === true,
         dc,
+        conSaveModifier,
       },
     });
   }
@@ -403,24 +509,12 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
     );
     let resolvedCombatants = [...(combatants ?? [])];
     if (includeParty) {
-      // Auto-include only player-owned characters. A DM's own linked
-      // character is never considered part of the party — the DM runs the
-      // encounter, they don't fight in it.
-      const { rows: party } = await client.query<{ id: string }>(
-        `SELECT c.id
-           FROM characters c
-           JOIN campaign_members cm
-             ON cm.campaign_id = c.campaign_id
-            AND cm.user_id = c.owner_user_id
-            AND cm.role = 'player'
-          WHERE c.campaign_id = $1`,
-        [campaignId]
-      );
-      for (const pc of party) {
-        if (existingCharacterIds.has(pc.id)) continue;
+      const partyIds = await listPartyCharacterIds(campaignId, client);
+      for (const characterId of partyIds) {
+        if (existingCharacterIds.has(characterId)) continue;
         resolvedCombatants.push({
           type: 'player_character',
-          characterId: pc.id,
+          characterId,
         });
       }
     }
@@ -600,6 +694,7 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
     bonusActionUsed: boolean | null;
     reactionUsed: boolean | null;
     userId: string | null;
+    inspiration: boolean | null;
   }>(
     `SELECT ec.id AS "combatantId", ec.character_id AS "characterId", ec.type, ec.name,
             ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax", ec.hp_temp AS "hpTemp",
@@ -620,7 +715,8 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
             ec.action_used AS "actionUsed",
             ec.bonus_action_used AS "bonusActionUsed",
             ec.reaction_used AS "reactionUsed",
-            ch.owner_user_id AS "userId"
+            COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "userId",
+            ch.inspiration
      FROM encounter_combatants ec
      LEFT JOIN characters ch ON ch.id = ec.character_id
      WHERE ec.encounter_id = $1
@@ -744,7 +840,30 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
               ), 0) AS "inventoryCount",
               COALESCE(jsonb_array_length(
                 CASE WHEN jsonb_typeof(attacks) = 'array' THEN attacks ELSE '[]'::jsonb END
-              ), 0) AS "attacksCount"
+              ), 0)
+              + (
+                SELECT COUNT(*)::int
+                  FROM character_custom_attacks cca
+                 WHERE cca.character_id = characters.id
+                   AND cca.campaign_id = characters.campaign_id
+              )
+              + (
+                SELECT COUNT(*)::int
+                  FROM character_attack_profiles cap
+                 WHERE cap.character_id = characters.id
+                   AND cap.campaign_id = characters.campaign_id
+              )
+              + (
+                SELECT COUNT(*)::int
+                  FROM character_weapons cw
+                 WHERE cw.character_id = characters.id
+                   AND cw.campaign_id = characters.campaign_id
+                   AND NOT EXISTS (
+                     SELECT 1
+                       FROM character_attack_profiles cap2
+                      WHERE cap2.weapon_id = cw.id
+                   )
+              ) AS "attacksCount"
          FROM characters
         WHERE id = ANY($1::uuid[])`,
       [characterIds]
@@ -1151,7 +1270,7 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
     const { rows: [c] } = await query(
       `SELECT ec.id FROM encounter_combatants ec
        JOIN characters ch ON ec.character_id = ch.id
-       WHERE ec.id = $1 AND ch.owner_user_id = $2`,
+       WHERE ec.id = $1 AND (ch.owner_user_id = $2 OR ch.assigned_user_id = $2)`,
       [combatantId, req.user!.userId]
     );
     if (!c) throw new AppError(403, 'Cannot set initiative for this combatant');
@@ -1163,8 +1282,9 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
 
     // Load the stored modifier as the fallback so simple `{ d20 }` payloads
     // still resolve the right total even if the client omitted the modifier.
-    const { rows: [current] } = await client.query<{ initiativeModifier: number }>(
-      `SELECT initiative_modifier AS "initiativeModifier"
+    const { rows: [current] } = await client.query<{ initiativeModifier: number; characterId: string | null }>(
+      `SELECT initiative_modifier AS "initiativeModifier",
+              character_id AS "characterId"
          FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
       [combatantId, encounterId]
     );
@@ -1173,9 +1293,24 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
     let initiative: number;
     let d20: number | null = null;
     let modifier: number;
+    let inspirationUsed = false;
+    let inspirationD20: number | null = null;
 
     if ('d20' in body) {
-      d20 = body.d20;
+      const roll = await resolveD20WithInspiration({
+        campaignId,
+        characterId: current.characterId,
+        primaryD20: body.d20,
+        reason: 'Automatic inspiration on initiative',
+        actionContext: {
+          campaignId,
+          actorUserId: req.user!.userId,
+          originatedVia: 'player_action',
+        },
+      });
+      d20 = roll.d20;
+      inspirationUsed = roll.inspirationUsed;
+      inspirationD20 = roll.inspirationD20;
       modifier = body.modifier ?? current.initiativeModifier ?? 0;
       initiative = d20 + modifier;
     } else {
@@ -1211,6 +1346,8 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
       initiative,
       d20,
       modifier,
+      inspirationUsed,
+      inspirationD20,
     });
 
     res.json({
@@ -1218,6 +1355,8 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
       initiative,
       d20,
       modifier,
+      inspirationUsed,
+      inspirationD20,
       phaseChanged: advance.phaseChanged,
       currentTurnCombatantId: advance.currentTurnCombatantId,
     });
@@ -1244,17 +1383,19 @@ router.post('/:encounterId/initiative/prompt-all', requireAuth, async (req: Auth
     initiativeModifier: number;
     characterId: string | null;
     userId: string | null;
+    inspiration: boolean | null;
   }>(
     `SELECT ec.id AS "combatantId",
             ec.name AS "combatantName",
             ec.initiative_modifier AS "initiativeModifier",
             ec.character_id AS "characterId",
-            ch.owner_user_id AS "userId"
+            COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "userId",
+            ch.inspiration
        FROM encounter_combatants ec
        LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.encounter_id = $1
         AND ec.type = 'player_character'
-        AND ch.owner_user_id IS NOT NULL`,
+        AND COALESCE(ch.assigned_user_id, ch.owner_user_id) IS NOT NULL`,
     [encounterId]
   );
 
@@ -1274,7 +1415,13 @@ router.post('/:encounterId/initiative/prompt-all', requireAuth, async (req: Auth
       type: 'initiative',
       label: `${row.combatantName} — Roll for Initiative`,
       dice,
-      meta: { kind: 'initiative', initiativeModifier: modifier },
+      advantage: 'none',
+      meta: {
+        kind: 'initiative',
+        initiativeModifier: modifier,
+        characterId: row.characterId,
+        inspirationAvailable: row.inspiration === true,
+      },
     });
     sent++;
   }
@@ -1310,14 +1457,15 @@ router.post('/:encounterId/initiative/prompt-enemies', requireAuth, async (req: 
   );
   const pending = rows.filter((row) => row.initiative === null);
 
-  await publish(campaignId, 'dice.prompt', {
-    campaignId,
-    encounterId,
-    targetUserId: req.user!.userId,
-    type: 'initiative',
-    label: `Roll Initiative for ${pending.length} enemies / NPCs`,
-    dice: '1d20',
-    meta: {
+    await publish(campaignId, 'dice.prompt', {
+      campaignId,
+      encounterId,
+      targetUserId: req.user!.userId,
+      type: 'initiative',
+      label: `Roll Initiative for ${pending.length} enemies / NPCs`,
+      dice: '1d20',
+      advantage: 'none',
+      meta: {
       kind: 'enemy_initiative',
       combatants: pending.map((row) => ({
         combatantId: row.combatantId,
@@ -1506,10 +1654,11 @@ router.post('/:encounterId/combatants/:combatantId/perception-prompt', requireAu
   if (!combatant) throw new AppError(404, 'Combatant not found');
   if (combatant.type !== 'enemy') throw new AppError(400, 'Perception reveal is only valid for enemies');
 
-  const { rows: players } = await query<{ userId: string; characterId: string | null; skills: Record<string, { mod?: number }> | null }>(
+  const { rows: players } = await query<{ userId: string; characterId: string | null; skills: Record<string, { mod?: number }> | null; inspiration: boolean | null }>(
     `SELECT cm.user_id AS "userId",
             cm.character_id AS "characterId",
-            ch.skills
+            ch.skills,
+            ch.inspiration
      FROM campaign_members
      LEFT JOIN characters ch ON ch.id = cm.character_id
      WHERE campaign_id = $1 AND role = 'player'`,
@@ -1534,11 +1683,14 @@ router.post('/:encounterId/combatants/:combatantId/perception-prompt', requireAu
       type: 'check',
       label: 'Perception',
       dice: '1d20',
+      advantage: 'none',
       meta: {
         kind: 'perception_reveal',
         dc,
+        characterId: player?.characterId ?? null,
         skillKey: 'perception',
         skillModifier: perceptionMod,
+        inspirationAvailable: player?.inspiration === true,
       },
     });
   }
@@ -1550,7 +1702,7 @@ router.post('/:encounterId/combatants/:combatantId/perception-prompt', requireAu
 router.post('/:encounterId/combatants/:combatantId/perception-check', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, encounterId, combatantId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'any');
-  const { roll } = z.object({ roll: z.number().int().min(1) }).parse(req.body);
+  const { roll } = z.object({ roll: z.number().int().min(1).max(20) }).parse(req.body);
 
   const { rows: [combatant] } = await query<{ type: string; perceptionDc: number | null }>(
     `SELECT type, perception_dc AS "perceptionDc"
@@ -1562,7 +1714,26 @@ router.post('/:encounterId/combatants/:combatantId/perception-check', requireAut
   if (combatant.type !== 'enemy') throw new AppError(400, 'Perception reveal is only valid for enemies');
 
   const dc = combatant.perceptionDc ?? 12;
-  const success = roll >= dc;
+  const { rows: [character] } = await query<{ characterId: string }>(
+    `SELECT id AS "characterId"
+       FROM characters
+      WHERE campaign_id = $1
+        AND COALESCE(assigned_user_id, owner_user_id) = $2
+      LIMIT 1`,
+    [campaignId, req.user!.userId]
+  );
+  const resolvedRoll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: character?.characterId,
+    primaryD20: roll,
+    reason: 'Automatic inspiration on perception check',
+    actionContext: {
+      campaignId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    },
+  });
+  const success = resolvedRoll.d20 >= dc;
 
   if (success) {
     await query(
@@ -1583,7 +1754,13 @@ router.post('/:encounterId/combatants/:combatantId/perception-check', requireAut
     });
   }
 
-  res.json({ success, dc, total: roll });
+  res.json({
+    success,
+    dc,
+    total: resolvedRoll.d20,
+    inspirationUsed: resolvedRoll.inspirationUsed,
+    inspirationD20: resolvedRoll.inspirationD20,
+  });
 });
 
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/turn/next
@@ -1605,7 +1782,7 @@ router.post('/:encounterId/turn/next', requireAuth, async (req: AuthRequest, res
   if (role !== 'dm' && encounter.currentId) {
     const { rows: [c] } = await query(
       `SELECT ec.id FROM encounter_combatants ec JOIN characters ch ON ec.character_id = ch.id
-       WHERE ec.id = $1 AND ch.owner_user_id = $2`,
+       WHERE ec.id = $1 AND (ch.owner_user_id = $2 OR ch.assigned_user_id = $2)`,
       [encounter.currentId, req.user!.userId]
     );
     if (!c) throw new AppError(403, 'Not your turn');
@@ -1777,7 +1954,7 @@ router.post('/:encounterId/combatants/:combatantId/turn-action', requireAuth, as
   if (role !== 'dm') {
     if (combatant.type === 'enemy') throw new AppError(403, 'Cannot act as enemy');
     const { rows: [owns] } = await query(
-      `SELECT 1 FROM characters WHERE id = $1 AND owner_user_id = $2`,
+      `SELECT 1 FROM characters WHERE id = $1 AND (owner_user_id = $2 OR assigned_user_id = $2)`,
       [combatant.character_id, req.user!.userId]
     );
     if (!owns) throw new AppError(403, 'Not your combatant');
@@ -1971,7 +2148,7 @@ router.post('/:encounterId/combatants/:combatantId/turn-action', requireAuth, as
       `SELECT ee.threatened_by AS "threatenerId",
               ec.reaction_used AS "reactionUsed",
               ec.type,
-              ch.owner_user_id AS "ownerUserId",
+              COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId",
               (SELECT cm.user_id
                  FROM campaign_members cm
                  JOIN encounters e2 ON e2.campaign_id = cm.campaign_id
@@ -2236,7 +2413,7 @@ router.patch('/:encounterId/combatants/:combatantId/hp', requireAuth, async (req
   if (role !== 'dm') {
     if (combatant.type === 'enemy') throw new AppError(403, 'Cannot update enemy HP');
     const { rows: [owns] } = await query(
-      `SELECT 1 FROM characters WHERE id = $1 AND owner_user_id = $2`,
+      `SELECT 1 FROM characters WHERE id = $1 AND (owner_user_id = $2 OR assigned_user_id = $2)`,
       [combatant.character_id, req.user!.userId]
     );
     if (!owns) throw new AppError(403, 'Not your combatant');
@@ -2260,7 +2437,20 @@ router.patch('/:encounterId/combatants/:combatantId/hp', requireAuth, async (req
     [hpCurrent, body.hpTemp ?? null, hpMax, combatantId, shouldDefeat]
   );
 
-  await publish(campaignId, 'combatant.hp_updated', { campaignId, encounterId, combatantId, ...updated });
+  const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(combatantId);
+  await publish(campaignId, 'combatant.hp_updated', {
+    campaignId,
+    encounterId,
+    combatantId,
+    characterId: syncedCharacterId ?? combatant.character_id ?? null,
+    ...updated,
+  });
+  if (syncedCharacterId) {
+    await publish(campaignId, 'character.resources_updated', {
+      campaignId,
+      characterId: syncedCharacterId,
+    });
+  }
 
   if (hpCurrent === 0 && combatant.type !== 'enemy') {
     await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId });
@@ -2284,19 +2474,37 @@ router.post('/:encounterId/combatants/:combatantId/death-save', requireAuth, asy
 
   const { roll } = z.object({ roll: z.number().int().min(1).max(20) }).parse(req.body);
 
-  const { rows: [c] } = await query(
-    `SELECT death_save_successes AS successes, death_save_failures AS failures
+  const { rows: [c] } = await query<{
+    successes: number;
+    failures: number;
+    characterId: string | null;
+  }>(
+    `SELECT death_save_successes AS successes,
+            death_save_failures AS failures,
+            character_id AS "characterId"
      FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
     [combatantId, encounterId]
   );
   if (!c) throw new AppError(404, 'Combatant not found');
 
+  const resolvedRoll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: c.characterId,
+    primaryD20: roll,
+    reason: 'Automatic inspiration on death save',
+    actionContext: {
+      campaignId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    },
+  });
+  const effectiveRoll = resolvedRoll.d20;
   let { successes, failures } = c;
   let hpCurrent: number | null = null;
   let isStable = false;
   let isDead = false;
 
-  if (roll === 20) {
+  if (effectiveRoll === 20) {
     // Natural 20: restored to 1 HP
     isStable = true;
     hpCurrent = 1;
@@ -2305,7 +2513,7 @@ router.post('/:encounterId/combatants/:combatantId/death-save', requireAuth, asy
        WHERE id = $1`,
       [combatantId]
     );
-  } else if (roll === 1) {
+  } else if (effectiveRoll === 1) {
     failures = Math.min(failures + 2, 3);
     if (failures >= 3) isDead = true;
     await query(
@@ -2316,7 +2524,7 @@ router.post('/:encounterId/combatants/:combatantId/death-save', requireAuth, asy
        WHERE id = $3`,
       [failures, isDead, combatantId]
     );
-  } else if (roll >= 10) {
+  } else if (effectiveRoll >= 10) {
     successes += 1;
     if (successes >= 3) isStable = true;
     await query(
@@ -2336,7 +2544,16 @@ router.post('/:encounterId/combatants/:combatantId/death-save', requireAuth, asy
     );
   }
 
-  const result = { successes, failures, isStable, isDead, hpCurrent };
+  const result = {
+    successes,
+    failures,
+    isStable,
+    isDead,
+    hpCurrent,
+    roll: effectiveRoll,
+    inspirationUsed: resolvedRoll.inspirationUsed,
+    inspirationD20: resolvedRoll.inspirationD20,
+  };
   await publish(campaignId, 'combatant.death_save_recorded', { campaignId, encounterId, combatantId, ...result });
   if (isDead) {
     await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId });
@@ -2464,7 +2681,7 @@ router.post('/:encounterId/combatants/:combatantId/activate-feature', requireAut
     type: string;
   }>(
     `SELECT ec.character_id AS "characterId",
-            ch.owner_user_id AS "ownerUserId",
+            COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId",
             ec.type
        FROM encounter_combatants ec
        LEFT JOIN characters ch ON ch.id = ec.character_id
@@ -2550,7 +2767,7 @@ router.delete('/:encounterId/combatants/:combatantId/active-features/:featureSlu
   const role = await assertRole(req.user!.userId, campaignId, 'any');
 
   const { rows: [combatant] } = await query<{ ownerUserId: string | null }>(
-    `SELECT ch.owner_user_id AS "ownerUserId"
+    `SELECT COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId"
        FROM encounter_combatants ec
        LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.id = $1 AND ec.encounter_id = $2`,
@@ -2606,9 +2823,18 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     advantage:     z.enum(['none', 'advantage', 'disadvantage']).default('none'),
   }).parse(req.body);
 
+  const { rows: [attacker] } = await query<{ characterId: string | null }>(
+    `SELECT character_id AS "characterId"
+       FROM encounter_combatants
+      WHERE id = $1 AND encounter_id = $2`,
+    [body.attackerId, encounterId]
+  );
+  if (!attacker) throw new AppError(404, 'Attacker combatant not found');
+
   // Load target to get AC and damage modifier columns
   const { rows: [target] } = await query(
-    `SELECT ec.id, ec.type, ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax",
+    `SELECT ec.id, ec.type, ec.character_id AS "characterId",
+            ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax",
             ec.hp_temp AS "hpTemp", ec.ac,
             ec.damage_resistances AS "damageResistances",
             ec.damage_immunities AS "damageImmunities",
@@ -2624,13 +2850,20 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
   // Resolve effective AC — prefer combatant.ac (DM-entered), fall back to linked character.ac
   const targetAc: number | null = target.ac ?? target.charAc ?? null;
 
-  // Resolve final d20 value applying advantage / disadvantage
-  let d20: number = body.d20FaceValue;
-  if (body.advantage !== 'none' && body.d20FaceValue2 !== undefined) {
-    d20 = body.advantage === 'advantage'
-      ? Math.max(body.d20FaceValue, body.d20FaceValue2)
-      : Math.min(body.d20FaceValue, body.d20FaceValue2);
-  }
+  const roll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: attacker.characterId,
+    primaryD20: body.d20FaceValue,
+    secondaryD20: body.d20FaceValue2,
+    mode: body.advantage,
+    reason: 'Automatic inspiration on attack roll',
+    actionContext: {
+      campaignId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    },
+  });
+  const d20 = roll.d20;
 
   const attackTotal = d20 + body.attackBonus;
   const isCritical = d20 === 20;
@@ -2653,10 +2886,19 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
       data: {
         encounterId, attackerId: body.attackerId, targetId: body.targetId,
         d20, attackTotal, targetAc, hit: false,
+        inspirationUsed: roll.inspirationUsed,
+        inspirationD20: roll.inspirationD20,
       },
       refs: [{ entityType: 'combatant', entityId: body.targetId }],
     });
-    return res.json({ hit: false, d20, attackTotal, targetAc });
+    return res.json({
+      hit: false,
+      d20,
+      attackTotal,
+      targetAc,
+      inspirationUsed: roll.inspirationUsed,
+      inspirationD20: roll.inspirationD20,
+    });
   }
 
   // Compute raw damage
@@ -2705,6 +2947,7 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
      WHERE id = $3`,
     [hpCurrent, hpTemp, body.targetId, shouldDefeat]
   );
+  const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
   // Respond immediately after HP is persisted so the client never sees an
   // error due to a failure in downstream event emission.
@@ -2713,6 +2956,8 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     rawDamage: diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus,
     finalDamage: damage, damageType: body.damageType ?? null,
     hpCurrent, hpTemp,
+    inspirationUsed: roll.inspirationUsed,
+    inspirationD20: roll.inspirationD20,
   });
 
   // Fire events after responding — failures here don't affect the client.
@@ -2720,8 +2965,18 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     await publish(campaignId, 'combatant.hp_updated', {
       campaignId,
       encounterId,
-      combatantId: body.targetId, hpCurrent, hpTemp, hpMax: target.hpMax,
+      combatantId: body.targetId,
+      characterId: syncedCharacterId ?? target.characterId ?? null,
+      hpCurrent,
+      hpTemp,
+      hpMax: target.hpMax,
     });
+    if (syncedCharacterId) {
+      await publish(campaignId, 'character.resources_updated', {
+        campaignId,
+        characterId: syncedCharacterId,
+      });
+    }
 
     if (hpCurrent === 0 && target.type !== 'enemy') {
       await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: body.targetId });
@@ -2747,6 +3002,8 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
       data: {
         encounterId, attackerId: body.attackerId, targetId: body.targetId,
         d20, attackTotal, targetAc, critical: isCritical,
+        inspirationUsed: roll.inspirationUsed,
+        inspirationD20: roll.inspirationD20,
         damage, damageType: body.damageType ?? null,
         hpAfter: hpCurrent, hpTempAfter: hpTemp,
       },
@@ -2782,7 +3039,8 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   const body = z.object({
     attackerId:    z.string().uuid(),
     targetId:      z.string().uuid(),
-    attackName:    z.string().min(1),
+    attackId:      z.string().min(1).optional(),
+    attackName:    z.string().min(1).optional(),
     d20FaceValue:  z.number().int().min(1).max(20),
     d20FaceValue2: z.number().int().min(1).max(20).optional(),
     // When omitted, the endpoint runs in phase-1 (to-hit only) mode: no HP
@@ -2791,26 +3049,30 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
     damageDice:    z.array(z.number().int().min(1)).optional(),
     advantageOverride: z.enum(['none', 'advantage', 'disadvantage']).optional(),
     attackRange:   z.enum(['melee', 'ranged']).optional(),
+    targetCover:   z.enum(['none', 'half', 'three_quarters', 'total']).default('none'),
+    flanking:      z.boolean().default(false),
+    rangedInMelee: z.boolean().default(false),
+    attackRollDiceFaces: z.array(z.number().int().min(1).max(100)).optional(),
+  }).refine((value) => Boolean(value.attackId || value.attackName), {
+    message: 'attackId or attackName is required',
   }).parse(req.body);
 
   const toHitOnly = body.damageDice === undefined;
 
   const { rows: [attacker] } = await query<{
     characterId: string | null;
-    attacks: Array<{ name: string; attackBonus: number; damage: string | null; damageType: string | null }> | null;
   }>(
-    `SELECT ec.character_id AS "characterId", ch.attacks
+    `SELECT ec.character_id AS "characterId"
        FROM encounter_combatants ec
-       LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.id = $1 AND ec.encounter_id = $2`,
     [body.attackerId, encounterId]
   );
   if (!attacker) throw new AppError(404, 'Attacker not found');
   if (!attacker.characterId) throw new AppError(400, 'Attacker has no linked character sheet');
 
-  const attacks = Array.isArray(attacker.attacks) ? attacker.attacks : [];
-  const chosen = attacks.find((a) => a.name?.toLowerCase() === body.attackName.toLowerCase());
-  if (!chosen) throw new AppError(400, `Attack "${body.attackName}" not on character sheet`);
+  const attacks = await loadCharacterAttackOptions(attacker.characterId, campaignId);
+  const chosen = pickAttack(attacks, { attackId: body.attackId, attackName: body.attackName });
+  if (!chosen) throw new AppError(400, `Attack "${body.attackName ?? body.attackId}" not on character sheet`);
 
   const { rows: conditions } = await query<{ combatantId: string; condition: string }>(
     `SELECT combatant_id AS "combatantId", condition
@@ -2844,32 +3106,37 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   );
 
   const attackRange = body.attackRange ?? 'melee';
-  let advPoints = 0;
-  let disadvPoints = 0;
-
-  if (attackerConds.has('invisible') || attackerConds.has('hidden')) advPoints++;
-  if (attackerConds.has('blinded')) disadvPoints++;
-  if (attackerConds.has('frightened')) disadvPoints++;
-  if (attackerConds.has('poisoned')) disadvPoints++;
-  if (attackerConds.has('prone')) disadvPoints++;
-  if (attackerConds.has('restrained')) disadvPoints++;
-  if (attackerEffects.includes('hidden')) advPoints++;
-  if (helpForAttacker) advPoints++;
-
-  if (targetConds.has('invisible') || targetConds.has('hidden')) disadvPoints++;
-  if (targetConds.has('blinded')) advPoints++;
-  if (targetConds.has('paralyzed') || targetConds.has('stunned') || targetConds.has('unconscious')) advPoints++;
-  if (targetConds.has('restrained')) advPoints++;
-  if (targetConds.has('prone')) {
-    if (attackRange === 'melee') advPoints++;
-    else disadvPoints++;
-  }
-  if (targetEffects.includes('dodging')) disadvPoints++;
-
-  let advantage: 'none' | 'advantage' | 'disadvantage' = 'none';
-  if (advPoints > 0 && disadvPoints === 0) advantage = 'advantage';
-  else if (disadvPoints > 0 && advPoints === 0) advantage = 'disadvantage';
-  if (body.advantageOverride) advantage = body.advantageOverride;
+  const { activeFeatures: attackerFeaturesForRules } =
+    await loadAttackerActiveFeatures(body.attackerId, encounterId);
+  const customRules = await loadCombatRules(attacker.characterId, campaignId);
+  const rulesResolution = resolveAttackRules(
+    {
+      characterId: attacker.characterId,
+      campaignId,
+      attack: chosen,
+      attackRange,
+      targetCover: body.targetCover as TargetCover,
+      flanking: body.flanking,
+      rangedInMelee: body.rangedInMelee,
+      attackerConditions: attackerConds,
+      targetConditions: targetConds,
+      attackerEffects,
+      targetEffects,
+      activeFeatures: attackerFeaturesForRules.map((f) => f.slug),
+      targetId: body.targetId,
+    },
+    customRules,
+    body.advantageOverride,
+  );
+  const advantage = rulesResolution.advantage;
+  const modifierReasons = {
+    advantage: rulesResolution.advantageReasons,
+    disadvantage: rulesResolution.disadvantageReasons,
+    attackBonus: rulesResolution.attackBonusReasons,
+    attackRollDice: rulesResolution.attackRollDiceReasons,
+    targetCover: rulesResolution.targetCoverReasons,
+    damageBonus: rulesResolution.damageBonusReasons,
+  };
 
   const damageSpec = chosen.damage ?? '';
   const bonusMatch = damageSpec.match(/([+-]\s*\d+)\s*$/);
@@ -2879,7 +3146,8 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   // require refactoring. Instead, re-implement resolution here identically to
   // POST /attacks to keep changes localized and honest about this flow.
   const { rows: [target] } = await query(
-    `SELECT ec.id, ec.type, ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax",
+    `SELECT ec.id, ec.type, ec.character_id AS "characterId",
+            ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax",
             ec.hp_temp AS "hpTemp", ec.ac,
             ec.damage_resistances AS "damageResistances",
             ec.damage_immunities AS "damageImmunities",
@@ -2893,18 +3161,29 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   if (!target) throw new AppError(404, 'Target combatant not found');
 
   const targetAc: number | null = target.ac ?? target.charAc ?? null;
+  const targetEffectiveAc = targetAc === null ? null : targetAc + rulesResolution.targetCoverAcBonus;
 
-  let d20 = body.d20FaceValue;
-  if (advantage !== 'none' && body.d20FaceValue2 !== undefined) {
-    d20 = advantage === 'advantage'
-      ? Math.max(body.d20FaceValue, body.d20FaceValue2)
-      : Math.min(body.d20FaceValue, body.d20FaceValue2);
-  }
-  const attackBonus = chosen.attackBonus ?? 0;
-  const attackTotal = d20 + attackBonus;
+  const attackRoll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: attacker.characterId,
+    primaryD20: body.d20FaceValue,
+    secondaryD20: body.d20FaceValue2,
+    mode: advantage,
+    reason: 'Automatic inspiration on attack roll',
+    actionContext: {
+      campaignId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    },
+  });
+  const d20 = attackRoll.d20;
+  const attackRollDice = rollAttackRuleDice(rulesResolution.attackRollDice, body.attackRollDiceFaces);
+  const attackRollDiceTotal = attackRollDiceDelta(attackRollDice);
+  const attackBonus = (chosen.attackBonus ?? 0) + rulesResolution.attackBonusDelta;
+  const attackTotal = d20 + attackBonus + attackRollDiceTotal;
   const isCritical = d20 === 20;
   const autoMiss = d20 === 1;
-  const isHit = !autoMiss && (targetAc === null || isCritical || attackTotal >= targetAc);
+  const isHit = !autoMiss && (targetEffectiveAc === null || isCritical || attackTotal >= targetEffectiveAc);
 
   // Parse the damage spec (e.g. "1d8+3") so we can report it back to the
   // client on phase-1 responses. The client uses this to render the right
@@ -2950,13 +3229,21 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
       campaignId, encounterId,
       attackerId: body.attackerId,
       targetId: body.targetId,
-      d20, attackTotal, targetAc,
+      d20, attackTotal, targetAc: targetEffectiveAc,
       advantage,
       attackName: chosen.name,
     });
     return res.json({
       phase: 'resolved',
-      hit: false, d20, attackTotal, targetAc, advantage, attackName: chosen.name,
+      hit: false, d20, attackTotal, targetAc, targetEffectiveAc, advantage,
+      attackId: chosen.id,
+      attackName: chosen.name,
+      attackRollDice,
+      attackRollDiceTotal,
+      targetCoverAcBonus: rulesResolution.targetCoverAcBonus,
+      modifierReasons,
+      inspirationUsed: attackRoll.inspirationUsed,
+      inspirationD20: attackRoll.inspirationD20,
     });
   }
 
@@ -2970,6 +3257,10 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
     const featureExtraDice = collectFeatureExtraDice(
       ph1Features, chosen.damageType ?? '', body.targetId,
     );
+    const extraDice = [
+      ...featureExtraDice.map((d) => ({ ...d, source: 'feature' })),
+      ...rulesResolution.extraDice,
+    ];
     return res.json({
       phase: 'to_hit',
       hit: true,
@@ -2977,24 +3268,34 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
       d20,
       attackTotal,
       targetAc,
+      targetEffectiveAc,
       advantage,
+      attackId: chosen.id,
       attackName: chosen.name,
       damageType: chosen.damageType ?? null,
       damageSpec,
       damageDiceCount,
       damageDiceSides,
       damageBonus,
-      featureExtraDice,
+      featureExtraDice: extraDice,
+      attackRollDice,
+      attackRollDiceTotal,
+      targetCoverAcBonus: rulesResolution.targetCoverAcBonus,
+      modifierReasons,
+      inspirationUsed: attackRoll.inspirationUsed,
+      inspirationD20: attackRoll.inspirationD20,
     });
   }
 
   await consumeAttackerEffects();
 
   const damageDice = body.damageDice ?? [];
-  const diceFaces = isCritical
-    ? [...damageDice, ...damageDice]
-    : damageDice;
+  // The sheet attack flow is explicitly two-phase: after phase 1, the client
+  // asks the player for every damage die that should be rolled, including crit
+  // dice and rule/feature riders. Do not duplicate submitted dice here.
+  const diceFaces = damageDice;
   let damage = diceFaces.reduce((s, v) => s + v, 0) + damageBonus;
+  damage += rulesResolution.damageBonus;
 
   // Class feature damage bonuses (Rage +2/3/4, etc.)
   const { activeFeatures: attackerFeatures2, characterLevel: attackerLevel2 } =
@@ -3030,11 +3331,22 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
      WHERE id = $3`,
     [hpCurrent, hpTemp, body.targetId, shouldDefeat]
   );
+  const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
   await publish(campaignId, 'combatant.hp_updated', {
     campaignId, encounterId,
-    combatantId: body.targetId, hpCurrent, hpTemp, hpMax: target.hpMax,
+    combatantId: body.targetId,
+    characterId: syncedCharacterId ?? target.characterId ?? null,
+    hpCurrent,
+    hpTemp,
+    hpMax: target.hpMax,
   });
+  if (syncedCharacterId) {
+    await publish(campaignId, 'character.resources_updated', {
+      campaignId,
+      characterId: syncedCharacterId,
+    });
+  }
 
   if (hpCurrent === 0 && target.type !== 'enemy') {
     await publish(campaignId, 'combatant.death_save_started', {
@@ -3058,12 +3370,20 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
     d20,
     attackTotal,
     targetAc,
+    targetEffectiveAc,
     advantage,
+    attackId: chosen.id,
     attackName: chosen.name,
     damageType: chosen.damageType ?? null,
     finalDamage: damage,
+    attackRollDice,
+    attackRollDiceTotal,
+    targetCoverAcBonus: rulesResolution.targetCoverAcBonus,
     hpCurrent,
     hpTemp,
+    modifierReasons,
+    inspirationUsed: attackRoll.inspirationUsed,
+    inspirationD20: attackRoll.inspirationD20,
   });
 });
 
@@ -3076,7 +3396,10 @@ router.post('/:encounterId/combatants/:combatantId/concentration-save', requireA
 
   // Get CON save modifier from character sheet + pending DC from concentration
   const { rows: [combatant] } = await query(
-    `SELECT ch.con, ch.proficiency_bonus, ch.saving_throws,
+    `SELECT ch.id AS "characterId",
+            ch.con,
+            ch.proficiency_bonus,
+            ch.saving_throws,
             ct.spell_name AS "spellName",
             ct.pending_dc AS "pendingDc"
      FROM encounter_combatants ec
@@ -3086,22 +3409,25 @@ router.post('/:encounterId/combatants/:combatantId/concentration-save', requireA
     [combatantId, encounterId]
   );
 
-  // CON save: CON ability mod; add proficiency if CON saves are proficient.
-  let conMod = combatant ? Math.floor((combatant.con - 10) / 2) : 0;
-  const savingThrows = (combatant?.saving_throws ?? {}) as
-    Record<string, { proficient?: boolean }> | Record<string, boolean> | null;
-  if (savingThrows && typeof savingThrows === 'object') {
-    const conSave = (savingThrows as Record<string, unknown>)['con'];
-    const proficient = typeof conSave === 'boolean'
-      ? conSave
-      : typeof conSave === 'object' && conSave !== null
-        ? Boolean((conSave as { proficient?: boolean }).proficient)
-        : false;
-    if (proficient && combatant?.proficiency_bonus) {
-      conMod += combatant.proficiency_bonus;
-    }
-  }
-  const total = roll + conMod;
+  const conMod = combatant
+    ? conSaveModifierFromSheet({
+      con: combatant.con,
+      proficiency_bonus: combatant.proficiency_bonus,
+      saving_throws: combatant.saving_throws,
+    })
+    : 0;
+  const resolvedRoll = await resolveD20WithInspiration({
+    campaignId,
+    characterId: combatant?.characterId ?? null,
+    primaryD20: roll,
+    reason: 'Automatic inspiration on concentration save',
+    actionContext: {
+      campaignId,
+      actorUserId: req.user!.userId,
+      originatedVia: 'player_action',
+    },
+  });
+  const total = resolvedRoll.d20 + conMod;
 
   // DC set when concentration_check_required fired after damage.
   const dc = combatant?.pendingDc ?? 10;
@@ -3121,7 +3447,16 @@ router.post('/:encounterId/combatants/:combatantId/concentration-save', requireA
     );
   }
 
-  res.json({ saved, dc, totalWithModifier: total, spellName, concentrationDropped: !saved });
+  res.json({
+    saved,
+    dc,
+    totalWithModifier: total,
+    spellName,
+    concentrationDropped: !saved,
+    d20: resolvedRoll.d20,
+    inspirationUsed: resolvedRoll.inspirationUsed,
+    inspirationD20: resolvedRoll.inspirationD20,
+  });
 });
 
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/use-item
@@ -3155,7 +3490,7 @@ router.post('/:encounterId/combatants/:combatantId/use-item', requireAuth, async
     type: string;
     ownerUserId: string | null;
   }>(
-    `SELECT ec.character_id AS "characterId", ec.type, ch.owner_user_id AS "ownerUserId"
+    `SELECT ec.character_id AS "characterId", ec.type, COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId"
        FROM encounter_combatants ec
        LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.id = $1 AND ec.encounter_id = $2`,
@@ -3367,7 +3702,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     type: string;
     ownerUserId: string | null;
   }>(
-    `SELECT ec.character_id AS "characterId", ec.type, ch.owner_user_id AS "ownerUserId"
+    `SELECT ec.character_id AS "characterId", ec.type, COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId"
        FROM encounter_combatants ec
        LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.id = $1 AND ec.encounter_id = $2`,
@@ -3439,6 +3774,9 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       damage?: number;
       healed?: number;
       critical?: boolean;
+      d20?: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
     };
     const outcomes: TargetOutcome[] = [];
 
@@ -3530,8 +3868,20 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
           let dieIdx = 0;
           for (let i = 0; i < targets.length; i++) {
             const targetId = targets[i];
-            const d20 = d20Rolls[i];
-            if (d20 === undefined) { outcomes.push({ targetId }); continue; }
+            const submittedD20 = d20Rolls[i];
+            if (submittedD20 === undefined) { outcomes.push({ targetId }); continue; }
+            const spellRoll = await resolveD20WithInspiration({
+              campaignId,
+              characterId: combatant.characterId,
+              primaryD20: submittedD20,
+              reason: 'Automatic inspiration on spell attack roll',
+              actionContext: {
+                campaignId,
+                actorUserId: req.user!.userId,
+                originatedVia: 'player_action',
+              },
+            });
+            const d20 = spellRoll.d20;
             const { rows: [tgt] } = await client.query<{ ac: number | null; charAc: number | null }>(
               `SELECT ec.ac, ch.ac AS "charAc"
                  FROM encounter_combatants ec
@@ -3544,13 +3894,30 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
             const critical = d20 === 20;
             const autoMiss = d20 === 1;
             const hit = !autoMiss && (targetAc === null || critical || attackTotal >= targetAc);
-            if (!hit) { outcomes.push({ targetId, hit: false }); continue; }
+            if (!hit) {
+              outcomes.push({
+                targetId,
+                hit: false,
+                d20,
+                inspirationUsed: spellRoll.inspirationUsed,
+                inspirationD20: spellRoll.inspirationD20,
+              });
+              continue;
+            }
             const expected = critical ? dice.count * 2 : dice.count;
             const faces = damageDiceProvided.slice(dieIdx, dieIdx + expected);
             dieIdx += expected;
             const damage = faces.reduce((s, v) => s + v, 0);
             const applied = await applyDamage(targetId, damage, resolver.damageType);
-            outcomes.push({ targetId, hit: true, critical, damage: applied });
+            outcomes.push({
+              targetId,
+              hit: true,
+              critical,
+              damage: applied,
+              d20,
+              inspirationUsed: spellRoll.inspirationUsed,
+              inspirationD20: spellRoll.inspirationD20,
+            });
           }
           break;
         }
@@ -3563,11 +3930,36 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
           const baseDamage = faces.reduce((s, v) => s + v, 0);
           for (const targetId of targets) {
             const saveEntry = body.targetSaves?.find((s) => s.targetId === targetId);
-            const saved = saveEntry ? (saveEntry.roll + saveEntry.modifier) >= spellSaveDc : false;
+            let saveD20: number | undefined;
+            let inspirationUsed = false;
+            let inspirationD20: number | null = null;
+            if (saveEntry) {
+              const { rows: [targetCharacter] } = await client.query<{ characterId: string | null }>(
+                `SELECT character_id AS "characterId"
+                   FROM encounter_combatants
+                  WHERE id = $1 AND encounter_id = $2`,
+                [targetId, encounterId]
+              );
+              const saveRoll = await resolveD20WithInspiration({
+                campaignId,
+                characterId: targetCharacter?.characterId,
+                primaryD20: saveEntry.roll,
+                reason: 'Automatic inspiration on saving throw',
+                actionContext: {
+                  campaignId,
+                  actorUserId: req.user!.userId,
+                  originatedVia: 'player_action',
+                },
+              });
+              saveD20 = saveRoll.d20;
+              inspirationUsed = saveRoll.inspirationUsed;
+              inspirationD20 = saveRoll.inspirationD20;
+            }
+            const saved = saveEntry ? ((saveD20 ?? saveEntry.roll) + saveEntry.modifier) >= spellSaveDc : false;
             let amount = baseDamage;
             if (saved) amount = resolver.kind === 'save_half' ? Math.floor(baseDamage / 2) : 0;
             const applied = await applyDamage(targetId, amount, resolver.damageType);
-            outcomes.push({ targetId, saved, damage: applied });
+            outcomes.push({ targetId, saved, damage: applied, d20: saveD20, inspirationUsed, inspirationD20 });
           }
           break;
         }
@@ -3623,6 +4015,15 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     }
 
     await client.query('COMMIT');
+
+    // Notify all clients that this character's resources changed so the
+    // character sheet refreshes its spell slot pips in real time.
+    if (body.slotLevel > 0) {
+      await publish(campaignId, 'character.resources_updated', {
+        campaignId,
+        characterId: combatant.characterId,
+      });
+    }
 
     // Mark the action economy slot consumed so the UI disables further actions.
     const slotCol = body.actionSlot === 'bonus_action' ? 'bonus_action_used' : 'action_used';

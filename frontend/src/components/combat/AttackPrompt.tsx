@@ -150,6 +150,11 @@ export function AttackPrompt({ prompt, campaignId, combatants }: AttackPromptPro
             d20 roll: {result.d20} → total {result.attackTotal}
             {result.targetAc !== null && ` vs AC ${result.targetAc}`}
           </p>
+          {result.inspirationUsed && (
+            <p className="text-xs text-amber-300">
+              Inspiration auto-used{result.inspirationD20 ? ` (rolled ${result.inspirationD20})` : ''}.
+            </p>
+          )}
 
           {result.hit && result.finalDamage !== undefined && (
             <p className="text-sm text-foreground font-medium">
@@ -201,6 +206,11 @@ export function AttackPrompt({ prompt, campaignId, combatants }: AttackPromptPro
             {attackBonus > 0 ? '+' : ''}{attackBonus}
           </span>
         </div>
+      )}
+      {prompt.meta?.inspirationAvailable === true && (
+        <p className="text-xs text-amber-300/90 text-center">
+          Inspiration will be auto-used for best-of-two when you submit.
+        </p>
       )}
 
       {/* Target selector */}

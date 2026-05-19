@@ -37,7 +37,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   onEndTurn: () => void;
   endingTurn?: boolean;
-  onAttack?: () => void;
+  onAttack?: (slot?: 'action' | 'bonus_action' | 'reaction') => void;
   onCastSpell?: () => void;
   onUseItem?: () => void;
 }
@@ -261,8 +261,8 @@ export function TurnActionSheet({
     Object.values(spellSlotsMax).some((v) => (v as number) > 0);
 
   function selectAction(def: ActionDef) {
-    if (def.kind === 'attack' && onAttack) {
-      onAttack();
+    if ((def.kind === 'attack' || def.kind === 'bonus_attack') && onAttack) {
+      onAttack(def.slot as 'action' | 'bonus_action' | 'reaction');
       // Action slot is consumed by CharacterAttackDialog once the player
       // actually commits an attack (to-hit roll succeeds). Opening the
       // dialog and closing it without rolling must not burn the action.
@@ -325,6 +325,7 @@ export function TurnActionSheet({
                         type: 'save',
                         label: 'Death Saving Throw',
                         dice: '1d20',
+                        advantage: 'none',
                         encounterId,
                         combatantId: combatant.combatantId,
                       })
@@ -471,6 +472,7 @@ export function TurnActionSheet({
                                 type: 'custom',
                                 label: `Second Wind — roll 1d10`,
                                 dice: '1d10',
+                                advantage: 'none',
                                 meta: { kind: 'second_wind', featureSlug: 'second-wind', combatantId: combatant.combatantId },
                               });
                             } else {

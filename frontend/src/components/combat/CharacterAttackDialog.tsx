@@ -22,22 +22,26 @@ interface Props {
   attacker: EncounterCombatant;
   combatants: EncounterCombatant[];
   open: boolean;
+  actionSlot?: 'action' | 'bonus_action' | 'reaction';
   onOpenChange: (open: boolean) => void;
 }
 
 type AttackResult = Awaited<ReturnType<typeof encounters.attackFromSheet>>;
 
 interface SheetAttack {
+  id: string;
   name: string;
   attackBonus: number;
   damage: string | null;
   damageType: string | null;
+  source: string;
 }
 
 // Returns true if two attacks look like the same entry (DM Beyond can emit
 // the same weapon twice — once as an inventory item and once as a class
 // action — which used to show up as duplicate dropdown options).
 function sameAttack(a: SheetAttack, b: SheetAttack): boolean {
+  if (a.id !== b.id) return false;
   return (
     a.name.trim().toLowerCase() === b.name.trim().toLowerCase() &&
     (a.damage ?? '') === (b.damage ?? '') &&
@@ -67,7 +71,36 @@ function parseDice(dice: string | null | undefined): { count: number; sides: num
   };
 }
 
+function targetAcText(result: AttackResult): string {
+  const effective = result.targetEffectiveAc ?? result.targetAc;
+  if (effective === null || effective === undefined) return '—';
+  if (result.targetAc !== null && result.targetAc !== undefined && effective !== result.targetAc) {
+    return `${effective} (base ${result.targetAc})`;
+  }
+  return String(effective);
+}
+
 type Stage = 'to_hit' | 'miss' | 'damage' | 'resolved';
+
+function ModifierReasons({ result }: { result: AttackResult }) {
+  const reasons = result.modifierReasons;
+  if (!reasons) return null;
+  const entries = [
+    ...reasons.advantage.map((r) => `Advantage: ${r.label}`),
+    ...reasons.disadvantage.map((r) => `Disadvantage: ${r.label}`),
+    ...reasons.attackBonus.map((r) => `Attack bonus: ${r.label}`),
+    ...(reasons.attackRollDice ?? []).map((r) => `Attack dice: ${r.label}`),
+    ...(reasons.targetCover ?? []).map((r) => `Cover: ${r.label}`),
+    ...reasons.damageBonus.map((r) => `Damage bonus: ${r.label}`),
+  ];
+  if (entries.length === 0) return null;
+  return (
+    <div className="rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-[11px] text-muted-foreground">
+      {entries.slice(0, 4).join(' · ')}
+      {entries.length > 4 ? ` · +${entries.length - 4} more` : ''}
+    </div>
+  );
+}
 
 export function CharacterAttackDialog({
   campaignId,
@@ -75,11 +108,15 @@ export function CharacterAttackDialog({
   attacker,
   combatants,
   open,
+  actionSlot = 'action',
   onOpenChange,
 }: Props) {
   const [selectedAttackIndex, setSelectedAttackIndex] = useState(0);
   const [targetId, setTargetId] = useState('');
   const [attackRange, setAttackRange] = useState<'melee' | 'ranged'>('melee');
+  const [targetCover, setTargetCover] = useState<'none' | 'half' | 'three_quarters' | 'total'>('none');
+  const [flanking, setFlanking] = useState(false);
+  const [rangedInMelee, setRangedInMelee] = useState(false);
   const [advantageOverride, setAdvantageOverride] = useState<
     'auto' | 'none' | 'advantage' | 'disadvantage'
   >('auto');
@@ -97,7 +134,7 @@ export function CharacterAttackDialog({
   const logActionMutation = useMutation({
     mutationFn: () =>
       encounters.logTurnAction(campaignId, encounterId, attacker.combatantId, {
-        actionSlot: 'action',
+        actionSlot,
         actionKind: 'attack',
       }),
     onSuccess: () => {
@@ -113,7 +150,9 @@ export function CharacterAttackDialog({
     // If the Action slot was already spent earlier this turn (e.g. Extra
     // Attack on the second swing), don't re-log — the server flag is already
     // set and we'd just be appending a duplicate turn-action row.
-    if (attacker.actionUsed) return;
+    if (actionSlot === 'action' && attacker.actionUsed) return;
+    if (actionSlot === 'bonus_action' && attacker.bonusActionUsed) return;
+    if (actionSlot === 'reaction' && attacker.reactionUsed) return;
     logActionMutation.mutate();
   }
 
@@ -165,13 +204,31 @@ export function CharacterAttackDialog({
   const requiredDamageRolls = critical
     ? serverDamageDiceCount * 2
     : serverDamageDiceCount;
+  const extraDamageDice = useMemo(() => {
+    return (toHitResult?.featureExtraDice ?? []).flatMap((die) =>
+      Array.from({ length: critical ? die.count * 2 : die.count }).map(() => ({
+        faces: die.faces,
+        source: die.source ?? 'feature',
+      }))
+    );
+  }, [critical, toHitResult?.featureExtraDice]);
+  const damageRollInputs = useMemo(() => {
+    const base = serverDamageDiceCount > 0 && serverDamageDiceSides > 0
+      ? Array.from({ length: requiredDamageRolls }).map(() => ({
+        faces: serverDamageDiceSides,
+        source: 'weapon',
+      }))
+      : [];
+    return [...base, ...extraDamageDice];
+  }, [extraDamageDice, requiredDamageRolls, serverDamageDiceCount, serverDamageDiceSides]);
 
   const toHitMutation = useMutation({
     mutationFn: () =>
       encounters.attackFromSheet(campaignId, encounterId, {
         attackerId: attacker.combatantId,
         targetId,
-        attackName: attack?.name ?? '',
+        attackId: attack?.id,
+        attackName: attack?.name,
         d20FaceValue: parseInt(d20A, 10),
         d20FaceValue2: d20B ? parseInt(d20B, 10) : undefined,
         advantageOverride:
@@ -179,6 +236,9 @@ export function CharacterAttackDialog({
             ? undefined
             : (advantageOverride as 'none' | 'advantage' | 'disadvantage'),
         attackRange,
+        targetCover,
+        flanking,
+        rangedInMelee,
       }),
     onSuccess: (res) => {
       queryClient.invalidateQueries({
@@ -202,7 +262,8 @@ export function CharacterAttackDialog({
       encounters.attackFromSheet(campaignId, encounterId, {
         attackerId: attacker.combatantId,
         targetId,
-        attackName: attack?.name ?? '',
+        attackId: attack?.id,
+        attackName: attack?.name,
         d20FaceValue: parseInt(d20A, 10),
         d20FaceValue2: d20B ? parseInt(d20B, 10) : undefined,
         damageDice: damageDice.map((v) => parseInt(v, 10) || 0),
@@ -211,6 +272,10 @@ export function CharacterAttackDialog({
             ? undefined
             : (advantageOverride as 'none' | 'advantage' | 'disadvantage'),
         attackRange,
+        targetCover,
+        flanking,
+        rangedInMelee,
+        attackRollDiceFaces: toHitResult?.attackRollDice?.map((die) => die.value),
       }),
     onSuccess: (res) => {
       setFinalResult(res);
@@ -289,6 +354,7 @@ export function CharacterAttackDialog({
                   <option key={`${a.name}-${idx}`} value={idx}>
                     {a.name} — +{a.attackBonus} to hit, {a.damage ?? '—'}{' '}
                     {a.damageType ?? ''}
+                    {a.source !== 'weapon' ? ` (${a.source.replace(/_/g, ' ')})` : ''}
                   </option>
                 ))}
               </select>
@@ -328,6 +394,42 @@ export function CharacterAttackDialog({
                 </select>
               </div>
             </div>
+
+            {stage === 'to_hit' && (
+              <div className="rounded-md border border-zinc-800 bg-zinc-900/30 p-2 space-y-2">
+                <p className="text-xs uppercase tracking-wide text-muted-foreground">
+                  Rule context
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={targetCover}
+                    onChange={(e) => setTargetCover(e.target.value as typeof targetCover)}
+                    className="flex h-8 w-full rounded-md border border-input bg-background px-2 text-sm"
+                  >
+                    <option value="none">No cover</option>
+                    <option value="half">Half cover</option>
+                    <option value="three_quarters">3/4 cover</option>
+                    <option value="total">Total cover</option>
+                  </select>
+                  <label className="flex h-8 items-center gap-2 rounded-md border border-input bg-background px-2 text-xs">
+                    <input
+                      type="checkbox"
+                      checked={flanking}
+                      onChange={(e) => setFlanking(e.target.checked)}
+                    />
+                    Flanking
+                  </label>
+                </div>
+                <label className="flex h-8 items-center gap-2 rounded-md border border-input bg-background px-2 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={rangedInMelee}
+                    onChange={(e) => setRangedInMelee(e.target.checked)}
+                  />
+                  Ranged attack while within 5 ft. of a hostile creature
+                </label>
+              </div>
+            )}
 
             {stage === 'to_hit' && (
               <div>
@@ -415,9 +517,10 @@ export function CharacterAttackDialog({
                 <p className="text-base font-semibold">Miss</p>
                 <p className="text-xs text-muted-foreground">
                   d20 {toHitResult.d20} · total {toHitResult.attackTotal} vs AC{' '}
-                  {toHitResult.targetAc ?? '—'}
+                  {targetAcText(toHitResult)}
                   {toHitResult.advantage !== 'none' ? ` (${toHitResult.advantage})` : ''}
                 </p>
+                <ModifierReasons result={toHitResult} />
                 <Button
                   variant="outline"
                   className="w-full"
@@ -444,23 +547,24 @@ export function CharacterAttackDialog({
                   </p>
                   <p className="text-xs text-muted-foreground">
                     d20 {toHitResult.d20} · total {toHitResult.attackTotal} vs AC{' '}
-                    {toHitResult.targetAc ?? '—'}
+                    {targetAcText(toHitResult)}
                     {toHitResult.advantage !== 'none' ? ` (${toHitResult.advantage})` : ''}
                     {targetName ? ` · ${targetName}` : ''}
                   </p>
+                  <ModifierReasons result={toHitResult} />
                 </div>
 
-                {serverDamageDiceCount > 0 && serverDamageDiceSides > 0 ? (
+                {damageRollInputs.length > 0 ? (
                   <div className="flex items-center gap-3">
                     <DieIcon
-                      sides={serverDamageDiceSides as 4 | 6 | 8 | 10 | 12 | 20 | 100}
+                      sides={damageRollInputs[0].faces as 4 | 6 | 8 | 10 | 12 | 20 | 100}
                       size={48}
                     />
                     <div className="flex-1">
                       <p className="text-xs text-muted-foreground">
                         Roll{' '}
                         <span className="font-semibold text-foreground">
-                          {requiredDamageRolls}d{serverDamageDiceSides}
+                          {damageRollInputs.length} damage dice
                         </span>
                         {serverDamageBonus !== 0
                           ? ` ${serverDamageBonus >= 0 ? '+' : ''}${serverDamageBonus}`
@@ -472,22 +576,23 @@ export function CharacterAttackDialog({
                       <div
                         className="grid gap-1 mt-1"
                         style={{
-                          gridTemplateColumns: `repeat(${Math.min(requiredDamageRolls, 4)}, 1fr)`,
+                          gridTemplateColumns: `repeat(${Math.min(damageRollInputs.length, 4)}, 1fr)`,
                         }}
                       >
-                        {Array.from({ length: requiredDamageRolls }).map((_, i) => (
+                        {damageRollInputs.map((die, i) => (
                           <Input
                             key={i}
                             type="number"
                             min={1}
-                            max={serverDamageDiceSides}
+                            max={die.faces}
                             value={damageDice[i] ?? ''}
                             onChange={(e) => {
                               const next = [...damageDice];
                               next[i] = e.target.value;
                               setDamageDice(next);
                             }}
-                            placeholder={`d${serverDamageDiceSides}`}
+                            placeholder={`d${die.faces}`}
+                            title={die.source}
                             className="h-8 text-sm"
                           />
                         ))}
@@ -511,8 +616,8 @@ export function CharacterAttackDialog({
                   onClick={() => applyDamageMutation.mutate()}
                   disabled={
                     applyDamageMutation.isPending ||
-                    (requiredDamageRolls > 0 &&
-                      damageDice.filter(Boolean).length !== requiredDamageRolls)
+                    (damageRollInputs.length > 0 &&
+                      damageDice.filter(Boolean).length !== damageRollInputs.length)
                   }
                 >
                   {applyDamageMutation.isPending ? 'Applying…' : 'Apply Damage'}
@@ -531,9 +636,10 @@ export function CharacterAttackDialog({
                 </p>
                 <p className="text-xs text-muted-foreground">
                   d20 {finalResult.d20} · total {finalResult.attackTotal} vs AC{' '}
-                  {finalResult.targetAc ?? '—'}
+                  {targetAcText(finalResult)}
                   {finalResult.advantage !== 'none' ? ` (${finalResult.advantage})` : ''}
                 </p>
+                <ModifierReasons result={finalResult} />
                 {finalResult.hit && (
                   <p className="text-xs text-muted-foreground">
                     {finalResult.finalDamage} {finalResult.damageType ?? ''} damage → HP{' '}

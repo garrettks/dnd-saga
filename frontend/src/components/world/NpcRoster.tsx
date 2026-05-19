@@ -1,7 +1,8 @@
 'use client';
 
 import { useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import Link from 'next/link';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { npcs, locations, factions } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Badge } from '@/components/ui/badge';
@@ -9,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { EntityDrawer } from '@/components/timeline/EntityDrawer';
 import { NpcEditor } from '@/components/world/NpcEditor';
-import { Pencil, Plus, Swords } from 'lucide-react';
+import { Pencil, Plus, Swords, UserPlus } from 'lucide-react';
 
 interface Props {
   campaignId: string;
@@ -23,6 +24,7 @@ function statusVariant(status: string): 'secondary' | 'outline' | 'destructive' 
 }
 
 export function NpcRoster({ campaignId, isDM }: Props) {
+  const queryClient = useQueryClient();
   const [drawerNpcId, setDrawerNpcId] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingNpcId, setEditingNpcId] = useState<string | null>(null);
@@ -46,6 +48,13 @@ export function NpcRoster({ campaignId, isDM }: Props) {
   const { data: factionList } = useQuery({
     queryKey: queryKeys.factions.list(campaignId),
     queryFn: () => factions.list(campaignId),
+  });
+  const promoteMutation = useMutation({
+    mutationFn: (npcId: string) => npcs.promoteToParty(campaignId, npcId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.list(campaignId) });
+    },
   });
 
   if (isLoading) {
@@ -167,6 +176,27 @@ export function NpcRoster({ campaignId, isDM }: Props) {
               <Badge variant={statusVariant(npc.status)} className="shrink-0 text-xs">
                 {npc.status}
               </Badge>
+              {isDM && npc.linkedCharacterId ? (
+                <Link
+                  href={`/campaigns/${campaignId}/party/${npc.linkedCharacterId}`}
+                  className="shrink-0 rounded-md px-2 py-1 text-xs font-medium text-primary hover:bg-primary/10"
+                >
+                  Open sheet
+                </Link>
+              ) : null}
+              {isDM && !npc.linkedCharacterId && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="shrink-0 h-8 px-2"
+                  onClick={() => promoteMutation.mutate(npc.npcId)}
+                  disabled={promoteMutation.isPending}
+                  aria-label={`Promote ${npc.name} to party companion`}
+                >
+                  <UserPlus className="h-4 w-4" />
+                </Button>
+              )}
               {isDM && (
                 <Button
                   type="button"

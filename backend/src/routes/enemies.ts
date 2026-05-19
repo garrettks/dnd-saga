@@ -10,7 +10,7 @@ const router = Router({ mergeParams: true });
 const SavedEnemySchema = z.object({
   name: z.string().min(1).max(100),
   hpMax: z.number().int().min(1),
-  ac: z.number().int().min(0),
+  ac: z.number().int(),
   initiativeModifier: z.number().int().default(0),
   speed: z.string().max(50).optional(),
   creatureType: z.string().max(50).optional(),

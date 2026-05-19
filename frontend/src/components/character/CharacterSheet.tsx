@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { motion } from 'framer-motion';
-import { Minus, Plus, Sparkles, Pencil, Trash2 } from 'lucide-react';
+import { Minus, Plus, Sparkles, Pencil, Trash2, Zap } from 'lucide-react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -13,13 +13,27 @@ import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
 } from '@/components/ui/dialog';
 import { characters } from '@/lib/api';
-import type { CharacterDetail, CharacterConditionPersistent, CustomAttackPayload } from '@/lib/api';
+import type {
+  AttackProfilePayload,
+  CharacterDetail,
+  CharacterCombatConfig,
+  CharacterConditionPersistent,
+  CombatRuleCover,
+  CombatRuleEffect,
+  CombatRulePayload,
+  CombatRulePredicate,
+  CombatRuleTrigger,
+  CustomAttackPayload,
+  CustomWeaponPayload,
+} from '@/lib/api';
+import { useDndStore } from '@/store';
 import { queryKeys } from '@/lib/queryClient';
 import { DdbSyncButton } from './DdbSyncButton';
 import { RulesLookupDrawer } from './RulesLookupDrawer';
 import { NotesEditor } from './NotesEditor';
 import { AvatarUploader } from './AvatarUploader';
 import { FeatureChargeCounter } from './FeatureChargeCounter';
+import { SpellSlotPips } from './SpellSlotPips';
 
 // ---------- Local types ----------
 
@@ -636,6 +650,509 @@ function CustomAttackDialog({ open, onClose, campaignId, characterId, initial }:
   );
 }
 
+type CombatRuleFormState = CombatRulePayload & { id?: string };
+
+const EMPTY_RULE_FORM: CombatRuleFormState = {
+  name: '',
+  trigger: 'attack_roll',
+  predicate: {},
+  effect: {},
+  priority: 0,
+  active: true,
+  notes: null,
+};
+
+const PREDICATE_KEYS = new Set([
+  'attackIds',
+  'attackNames',
+  'attackSources',
+  'damageTypes',
+  'attackRange',
+  'attackPropertiesAny',
+  'attackPropertiesAll',
+  'attackPropertiesNone',
+  'isSpellAttack',
+  'isWeaponAttack',
+  'targetCover',
+  'flanking',
+  'rangedInMelee',
+  'attackerConditionsAny',
+  'attackerConditionsAll',
+  'attackerConditionsNone',
+  'targetConditionsAny',
+  'targetConditionsAll',
+  'targetConditionsNone',
+  'activeFeaturesAny',
+  'activeFeaturesAll',
+  'activeFeaturesNone',
+  'targetIds',
+]);
+
+const EFFECT_KEYS = new Set([
+  'advantage',
+  'attackBonus',
+  'attackRollDice',
+  'targetCoverAcBonus',
+  'damageBonus',
+  'extraDice',
+  'reason',
+]);
+
+function commaList(value: string): string[] | undefined {
+  const items = value.split(',').map((v) => v.trim()).filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
+function listText(value: string[] | undefined): string {
+  return (value ?? []).join(', ');
+}
+
+function unsupportedKeys(value: object | undefined, allowed: Set<string>): string[] {
+  return Object.keys(value ?? {}).filter((key) => !allowed.has(key));
+}
+
+function cleanRule(rule: CombatRuleFormState): CombatRulePayload {
+  const predicate = Object.fromEntries(
+    Object.entries(rule.predicate).filter(([, value]) => {
+      if (value === undefined || value === null || value === '') return false;
+      if (Array.isArray(value)) return value.length > 0;
+      return true;
+    })
+  ) as CombatRulePredicate;
+  const effect = Object.fromEntries(
+    Object.entries(rule.effect).filter(([, value]) => {
+      if (value === undefined || value === null || value === '') return false;
+      if (typeof value === 'object' && !Array.isArray(value)) {
+        return Object.values(value).every((entry) => entry !== undefined && entry !== null && entry !== '');
+      }
+      return true;
+    })
+  ) as CombatRuleEffect;
+  return {
+    name: rule.name.trim(),
+    trigger: rule.trigger,
+    predicate,
+    effect,
+    priority: rule.priority ?? 0,
+    active: rule.active ?? true,
+    notes: rule.notes?.trim() || null,
+  };
+}
+
+const COMMON_RULE_TEMPLATES: CombatRulePayload[] = [
+  {
+    name: 'Reckless Attack Advantage',
+    trigger: 'attack_roll',
+    predicate: { attackNames: ['Reckless Attack', 'Reckless Greataxe'], attackRange: 'melee' },
+    effect: { advantage: 'advantage', reason: 'Reckless Attack' },
+    priority: 20,
+    active: true,
+    notes: 'Create or rename an attack profile to match this template, or edit the attackNames predicate.',
+  },
+  {
+    name: 'Berserker Frenzy Rider',
+    trigger: 'damage_roll',
+    predicate: { activeFeaturesAny: ['rage'], damageTypes: ['bludgeoning', 'piercing', 'slashing'] },
+    effect: { extraDice: { count: 2, faces: 6 }, reason: 'Frenzy while raging' },
+    priority: 10,
+    active: true,
+    notes: 'Useful for Shivsy-style Berserker rage riders; adjust dice as the feature scales.',
+  },
+  {
+    name: 'Half Cover',
+    trigger: 'attack_roll',
+    predicate: { targetCover: 'half' },
+    effect: { targetCoverAcBonus: 2, reason: 'Target has half cover' },
+    priority: 30,
+    active: true,
+    notes: '5e cover: half cover adds +2 AC against the attack.',
+  },
+  {
+    name: 'Three-Quarters Cover',
+    trigger: 'attack_roll',
+    predicate: { targetCover: 'three_quarters' },
+    effect: { targetCoverAcBonus: 5, reason: 'Target has three-quarters cover' },
+    priority: 30,
+    active: true,
+    notes: '5e cover: three-quarters cover adds +5 AC against the attack.',
+  },
+  {
+    name: 'Bless',
+    trigger: 'attack_roll',
+    predicate: { activeFeaturesAny: ['bless'] },
+    effect: { attackRollDice: { count: 1, faces: 4, mode: 'add' }, reason: 'Bless' },
+    priority: 10,
+    active: true,
+    notes: 'Adds 1d4 to attack rolls while Bless is active.',
+  },
+  {
+    name: 'Bane',
+    trigger: 'attack_roll',
+    predicate: { activeFeaturesAny: ['bane'] },
+    effect: { attackRollDice: { count: 1, faces: 4, mode: 'subtract' }, reason: 'Bane' },
+    priority: 10,
+    active: true,
+    notes: 'Subtracts 1d4 from attack rolls while Bane is active.',
+  },
+  {
+    name: 'Power Attack',
+    trigger: 'attack_roll',
+    predicate: { attackPropertiesAny: ['Heavy'] },
+    effect: { attackBonus: -5, damageBonus: 10, reason: 'Power attack tradeoff' },
+    priority: 10,
+    active: true,
+    notes: 'Great Weapon Master / Sharpshooter-style -5 to hit, +10 damage.',
+  },
+];
+
+function CombatConfigPanel({ campaignId, characterId }: { campaignId: string; characterId: string }) {
+  const queryClient = useQueryClient();
+  const [weapon, setWeapon] = useState<CustomWeaponPayload>({
+    name: '',
+    damage: '',
+    damageType: 'slashing',
+    rangeNormal: null,
+    rangeLong: null,
+    properties: [],
+  });
+  const [profile, setProfile] = useState<AttackProfilePayload>({
+    ...emptyForm(),
+    name: '',
+    weaponId: null,
+  });
+  const [rule, setRule] = useState<CombatRuleFormState>(EMPTY_RULE_FORM);
+  const [ruleError, setRuleError] = useState<string | null>(null);
+
+  const configQ = useQuery({
+    queryKey: ['character-combat-config', campaignId, characterId],
+    queryFn: () => characters.getCombatConfig(campaignId, characterId),
+  });
+
+  function invalidate() {
+    void queryClient.invalidateQueries({ queryKey: ['character-combat-config', campaignId, characterId] });
+    void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) });
+  }
+
+  const createWeapon = useMutation({
+    mutationFn: () => characters.createWeapon(campaignId, characterId, weapon),
+    onSuccess: () => {
+      setWeapon({ name: '', damage: '', damageType: 'slashing', rangeNormal: null, rangeLong: null, properties: [] });
+      invalidate();
+    },
+  });
+
+  const createProfile = useMutation({
+    mutationFn: () => characters.createAttackProfile(campaignId, characterId, profile),
+    onSuccess: () => {
+      setProfile({ ...emptyForm(), name: '', weaponId: null });
+      invalidate();
+    },
+  });
+
+  const createRule = useMutation({
+    mutationFn: async () => {
+      const predicateUnsupported = unsupportedKeys(rule.predicate as object, PREDICATE_KEYS);
+      const effectUnsupported = unsupportedKeys(rule.effect as object, EFFECT_KEYS);
+      if (predicateUnsupported.length > 0 || effectUnsupported.length > 0) {
+        throw new Error(`Unsupported rule fields: ${[...predicateUnsupported, ...effectUnsupported].join(', ')}`);
+      }
+      const payload = cleanRule(rule);
+      if (rule.id) {
+        await characters.updateCombatRule(campaignId, characterId, rule.id, payload);
+      } else {
+        await characters.createCombatRule(campaignId, characterId, payload);
+      }
+    },
+    onSuccess: () => {
+      setRuleError(null);
+      setRule(EMPTY_RULE_FORM);
+      invalidate();
+    },
+    onError: (err) => setRuleError(err instanceof Error ? err.message : 'Unable to save rule'),
+  });
+
+  const deleteWeapon = useMutation({
+    mutationFn: (weaponId: string) => characters.deleteWeapon(campaignId, characterId, weaponId),
+    onSuccess: invalidate,
+  });
+  const deleteProfile = useMutation({
+    mutationFn: (profileId: string) => characters.deleteAttackProfile(campaignId, characterId, profileId),
+    onSuccess: invalidate,
+  });
+  const deleteRule = useMutation({
+    mutationFn: (ruleId: string) => characters.deleteCombatRule(campaignId, characterId, ruleId),
+    onSuccess: invalidate,
+  });
+  const inputClass = 'h-8 text-sm';
+  const labelClass = 'text-xs text-muted-foreground mb-1 block';
+  const rulePredicateUnsupported = unsupportedKeys(rule.predicate as object, PREDICATE_KEYS);
+  const ruleEffectUnsupported = unsupportedKeys(rule.effect as object, EFFECT_KEYS);
+  const hasUnsupportedRuleFields = rulePredicateUnsupported.length > 0 || ruleEffectUnsupported.length > 0;
+
+  function setPredicate<K extends keyof CombatRulePredicate>(key: K, value: CombatRulePredicate[K] | undefined) {
+    setRule((r) => {
+      const next = { ...r.predicate };
+      if (value === undefined || (Array.isArray(value) && value.length === 0)) delete next[key];
+      else next[key] = value;
+      return { ...r, predicate: next };
+    });
+  }
+
+  function setEffect<K extends keyof CombatRuleEffect>(key: K, value: CombatRuleEffect[K] | undefined) {
+    setRule((r) => {
+      const next = { ...r.effect };
+      if (value === undefined || value === null || value === '') delete next[key];
+      else next[key] = value;
+      return { ...r, effect: next };
+    });
+  }
+
+  function setBooleanPredicate(key: 'flanking' | 'rangedInMelee', value: string) {
+    setPredicate(key, value === 'any' ? undefined : value === 'true');
+  }
+
+  function setAttackKind(value: string) {
+    setRule((r) => ({
+      ...r,
+      predicate: {
+        ...r.predicate,
+        isSpellAttack: value === 'spell' ? true : undefined,
+        isWeaponAttack: value === 'weapon' ? true : undefined,
+      },
+    }));
+  }
+
+  function applyRuleTemplate(template: CombatRulePayload) {
+    setRule({ ...template });
+    setRuleError(null);
+  }
+
+  function editRule(existing: CharacterCombatConfig['rules'][number]) {
+    setRule({
+      id: existing.id,
+      name: existing.name,
+      trigger: existing.trigger,
+      predicate: existing.predicate,
+      effect: existing.effect,
+      priority: existing.priority,
+      active: existing.active,
+      notes: existing.notes ?? null,
+    });
+    setRuleError(null);
+  }
+
+  return (
+    <div className="rounded-lg border border-border p-3 space-y-4">
+      <div>
+        <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">
+          Combat Config
+        </h2>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Per-character weapons, attack profiles, and declarative rules used by encounter attacks.
+        </p>
+      </div>
+
+      <div className="grid gap-3 md:grid-cols-3">
+        <div className="space-y-2">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Weapon</p>
+          <Input className={inputClass} placeholder="Greataxe of Sparks" value={weapon.name} onChange={(e) => setWeapon((w) => ({ ...w, name: e.target.value }))} />
+          <div className="grid grid-cols-2 gap-2">
+            <Input className={inputClass} placeholder="1d12" value={weapon.damage ?? ''} onChange={(e) => setWeapon((w) => ({ ...w, damage: e.target.value || null }))} />
+            <Input className={inputClass} placeholder="slashing" value={weapon.damageType ?? ''} onChange={(e) => setWeapon((w) => ({ ...w, damageType: e.target.value || null }))} />
+          </div>
+          <Input
+            className={inputClass}
+            placeholder="Heavy, Cleave"
+            value={weapon.properties.join(', ')}
+            onChange={(e) => setWeapon((w) => ({ ...w, properties: e.target.value.split(',').map((p) => p.trim()).filter(Boolean) }))}
+          />
+          <Button size="sm" className="w-full" disabled={!weapon.name.trim() || createWeapon.isPending} onClick={() => createWeapon.mutate()}>
+            Add Weapon
+          </Button>
+        </div>
+
+        <div className="space-y-2">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Attack Profile</p>
+          <Input className={inputClass} placeholder="Reckless Greataxe" value={profile.name} onChange={(e) => setProfile((p) => ({ ...p, name: e.target.value }))} />
+          <select
+            className="h-8 text-sm w-full rounded-md border border-input bg-background px-2"
+            value={profile.weaponId ?? ''}
+            onChange={(e) => setProfile((p) => ({ ...p, weaponId: e.target.value || null }))}
+          >
+            <option value="">No linked weapon</option>
+            {(configQ.data?.weapons ?? []).map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+          </select>
+          <div className="grid grid-cols-2 gap-2">
+            <Input className={inputClass} placeholder="1d12+3" value={profile.damage ?? ''} onChange={(e) => setProfile((p) => ({ ...p, damage: e.target.value || null }))} />
+            <Input className={inputClass} placeholder="slashing" value={profile.damageType ?? ''} onChange={(e) => setProfile((p) => ({ ...p, damageType: e.target.value || null }))} />
+          </div>
+          <Button size="sm" className="w-full" disabled={!profile.name.trim() || createProfile.isPending} onClick={() => createProfile.mutate()}>
+            Add Profile
+          </Button>
+        </div>
+
+        <div className="space-y-2">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Rule</p>
+          <Input className={inputClass} placeholder="Rage damage" value={rule.name} onChange={(e) => setRule((r) => ({ ...r, name: e.target.value }))} />
+          <select
+            className="h-8 text-sm w-full rounded-md border border-input bg-background px-2"
+            value={rule.trigger}
+            onChange={(e) => setRule((r) => ({ ...r, trigger: e.target.value as CombatRuleTrigger }))}
+          >
+            <option value="attack_roll">Attack roll</option>
+            <option value="damage_roll">Damage roll</option>
+          </select>
+          <div className="rounded-md border border-border p-2 space-y-2">
+            <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">When this applies</p>
+            <Input className={inputClass} placeholder="Attack names: Reckless Greataxe" value={listText(rule.predicate.attackNames)} onChange={(e) => setPredicate('attackNames', commaList(e.target.value))} />
+            <Input className={inputClass} placeholder="Damage types: slashing, piercing" value={listText(rule.predicate.damageTypes)} onChange={(e) => setPredicate('damageTypes', commaList(e.target.value))} />
+            <Input className={inputClass} placeholder="Attack properties: Heavy, Thrown" value={listText(rule.predicate.attackPropertiesAny)} onChange={(e) => setPredicate('attackPropertiesAny', commaList(e.target.value))} />
+            <div className="grid grid-cols-2 gap-2">
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.predicate.attackRange ?? ''} onChange={(e) => setPredicate('attackRange', e.target.value ? e.target.value as 'melee' | 'ranged' : undefined)}>
+                <option value="">Any range</option>
+                <option value="melee">Melee</option>
+                <option value="ranged">Ranged</option>
+              </select>
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.predicate.isSpellAttack ? 'spell' : rule.predicate.isWeaponAttack ? 'weapon' : 'any'} onChange={(e) => setAttackKind(e.target.value)}>
+                <option value="any">Any attack</option>
+                <option value="weapon">Weapon attack</option>
+                <option value="spell">Spell attack</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.predicate.targetCover ?? ''} onChange={(e) => setPredicate('targetCover', e.target.value ? e.target.value as CombatRuleCover : undefined)}>
+                <option value="">Any cover</option>
+                <option value="none">No cover</option>
+                <option value="half">Half</option>
+                <option value="three_quarters">3/4</option>
+                <option value="total">Total</option>
+              </select>
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.predicate.flanking === undefined ? 'any' : String(rule.predicate.flanking)} onChange={(e) => setBooleanPredicate('flanking', e.target.value)}>
+                <option value="any">Flanking?</option>
+                <option value="true">Flanking</option>
+                <option value="false">Not flanking</option>
+              </select>
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.predicate.rangedInMelee === undefined ? 'any' : String(rule.predicate.rangedInMelee)} onChange={(e) => setBooleanPredicate('rangedInMelee', e.target.value)}>
+                <option value="any">Near foe?</option>
+                <option value="true">Ranged in melee</option>
+                <option value="false">Not near foe</option>
+              </select>
+            </div>
+            <Input className={inputClass} placeholder="Active features: rage, bless" value={listText(rule.predicate.activeFeaturesAny)} onChange={(e) => setPredicate('activeFeaturesAny', commaList(e.target.value))} />
+            <Input className={inputClass} placeholder="Attacker conditions: poisoned, prone" value={listText(rule.predicate.attackerConditionsAny)} onChange={(e) => setPredicate('attackerConditionsAny', commaList(e.target.value))} />
+            <Input className={inputClass} placeholder="Target conditions: prone, restrained" value={listText(rule.predicate.targetConditionsAny)} onChange={(e) => setPredicate('targetConditionsAny', commaList(e.target.value))} />
+          </div>
+          <div className="rounded-md border border-border p-2 space-y-2">
+            <p className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider">What it does</p>
+            <select className="h-8 text-sm w-full rounded-md border border-input bg-background px-2" value={rule.effect.advantage ?? ''} onChange={(e) => setEffect('advantage', e.target.value ? e.target.value as 'advantage' | 'disadvantage' : undefined)}>
+              <option value="">No advantage change</option>
+              <option value="advantage">Grant advantage</option>
+              <option value="disadvantage">Grant disadvantage</option>
+            </select>
+            <div className="grid grid-cols-2 gap-2">
+              <Input className={inputClass} type="number" placeholder="Attack bonus" value={rule.effect.attackBonus ?? ''} onChange={(e) => setEffect('attackBonus', e.target.value === '' ? undefined : parseInt(e.target.value, 10))} />
+              <Input className={inputClass} type="number" placeholder="Damage bonus" value={rule.effect.damageBonus ?? ''} onChange={(e) => setEffect('damageBonus', e.target.value === '' ? undefined : parseInt(e.target.value, 10))} />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <Input className={inputClass} type="number" min={1} placeholder="Roll dice #" value={rule.effect.attackRollDice?.count ?? ''} onChange={(e) => setEffect('attackRollDice', e.target.value === '' ? undefined : { count: parseInt(e.target.value, 10), faces: rule.effect.attackRollDice?.faces ?? 4, mode: rule.effect.attackRollDice?.mode ?? 'add' })} />
+              <Input className={inputClass} type="number" min={2} placeholder="d4" value={rule.effect.attackRollDice?.faces ?? ''} onChange={(e) => setEffect('attackRollDice', e.target.value === '' ? undefined : { count: rule.effect.attackRollDice?.count ?? 1, faces: parseInt(e.target.value, 10), mode: rule.effect.attackRollDice?.mode ?? 'add' })} />
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.effect.attackRollDice?.mode ?? 'add'} onChange={(e) => setEffect('attackRollDice', { count: rule.effect.attackRollDice?.count ?? 1, faces: rule.effect.attackRollDice?.faces ?? 4, mode: e.target.value as 'add' | 'subtract' })}>
+                <option value="add">Add</option>
+                <option value="subtract">Subtract</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <Input className={inputClass} type="number" min={1} placeholder="Extra dice #" value={rule.effect.extraDice?.count ?? ''} onChange={(e) => setEffect('extraDice', e.target.value === '' ? undefined : { count: parseInt(e.target.value, 10), faces: rule.effect.extraDice?.faces ?? 6 })} />
+              <Input className={inputClass} type="number" min={2} placeholder="d6" value={rule.effect.extraDice?.faces ?? ''} onChange={(e) => setEffect('extraDice', e.target.value === '' ? undefined : { count: rule.effect.extraDice?.count ?? 1, faces: parseInt(e.target.value, 10) })} />
+              <select className="h-8 text-sm rounded-md border border-input bg-background px-2" value={rule.effect.targetCoverAcBonus ?? ''} onChange={(e) => setEffect('targetCoverAcBonus', e.target.value === '' ? undefined : parseInt(e.target.value, 10))}>
+                <option value="">Cover AC</option>
+                <option value="0">+0</option>
+                <option value="2">+2</option>
+                <option value="5">+5</option>
+              </select>
+            </div>
+            <Input className={inputClass} placeholder="Reason shown in combat log" value={rule.effect.reason ?? ''} onChange={(e) => setEffect('reason', e.target.value || undefined)} />
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Input className={inputClass} type="number" placeholder="Priority" value={rule.priority ?? 0} onChange={(e) => setRule((r) => ({ ...r, priority: parseInt(e.target.value, 10) || 0 }))} />
+            <label className="flex h-8 items-center gap-2 rounded-md border border-input px-2 text-xs">
+              <input type="checkbox" checked={rule.active ?? true} onChange={(e) => setRule((r) => ({ ...r, active: e.target.checked }))} />
+              Active
+            </label>
+          </div>
+          <Input className={inputClass} placeholder="Notes" value={rule.notes ?? ''} onChange={(e) => setRule((r) => ({ ...r, notes: e.target.value || null }))} />
+          {hasUnsupportedRuleFields && (
+            <p className="text-xs text-destructive">
+              Unsupported fields: {[...rulePredicateUnsupported, ...ruleEffectUnsupported].join(', ')}
+            </p>
+          )}
+          {ruleError && <p className="text-xs text-destructive">{ruleError}</p>}
+          <div className="grid grid-cols-2 gap-2">
+            <Button size="sm" variant="outline" disabled={!rule.id} onClick={() => setRule(EMPTY_RULE_FORM)}>
+              New
+            </Button>
+            <Button size="sm" disabled={!rule.name.trim() || createRule.isPending || hasUnsupportedRuleFields} onClick={() => createRule.mutate()}>
+              {rule.id ? 'Save Rule' : 'Add Rule'}
+            </Button>
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-md border border-border p-2">
+        <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wider">Templates</p>
+        <div className="mt-2 flex flex-wrap gap-2">
+          {COMMON_RULE_TEMPLATES.map((template) => (
+            <Button
+              key={template.name}
+              variant="outline"
+              size="sm"
+              onClick={() => applyRuleTemplate(template)}
+            >
+              Use {template.name}
+            </Button>
+          ))}
+        </div>
+        <p className="mt-1 text-[11px] text-muted-foreground">
+          Presets fill the rule form; review and save when ready.
+        </p>
+      </div>
+
+      <div className="grid gap-2 md:grid-cols-3">
+        <div className="space-y-1">
+          <label className={labelClass}>Weapons</label>
+          {(configQ.data?.weapons ?? []).map((w) => (
+            <div key={w.id} className="flex items-center justify-between rounded border border-border px-2 py-1 text-xs">
+              <span>{w.name} {w.damage ? `· ${w.damage}` : ''}</span>
+              <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => deleteWeapon.mutate(w.id)}><Trash2 className="h-3 w-3" /></Button>
+            </div>
+          ))}
+        </div>
+        <div className="space-y-1">
+          <label className={labelClass}>Profiles</label>
+          {(configQ.data?.attackProfiles ?? []).map((p) => (
+            <div key={p.id} className="flex items-center justify-between rounded border border-border px-2 py-1 text-xs">
+              <span>{p.name} {p.damage ? `· ${p.damage}` : ''}</span>
+              <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => deleteProfile.mutate(p.id)}><Trash2 className="h-3 w-3" /></Button>
+            </div>
+          ))}
+        </div>
+        <div className="space-y-1">
+          <label className={labelClass}>Rules</label>
+          {(configQ.data?.rules ?? []).map((r) => (
+            <div key={r.id} className="flex items-center justify-between rounded border border-border px-2 py-1 text-xs">
+              <span>{r.name} · {r.trigger}</span>
+              <div className="flex items-center gap-1">
+                <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => editRule(r)}><Pencil className="h-3 w-3" /></Button>
+                <Button variant="ghost" size="sm" className="h-6 w-6 p-0" onClick={() => deleteRule.mutate(r.id)}><Trash2 className="h-3 w-3" /></Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ---------- Overview tab ----------
 
 interface OverviewTabProps {
@@ -661,10 +1178,44 @@ function OverviewTab({
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) }),
   });
 
+  const slotMutation = useMutation({
+    mutationFn: (newSlots: Record<string, number>) =>
+      characters.updateResources(campaignId, characterId, { spellSlots: newSlots }),
+    onSuccess: () => void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) }),
+  });
+
+  const slotLevels = Object.entries(character.spellSlotsMax ?? {})
+    .map(([lvl, max]) => ({ level: Number(lvl), max: Number(max) }))
+    .filter((s) => s.max > 0)
+    .sort((a, b) => a.level - b.level);
+
+  function handleSlotToggle(level: number, newCurrent: number) {
+    slotMutation.mutate({ ...(character.spellSlots ?? {}), [String(level)]: newCurrent });
+  }
+
   const { data: persistentConditions = [] } = useQuery<CharacterConditionPersistent[]>({
     queryKey: queryKeys.characters.conditions(campaignId, characterId),
     queryFn: () => characters.getConditions(campaignId, characterId),
     enabled: !!campaignId && !!characterId,
+  });
+
+  const currentUser = useDndStore((s) => s.currentUser);
+  const isOwner = !!currentUser && character.ownerUserId === currentUser.userId;
+  const isAssignedCompanion =
+    !!currentUser && character.kind === 'companion' && character.assignedUserId === currentUser.userId;
+  const canEditIdentity = isOwner || isAssignedCompanion;
+  const [editingSubclass, setEditingSubclass] = useState(false);
+  const [subclassDraft, setSubclassDraft] = useState('');
+  const subclassMutation = useMutation({
+    mutationFn: (subclass: string | null) =>
+      characters.update(campaignId, characterId, { subclass }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData<CharacterDetail>(
+        queryKeys.characters.detail(campaignId, characterId),
+        (prev) => (prev ? { ...prev, ...updated } : prev),
+      );
+      setEditingSubclass(false);
+    },
   });
 
   const avatarUrl = character.avatarUrl ?? character.avatar_url ?? null;
@@ -729,10 +1280,56 @@ function OverviewTab({
               <Badge variant="secondary" className="text-xs">
                 {character.class} {character.level}
               </Badge>
-              {character.subclass && (
-                <Badge variant="outline" className="text-xs">
-                  {character.subclass}
+              {character.kind === 'companion' && (
+                <Badge variant="default" className="text-xs">
+                  Companion
                 </Badge>
+              )}
+              {editingSubclass ? (
+                <form
+                  className="flex items-center gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    subclassMutation.mutate(subclassDraft.trim() || null);
+                  }}
+                >
+                  <Input
+                    className="h-6 text-xs w-36 px-2"
+                    autoFocus
+                    value={subclassDraft}
+                    onChange={(e) => setSubclassDraft(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Escape') setEditingSubclass(false); }}
+                    placeholder="Subclass name…"
+                    maxLength={100}
+                    disabled={subclassMutation.isPending}
+                  />
+                  <Button type="submit" size="sm" variant="ghost" className="h-6 px-2 text-xs"
+                    disabled={subclassMutation.isPending}>
+                    {subclassMutation.isPending ? '…' : 'Save'}
+                  </Button>
+                  <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs"
+                    onClick={() => setEditingSubclass(false)}>
+                    Cancel
+                  </Button>
+                </form>
+              ) : (
+                <div className="flex items-center gap-1">
+                  {character.subclass ? (
+                    <Badge variant="outline" className="text-xs">{character.subclass}</Badge>
+                  ) : canEditIdentity ? (
+                    <span className="text-xs text-muted-foreground italic">No subclass</span>
+                  ) : null}
+                  {canEditIdentity && (
+                    <button
+                      type="button"
+                      aria-label="Edit subclass"
+                      className="text-muted-foreground hover:text-foreground transition-colors"
+                      onClick={() => { setSubclassDraft(character.subclass ?? ''); setEditingSubclass(true); }}
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
               )}
             </div>
             <p className="text-sm text-muted-foreground mt-1">
@@ -741,14 +1338,16 @@ function OverviewTab({
           </div>
         </div>
 
-        <div className="flex flex-col items-end gap-2">
-          <DdbSyncButton
-            campaignId={campaignId}
-            characterId={characterId}
-            lastSyncedAt={character.lastSyncedAt}
-            ddbCharacterId={character.ddbCharacterId}
-          />
-        </div>
+        {character.kind !== 'companion' && (
+          <div className="flex flex-col items-end gap-2">
+            <DdbSyncButton
+              campaignId={campaignId}
+              characterId={characterId}
+              lastSyncedAt={character.lastSyncedAt}
+              ddbCharacterId={character.ddbCharacterId}
+            />
+          </div>
+        )}
       </div>
 
       {/* HP */}
@@ -822,6 +1421,33 @@ function OverviewTab({
           />
         </div>
       </div>
+
+      {slotLevels.length > 0 && (
+        <div>
+          <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2 flex items-center gap-1.5">
+            <Zap className="h-3.5 w-3.5 text-blue-400" />
+            Spell Slots
+          </h2>
+          <div className="bg-card rounded-lg border border-border divide-y divide-border">
+            {slotLevels.map(({ level, max }) => {
+              const ordinals = ['1st','2nd','3rd','4th','5th','6th','7th','8th','9th'];
+              const current = Number(character.spellSlots?.[String(level)] ?? max);
+              return (
+                <div key={level} className="flex items-center gap-3 px-3 py-1.5">
+                  <span className="text-xs text-muted-foreground w-7 shrink-0">{ordinals[level - 1]}</span>
+                  <SpellSlotPips
+                    level={level}
+                    current={current}
+                    max={max}
+                    onToggle={(val) => handleSlotToggle(level, val)}
+                    isUpdating={slotMutation.isPending}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <div>
         <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">
@@ -1036,6 +1662,8 @@ function OverviewTab({
         characterId={characterId}
         initial={attackDialog.initial}
       />
+
+      <CombatConfigPanel campaignId={campaignId} characterId={characterId} />
 
       {/* Currency */}
       {character.currency && (
@@ -1335,8 +1963,21 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
           />
         </TabsContent>
 
-        <TabsContent value="notes" className="mt-0 flex-1">
-          <NotesEditor campaignId={campaignId} characterId={characterId} initialNotes={character.notes ?? ''} />
+        <TabsContent value="notes" className="mt-0 flex-1 overflow-y-auto">
+          <div className="p-4 space-y-4">
+            {character.backstory && (
+              <div>
+                <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">Backstory</h2>
+                <div className="rounded-lg border border-border px-3 py-2 text-sm text-foreground whitespace-pre-wrap">
+                  {character.backstory}
+                </div>
+              </div>
+            )}
+            <div>
+              <h2 className="text-xs font-semibold text-muted-foreground uppercase tracking-wider mb-2">Personal Notes</h2>
+              <NotesEditor campaignId={campaignId} characterId={characterId} initialNotes={character.notes ?? ''} />
+            </div>
+          </div>
         </TabsContent>
       </Tabs>
 
@@ -1345,6 +1986,7 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
         type={drawer.type}
         open={drawer.open}
         onClose={() => setDrawer({ open: false })}
+        characterSpells={character.spells ?? undefined}
       />
     </>
   );

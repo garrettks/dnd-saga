@@ -13,6 +13,7 @@ export interface EncounterCombatant {
   type: 'player' | 'enemy' | 'player_character' | 'npc';
   characterId: string | null;
   userId: string | null;
+  inspiration?: boolean | null;
   initiative: number | null;
   hpCurrent: number | null;
   hpMax: number | null;

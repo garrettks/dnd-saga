@@ -13,7 +13,8 @@ import { InviteCodePanel } from '@/components/settings/InviteCodePanel';
 import { NpcRoster } from '@/components/world/NpcRoster';
 import { LocationsList } from '@/components/world/LocationsList';
 import { ProfileDdbSettings } from '@/components/settings/ProfileDdbSettings';
-import { ShieldOff, Flag, LogOut } from 'lucide-react';
+import { ImportInventoryDialog } from '@/components/inventory/ImportInventoryDialog';
+import { ShieldOff, Flag, LogOut, ArrowRightLeft } from 'lucide-react';
 import { useAuth } from '@/hooks/useAuth';
 import { useDndStore } from '@/store';
 
@@ -27,6 +28,7 @@ export default function SettingsPage() {
   const [localInviteCode, setLocalInviteCode] = useState<string | null | undefined>(
     undefined
   );
+  const [importInventoryOpen, setImportInventoryOpen] = useState(false);
 
   const { data: campaign, isLoading, isError } = useQuery<CampaignDetail>({
     queryKey: queryKeys.campaigns.detail(campaignId),
@@ -183,6 +185,37 @@ export default function SettingsPage() {
           <div className="rounded-xl border border-border p-4 space-y-4">
             <LocationsList campaignId={campaignId} isDM />
           </div>
+        </section>
+      )}
+
+      {/* Section: Party Inventory */}
+      {isDm && (
+        <section className="mb-8">
+          <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide mb-3">
+            Party Inventory
+          </p>
+          <div className="rounded-xl border border-border p-4 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-foreground">Import from another campaign</p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Move all party inventory (and optionally currency) from one of your other campaigns into this one.
+              </p>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              className="shrink-0"
+              onClick={() => setImportInventoryOpen(true)}
+            >
+              <ArrowRightLeft size={14} className="mr-1.5" />
+              Import
+            </Button>
+          </div>
+          <ImportInventoryDialog
+            campaignId={campaignId}
+            open={importInventoryOpen}
+            onOpenChange={setImportInventoryOpen}
+          />
         </section>
       )}
 

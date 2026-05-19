@@ -73,17 +73,17 @@ export function DdbSyncButton({
         {syncMutation.isPending ? (
           <>
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Syncing…
+            <span className="hidden sm:inline">Syncing…</span>
           </>
         ) : (
           <>
             <RefreshCw className="h-3.5 w-3.5" />
-            Sync from D&amp;D Beyond
+            <span className="hidden sm:inline">Sync from D&amp;D Beyond</span>
           </>
         )}
       </Button>
       {lastSyncedAt && (
-        <p className="text-xs text-muted-foreground">
+        <p className="hidden sm:block text-xs text-muted-foreground">
           Last synced: {formatLastSynced(lastSyncedAt)}
         </p>
       )}

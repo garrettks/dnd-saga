@@ -51,6 +51,7 @@ export function InitiativeEntry({ prompt, campaignId }: InitiativeEntryProps) {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
+      queryClient.invalidateQueries({ queryKey: queryKeys.party.passives(campaignId) });
       setDicePrompt(null);
     },
   });
@@ -85,6 +86,11 @@ export function InitiativeEntry({ prompt, campaignId }: InitiativeEntryProps) {
         <p className="text-xs text-muted-foreground text-center">
           Enter 1–20 — the app adds your bonus for you.
         </p>
+        {prompt.meta?.inspirationAvailable === true && (
+          <p className="text-xs text-amber-300/90 text-center">
+            Inspiration will be auto-used for best-of-two when you submit.
+          </p>
+        )}
       </div>
 
       <div className="rounded-lg border border-border/70 bg-muted/40 px-4 py-3 text-sm">

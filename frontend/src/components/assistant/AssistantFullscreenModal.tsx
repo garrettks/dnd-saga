@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { X } from 'lucide-react';
 import {
   Dialog,
@@ -9,8 +10,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { CharacterAdvisorPanel } from '@/components/character/CharacterAdvisorPanel';
 import { DmAiPanel } from '@/components/assistant/DmAiPanel';
+import { PlayerAiChatPanel } from '@/components/assistant/PlayerAiChatPanel';
 import { useDndStore } from '@/store';
 
 export interface AssistantFullscreenModalProps {
@@ -31,7 +34,8 @@ export function AssistantFullscreenModal({
   characterName,
 }: AssistantFullscreenModalProps) {
   const isDm = role === 'dm';
-  const canOpenCharacterAdvisor = role === 'player' && !!characterId;
+  const [dmTab, setDmTab] = useState<'dm-ai' | 'chronicle'>('dm-ai');
+  const [playerTab, setPlayerTab] = useState<'advisor' | 'chronicle'>('advisor');
   const activeSessionId = useDndStore((s) =>
     s.activeCampaignId === campaignId ? s.activeSessionId : null
   );
@@ -41,12 +45,12 @@ export function AssistantFullscreenModal({
   const dmAssistTab = useDndStore((s) =>
     s.activeCampaignId === campaignId ? s.dmAssistTab : 'ask'
   );
-  const title = isDm ? 'DM AI' : 'Character Assistant';
+  const title = 'Assistant';
   const description = isDm
-    ? 'Ask (RAG) or Table log: paste what happened at the table and extract structured drafts to apply — not AI story generation.'
-    : canOpenCharacterAdvisor
-      ? `Rules help and personal sheet tweaks for ${characterName ?? 'your character'} — not shared world canon.`
-      : 'Link a character to use the assistant.';
+    ? 'DM AI: ask/narrate/build. Chronicle: narrate any character\'s actions and log them to the shared timeline.'
+    : characterId
+      ? `Advisor: personal sheet help for ${characterName ?? 'your character'}. Chronicle: narrate actions and log them to the shared timeline.`
+      : 'Chronicle: narrate character actions and log them to the shared timeline.';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -74,27 +78,60 @@ export function AssistantFullscreenModal({
 
         <div className="min-h-0 flex-1 flex flex-col">
           {isDm ? (
-            <DmAiPanel
-              className="flex-1 min-h-0 border-0 rounded-none"
-              campaignId={campaignId}
-              sessionId={activeSessionId}
-              sceneId={activeSceneId}
-              assistTab={dmAssistTab}
-            />
-          ) : canOpenCharacterAdvisor ? (
-            <CharacterAdvisorPanel
-              campaignId={campaignId}
-              characterId={characterId}
-              characterName={characterName ?? 'Character'}
-              className="flex h-full min-h-0 flex-col"
-            />
+            <Tabs
+              value={dmTab}
+              onValueChange={(v) => setDmTab(v as 'dm-ai' | 'chronicle')}
+              className="flex flex-col flex-1 min-h-0"
+            >
+              <TabsList className="shrink-0 mx-3 mt-2 self-start">
+                <TabsTrigger value="dm-ai">DM AI</TabsTrigger>
+                <TabsTrigger value="chronicle">Chronicle</TabsTrigger>
+              </TabsList>
+              <TabsContent value="dm-ai" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+                <DmAiPanel
+                  className="flex-1 min-h-0 border-0 rounded-none"
+                  campaignId={campaignId}
+                  sessionId={activeSessionId}
+                  sceneId={activeSceneId}
+                  assistTab={dmAssistTab}
+                />
+              </TabsContent>
+              <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+                <PlayerAiChatPanel
+                  campaignId={campaignId}
+                  defaultCharacterId={null}
+                  className="h-full"
+                />
+              </TabsContent>
+            </Tabs>
           ) : (
-            <div className="flex h-full items-center justify-center px-6 text-center">
-              <p className="text-sm text-muted-foreground">
-                No character is linked to your account in this campaign yet. Ask your DM to link one
-                in campaign settings.
-              </p>
-            </div>
+            <Tabs
+              value={playerTab}
+              onValueChange={(v) => setPlayerTab(v as 'advisor' | 'chronicle')}
+              className="flex flex-col flex-1 min-h-0"
+            >
+              <TabsList className="shrink-0 mx-3 mt-2 self-start">
+                {characterId && <TabsTrigger value="advisor">Advisor</TabsTrigger>}
+                <TabsTrigger value="chronicle">Chronicle</TabsTrigger>
+              </TabsList>
+              {characterId && (
+                <TabsContent value="advisor" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+                  <CharacterAdvisorPanel
+                    campaignId={campaignId}
+                    characterId={characterId}
+                    characterName={characterName ?? 'Character'}
+                    className="flex h-full min-h-0 flex-col"
+                  />
+                </TabsContent>
+              )}
+              <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+                <PlayerAiChatPanel
+                  campaignId={campaignId}
+                  defaultCharacterId={characterId}
+                  className="h-full"
+                />
+              </TabsContent>
+            </Tabs>
           )}
         </div>
       </DialogContent>

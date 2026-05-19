@@ -1,7 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import Link from 'next/link';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   npcs,
   locations,
@@ -97,6 +98,7 @@ function NpcDetailBody({
   isDM: boolean;
   onOpenEntity: (t: EntityOpenTarget) => void;
 }) {
+  const queryClient = useQueryClient();
   const { data, isLoading, isError } = useQuery({
     queryKey: queryKeys.npcs.detail(campaignId, npcId),
     queryFn: () => npcs.get(campaignId, npcId),
@@ -108,6 +110,14 @@ function NpcDetailBody({
   const { data: factionList } = useQuery({
     queryKey: queryKeys.factions.list(campaignId),
     queryFn: () => factions.list(campaignId),
+  });
+  const promoteMutation = useMutation({
+    mutationFn: () => npcs.promoteToParty(campaignId, npcId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.detail(campaignId, npcId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.list(campaignId) });
+    },
   });
 
   if (isLoading) return <DrawerSkeleton />;
@@ -156,6 +166,26 @@ function NpcDetailBody({
     <div className="space-y-4 mt-4">
       <div className="flex flex-wrap items-center gap-2">
         <Badge variant={statusVariant}>{data.status}</Badge>
+        {isDM && data.linkedCharacterId ? (
+          <Link
+            href={`/campaigns/${campaignId}/party/${data.linkedCharacterId}`}
+            className="rounded-md bg-primary px-2.5 py-1 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            Open party sheet
+          </Link>
+        ) : null}
+        {isDM && !data.linkedCharacterId && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 px-2 text-xs"
+            onClick={() => promoteMutation.mutate()}
+            disabled={promoteMutation.isPending}
+          >
+            {promoteMutation.isPending ? 'Promoting…' : 'Promote to party'}
+          </Button>
+        )}
         {data.factionId && (
           <Button
             variant="link"

@@ -89,7 +89,26 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   params.push(q.limit);
   const limitParam = i;
 
-  const { rows } = await query(
+  type TimelineRefRow = {
+    entityType: string;
+    entityId: string | null;
+    label: string | null;
+  };
+  type TimelineListRow = {
+    eventId: string;
+    sessionId: string | null;
+    sceneId: string | null;
+    category: 'combat' | 'adventuring' | 'interaction';
+    eventType: string;
+    visibility: 'public' | 'dm_only';
+    originatedVia: string;
+    summary: string;
+    eventData: Record<string, unknown>;
+    occurredAt: string;
+    refs: TimelineRefRow[];
+  };
+
+  const { rows } = await query<TimelineListRow>(
     `SELECT te.id AS "eventId",
             te.session_id AS "sessionId",
             te.scene_id AS "sceneId",
@@ -118,6 +137,45 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
       LIMIT $${limitParam}`,
     params
   );
+
+  const characterIdsToResolve = new Set<string>();
+  for (const row of rows) {
+    for (const ref of row.refs ?? []) {
+      if (
+        ref.entityType === 'character' &&
+        ref.entityId &&
+        !(typeof ref.label === 'string' && ref.label.trim().length > 0)
+      ) {
+        characterIdsToResolve.add(ref.entityId);
+      }
+    }
+  }
+
+  if (characterIdsToResolve.size > 0) {
+    const ids = [...characterIdsToResolve];
+    const { rows: chars } = await query<{ id: string; name: string }>(
+      `SELECT id, name
+         FROM characters
+        WHERE campaign_id = $1
+          AND id = ANY($2::uuid[])`,
+      [campaignId, ids]
+    );
+    const nameById = new Map(chars.map((c) => [c.id, c.name]));
+
+    for (const row of rows) {
+      row.refs = (row.refs ?? []).map((ref) => {
+        if (
+          ref.entityType === 'character' &&
+          ref.entityId &&
+          !(typeof ref.label === 'string' && ref.label.trim().length > 0)
+        ) {
+          const resolved = nameById.get(ref.entityId);
+          if (resolved) return { ...ref, label: resolved };
+        }
+        return ref;
+      });
+    }
+  }
 
   res.json(rows);
 });

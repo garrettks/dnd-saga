@@ -7,7 +7,7 @@ import { AuthRequest } from '../types';
 import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { publish } from '../events';
-import { mapDdbToCharacter, extractDdbData, type DdbCharacterData } from '../services/ddb';
+import { mapDdbToCharacter, syncDdbCombatConfig, type DdbCharacterData } from '../services/ddb';
 import { saveCharacterAvatar, deleteCharacterAvatar } from '../services/avatarStorage';
 import { createChatProvider, type ChatMessage } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
@@ -28,6 +28,40 @@ import {
 import { clampText } from '../services/chatContext';
 import { normalizeTraitDisplayName } from '../services/traitNames';
 import { getCharacterConditions } from '../services/worldActions';
+import {
+  assertCanEditCharacter,
+  canViewFullCharacter,
+} from '../services/characterAccess';
+import { partyCharacterPredicate } from '../services/partyRoster';
+import { loadCharacterAttackOptions } from '../services/combatRulesEngine';
+
+async function fetchOpen5eSubclassTraits(subclassName: string): Promise<object[]> {
+  try {
+    const url = `https://api.open5e.com/v2/classes/?name__icontains=${encodeURIComponent(subclassName)}&subclass_of__isnull=false&limit=10&fields=name,key,features,subclass_of`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+    if (!res.ok) return [];
+    const json = await res.json() as {
+      results: Array<{
+        name: string;
+        features: Array<{ name: string; desc: string; gained_at: Array<{ level: number }> }>;
+      }>;
+    };
+    const match = json.results.find(r => r.name.toLowerCase() === subclassName.toLowerCase())
+                ?? json.results[0];
+    if (!match) return [];
+    const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    return match.features.map(f => ({
+      source: 'subclass',
+      name: f.name,
+      slug: `subclass-${slug(subclassName)}-${slug(f.name)}`,
+      description: f.desc,
+      level: f.gained_at?.[0]?.level ?? null,
+      subclass: match.name,
+    }));
+  } catch {
+    return [];
+  }
+}
 
 // Budget for the CHARACTER PROFILE section in the advisor system prompt.
 // ~3000 chars ≈ 750 tokens. With ~5000 tokens for campaign context + ~1500
@@ -286,12 +320,7 @@ const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'im
 
 // GET /v1/campaigns/:campaignId/characters
 //
-// Returns the party — i.e. characters owned by users whose campaign_members
-// role is 'player'. A character owned by a DM (e.g. a former player who got
-// promoted, or a DM who self-linked a character) is intentionally excluded:
-// the DM's character is never part of the party for rest, encounter
-// auto-include, or party listings. The DM can still load their own character
-// directly via GET /characters/:id.
+// Returns the party: player-owned PCs plus DM-created companion characters.
 router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
   const { userId } = req.user!;
@@ -300,20 +329,24 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
   const { rows } = await query(
     `SELECT c.id AS "characterId", c.name, c.class, c.level,
             c.hp_current AS "hpCurrent", c.hp_max AS "hpMax",
-            c.owner_user_id AS "ownerId"
+            c.owner_user_id AS "ownerId",
+            COALESCE(c.kind, 'pc') AS kind,
+            c.linked_npc_id AS "linkedNpcId",
+            c.assigned_user_id AS "assignedUserId"
        FROM characters c
-       JOIN campaign_members cm
-         ON cm.campaign_id = c.campaign_id
-        AND cm.user_id = c.owner_user_id
-        AND cm.role = 'player'
-      WHERE c.campaign_id = $1`,
+      WHERE ${partyCharacterPredicate('c')}
+      ORDER BY c.name ASC`,
     [campaignId]
   );
 
   // Players cannot see enemy HP — redact for non-DM
   const characters = role === 'dm'
     ? rows
-    : rows.map((c) => (c.ownerId === userId ? c : { ...c, hpCurrent: null, hpMax: null }));
+    : rows.map((c) => (
+        c.ownerId === userId || c.assignedUserId === userId
+          ? c
+          : { ...c, hpCurrent: null, hpMax: null }
+      ));
 
   res.json(characters);
 });
@@ -366,6 +399,9 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
        id AS "characterId",
        campaign_id AS "campaignId",
        owner_user_id AS "ownerUserId",
+       COALESCE(kind, 'pc') AS kind,
+       linked_npc_id AS "linkedNpcId",
+       assigned_user_id AS "assignedUserId",
        name,
        ddb_character_id AS "ddbCharacterId",
        class,
@@ -415,7 +451,9 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
        spellcasting,
        attacks,
        hit_dice_current AS "hitDiceCurrent",
-       arcane_recovery_used AS "arcaneRecoveryUsed"
+       arcane_recovery_used AS "arcaneRecoveryUsed",
+       backstory,
+       custom_subclass_traits AS "customSubclassTraits"
      FROM characters
      WHERE id = $1 AND campaign_id = $2`,
     [characterId, campaignId]
@@ -425,108 +463,28 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
   // Only owner or DM gets full detail. Party members get a small public slice
   // — name/class/level/HP/AC plus CON, which the rest view needs to display
   // each PC's hit-die modifier on their card.
-  if (role !== 'dm' && character.ownerUserId !== userId) {
-    const { characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con } = character;
-    return res.json({ characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con });
+  if (!canViewFullCharacter({
+    ownerUserId: character.ownerUserId as string,
+    kind: character.kind as 'pc' | 'companion',
+    assignedUserId: character.assignedUserId as string | null,
+  }, userId, role)) {
+    const { characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con, kind, linkedNpcId, assignedUserId } = character;
+    return res.json({ characterId: id, name, class: cls, level, hpCurrent, hpMax, ac, con, kind, linkedNpcId, assignedUserId });
   }
 
-  // Merge custom attacks (authored manually) into the DDB-derived attacks array.
-  const { rows: customRows } = await query<{
-    id: string;
-    name: string;
-    abilityModifier: string;
-    proficient: boolean;
-    attackBonusOverride: number | null;
-    damage: string | null;
-    damageType: string | null;
-    secondaryDamage: string | null;
-    secondaryDamageType: string | null;
-    isMelee: boolean;
-    rangeNormal: number | null;
-    rangeLong: number | null;
-    aoeType: string | null;
-    aoeSize: number | null;
-    properties: string[];
-    isSpell: boolean;
-    saveAbility: string | null;
-    saveDcOverride: number | null;
-    notes: string | null;
-    displayOrder: number;
-  }>(
-    `SELECT
-       id,
-       name,
-       ability_modifier   AS "abilityModifier",
-       proficient,
-       attack_bonus_override AS "attackBonusOverride",
-       damage,
-       damage_type        AS "damageType",
-       secondary_damage   AS "secondaryDamage",
-       secondary_damage_type AS "secondaryDamageType",
-       is_melee           AS "isMelee",
-       range_normal       AS "rangeNormal",
-       range_long         AS "rangeLong",
-       aoe_type           AS "aoeType",
-       aoe_size           AS "aoeSize",
-       properties,
-       is_spell           AS "isSpell",
-       save_ability       AS "saveAbility",
-       save_dc_override   AS "saveDcOverride",
-       notes,
-       display_order      AS "displayOrder"
-     FROM character_custom_attacks
-    WHERE character_id = $1 AND campaign_id = $2
-    ORDER BY display_order, created_at`,
-    [characterId, campaignId]
+  // Merge DDB-derived attacks with manually-authored attacks, custom attack
+  // profiles, and custom weapons. Combat uses the same resolver so the sheet
+  // and encounter attack picker stay in sync.
+  character.attacks = await loadCharacterAttackOptions(characterId, campaignId);
+
+  // Supplement DDB traits with manually-imported subclass features when DDB didn't return any
+  const hasDdbSubclassTraits = (character.traits ?? []).some(
+    (t: { source: string }) => t.source === 'subclass'
   );
-
-  const abilityMods: Record<string, number> = {
-    str: Math.floor(((character.str ?? 10) - 10) / 2),
-    dex: Math.floor(((character.dex ?? 10) - 10) / 2),
-    con: Math.floor(((character.con ?? 10) - 10) / 2),
-    int: Math.floor(((character.int ?? 10) - 10) / 2),
-    wis: Math.floor(((character.wis ?? 10) - 10) / 2),
-    cha: Math.floor(((character.cha ?? 10) - 10) / 2),
-    none: 0,
-  };
-  const prof = character.proficiencyBonus ?? 2;
-
-  const customAttacks = customRows.map((r) => {
-    const attackBonus =
-      r.attackBonusOverride !== null && r.attackBonusOverride !== undefined
-        ? r.attackBonusOverride
-        : (abilityMods[r.abilityModifier] ?? 0) + (r.proficient ? prof : 0);
-
-    const range = r.rangeNormal
-      ? r.rangeLong
-        ? `${r.rangeNormal}/${r.rangeLong} ft`
-        : `${r.rangeNormal} ft`
-      : r.isMelee
-        ? '5 ft'
-        : null;
-
-    return {
-      id: r.id,
-      name: r.name,
-      attackBonus,
-      damage: r.damage,
-      damageType: r.damageType,
-      secondaryDamage: r.secondaryDamage,
-      secondaryDamageType: r.secondaryDamageType,
-      range,
-      properties: r.properties ?? [],
-      source: 'custom',
-      isMelee: r.isMelee,
-      isSpell: r.isSpell,
-      saveDc: r.saveDcOverride,
-      saveAbility: r.saveAbility,
-      aoeType: r.aoeType,
-      aoeSize: r.aoeSize,
-      notes: r.notes,
-    };
-  });
-
-  character.attacks = [...(character.attacks ?? []), ...customAttacks];
+  if (!hasDdbSubclassTraits && character.customSubclassTraits?.length) {
+    character.traits = [...(character.traits ?? []), ...character.customSubclassTraits];
+  }
+  delete character.customSubclassTraits;
 
   res.json(character);
 });
@@ -536,15 +494,7 @@ router.get('/:characterId/conditions', requireAuth, async (req: AuthRequest, res
   const { campaignId, characterId } = req.params;
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
-  if (role !== 'dm') {
-    const { rows: [owned] } = await query<{ ok: number }>(
-      `SELECT 1 AS ok
-         FROM characters
-        WHERE id = $1 AND campaign_id = $2 AND owner_user_id = $3`,
-      [characterId, campaignId, userId]
-    );
-    if (!owned) throw new AppError(403, 'Not your character');
-  }
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
   const rows = await getCharacterConditions(characterId, campaignId);
   res.json(rows);
 });
@@ -556,6 +506,7 @@ const CharacterPatchSchema = z.object({
   hpTemp:    z.number().int().min(0).optional(),
   hpMax:     z.number().int().min(1).optional(),
   ac:        z.number().int().optional(),
+  subclass:  z.string().max(100).nullable().optional(),
 });
 
 // PATCH /v1/campaigns/:campaignId/characters/:characterId
@@ -564,12 +515,7 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
-  const { rows: [character] } = await query(
-    `SELECT owner_user_id FROM characters WHERE id = $1 AND campaign_id = $2`,
-    [characterId, campaignId]
-  );
-  if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) throw new AppError(403, 'Not your character');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
 
   const body = CharacterPatchSchema.parse(req.body);
   const sets: string[] = ['updated_at = NOW()'];
@@ -582,6 +528,13 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   if (body.hpTemp    !== undefined) { sets.push(`hp_temp = $${i++}`);    values.push(body.hpTemp); }
   if (body.hpMax     !== undefined) { sets.push(`hp_max = $${i++}`);     values.push(body.hpMax); }
   if (body.ac        !== undefined) { sets.push(`ac = $${i++}`);         values.push(body.ac); }
+  if (body.subclass  !== undefined) {
+    sets.push(`subclass = $${i++}`);
+    values.push(body.subclass);
+    const openTraits = body.subclass ? await fetchOpen5eSubclassTraits(body.subclass) : [];
+    sets.push(`custom_subclass_traits = $${i++}`);
+    values.push(JSON.stringify(openTraits));
+  }
 
   if (sets.length === 1) throw new AppError(400, 'No fields to update');
 
@@ -589,7 +542,7 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   const { rows: [updated] } = await query(
     `UPDATE characters SET ${sets.join(', ')}
      WHERE id = $${i} AND campaign_id = $${i + 1}
-     RETURNING id AS "characterId", name, level,
+     RETURNING id AS "characterId", name, level, subclass,
                hp_current AS "hpCurrent", hp_temp AS "hpTemp", hp_max AS "hpMax", ac`,
     values
   );
@@ -608,6 +561,48 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   res.json(updated);
 });
 
+const CompanionAssignmentSchema = z.object({
+  assignedUserId: z.string().uuid().nullable(),
+});
+
+// PATCH /v1/campaigns/:campaignId/characters/:characterId/companion-assignment
+router.patch('/:characterId/companion-assignment', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  const body = CompanionAssignmentSchema.parse(req.body);
+
+  if (body.assignedUserId) {
+    const { rows: [member] } = await query<{ ok: number }>(
+      `SELECT 1 AS ok
+         FROM campaign_members
+        WHERE campaign_id = $1 AND user_id = $2 AND role = 'player'`,
+      [campaignId, body.assignedUserId]
+    );
+    if (!member) throw new AppError(400, 'Assigned user must be a player in this campaign');
+  }
+
+  const { rows: [updated] } = await query<{
+    characterId: string;
+    assignedUserId: string | null;
+    assignedUserName: string | null;
+  }>(
+    `UPDATE characters c
+        SET assigned_user_id = $1,
+            updated_at = NOW()
+      WHERE c.id = $2
+        AND c.campaign_id = $3
+        AND COALESCE(c.kind, 'pc') = 'companion'
+      RETURNING c.id AS "characterId",
+                c.assigned_user_id AS "assignedUserId",
+                (SELECT u.display_name FROM users u WHERE u.id = c.assigned_user_id) AS "assignedUserName"`,
+    [body.assignedUserId, characterId, campaignId]
+  );
+  if (!updated) throw new AppError(404, 'Companion character not found');
+
+  await reindexCharacter(campaignId, characterId);
+  res.json(updated);
+});
+
 // DELETE /v1/campaigns/:campaignId/characters/:characterId
 router.delete('/:characterId', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, characterId } = req.params;
@@ -623,12 +618,7 @@ router.post('/:characterId/avatar', requireAuth, upload.single('avatar'), async 
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
-  const { rows: [character] } = await query<{ owner_user_id: string }>(
-    `SELECT owner_user_id FROM characters WHERE id = $1 AND campaign_id = $2`,
-    [characterId, campaignId]
-  );
-  if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) throw new AppError(403, 'Not your character');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
   if (!req.file) throw new AppError(400, 'Avatar file is required');
   if (!ALLOWED_MIME_TYPES.has(req.file.mimetype)) {
     throw new AppError(400, 'Unsupported avatar file type. Use JPG, PNG, WEBP, or GIF.');
@@ -666,20 +656,18 @@ router.delete('/:characterId/avatar', requireAuth, async (req: AuthRequest, res:
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
   const { rows: [character] } = await query<{
-    owner_user_id: string;
     avatarUrl: string | null;
     avatarStorageKey: string | null;
   }>(
-    `SELECT owner_user_id,
-            avatar_url AS "avatarUrl",
+    `SELECT avatar_url AS "avatarUrl",
             avatar_storage_key AS "avatarStorageKey"
-     FROM characters
-     WHERE id = $1 AND campaign_id = $2`,
+       FROM characters
+      WHERE id = $1 AND campaign_id = $2`,
     [characterId, campaignId]
   );
   if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) throw new AppError(403, 'Not your character');
 
   await query(
     `UPDATE characters
@@ -705,12 +693,7 @@ router.patch('/:characterId/resources', requireAuth, async (req: AuthRequest, re
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
-  const { rows: [character] } = await query(
-    `SELECT owner_user_id FROM characters WHERE id = $1 AND campaign_id = $2`,
-    [characterId, campaignId]
-  );
-  if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) throw new AppError(403, 'Not your character');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
 
   const body = ResourcesSchema.parse(req.body);
   const sets: string[] = ['updated_at = NOW()'];
@@ -759,6 +742,8 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
 
   const { rows: [character] } = await query<{
     owner_user_id: string;
+    kind: 'pc' | 'companion';
+    assigned_user_id: string | null;
     name: string;
     class: string;
     subclass: string | null;
@@ -784,7 +769,7 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     spell_slots:     Record<string, number> | null;
     spell_slots_max: Record<string, number> | null;
   }>(
-    `SELECT owner_user_id, name, class, subclass, level, race, background,
+    `SELECT owner_user_id, COALESCE(kind, 'pc') AS kind, assigned_user_id, name, class, subclass, level, race, background,
             str, dex, con, int, wis, cha,
             hp_current, hp_max, spells, features, inventory, currency,
             traits, proficiencies, multiclass, personality,
@@ -794,7 +779,11 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     [characterId, campaignId]
   );
   if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) {
+  if (
+    role !== 'dm' &&
+    character.owner_user_id !== userId &&
+    !(character.kind === 'companion' && character.assigned_user_id === userId)
+  ) {
     throw new AppError(403, 'Not your character');
   }
 
@@ -1002,14 +991,7 @@ router.post('/:characterId/advisor/actions/apply', requireAuth, async (req: Auth
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
-  const { rows: [character] } = await query<{ owner_user_id: string }>(
-    `SELECT owner_user_id FROM characters WHERE id = $1 AND campaign_id = $2`,
-    [characterId, campaignId]
-  );
-  if (!character) throw new AppError(404, 'Character not found');
-  if (role !== 'dm' && character.owner_user_id !== userId) {
-    throw new AppError(403, 'Not your character');
-  }
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
 
   const body = z.object({ action: ActionSchema }).parse(req.body ?? {});
 
@@ -1051,12 +1033,19 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
   await assertRole(userId, campaignId, 'any');
 
   const { rows: [character] } = await query(
-    `SELECT owner_user_id, ddb_character_id FROM characters WHERE id = $1 AND campaign_id = $2`,
+    `SELECT owner_user_id, COALESCE(kind, 'pc') AS kind, assigned_user_id, ddb_character_id
+       FROM characters WHERE id = $1 AND campaign_id = $2`,
     [characterId, campaignId]
   );
   if (!character) throw new AppError(404, 'Character not found');
   const role = await assertRole(userId, campaignId, 'any');
-  if (role !== 'dm' && character.owner_user_id !== userId) throw new AppError(403, 'Not your character');
+  if (
+    role !== 'dm' &&
+    character.owner_user_id !== userId &&
+    !(character.kind === 'companion' && character.assigned_user_id === userId)
+  ) {
+    throw new AppError(403, 'Not your character');
+  }
   if (!character.ddb_character_id) throw new AppError(400, 'Character has no D&D Beyond ID linked');
 
   // Fetch from unofficial DDB endpoint (unauthenticated, server-side to avoid CORS)
@@ -1091,7 +1080,7 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
   // recomputed from it in services/ddbCompute.ts.
   const { rows: [updated] } = await query(
     `UPDATE characters SET
-       name = $1, class = $2, subclass = $3, level = $4,
+       name = $1, class = $2, subclass = COALESCE(NULLIF($3, ''), subclass), level = $4,
        race = $5, background = $6,
        str = $7, dex = $8, con = $9, int = $10, wis = $11, cha = $12,
        hp_current = $13, hp_max = $14, hp_temp = $15, ac = $16, speed = $17,
@@ -1107,8 +1096,8 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
        saving_throws = $39::jsonb, skills = $40::jsonb, currency = $41::jsonb,
        traits = $42::jsonb, proficiencies = $43::jsonb,
        multiclass = $44::jsonb, personality = $45::jsonb,
-       raw_ddb_json = $46::jsonb, last_synced_at = NOW(), updated_at = NOW()
-     WHERE id = $47 AND campaign_id = $48
+       backstory = $46, raw_ddb_json = $47::jsonb, last_synced_at = NOW(), updated_at = NOW()
+     WHERE id = $48 AND campaign_id = $49
      RETURNING id AS "characterId", name, class, level, hp_current AS "hpCurrent",
                hp_max AS "hpMax", ac, last_synced_at AS "lastSyncedAt"`,
     [
@@ -1126,6 +1115,7 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
       mapped.spell_slots, mapped.spell_slots_max,
       mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
       mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
+      mapped.backstory,
       JSON.stringify(ddbRaw),
       characterId, campaignId,
     ]
@@ -1136,10 +1126,12 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
     `UPDATE characters SET hit_dice_current = level WHERE id = $1 AND hit_dice_current IS NULL`,
     [characterId]
   );
+  const combatSync = await syncDdbCombatConfig(characterId, campaignId, ddbRaw);
 
   await publish(campaignId, 'character.resources_updated', {
     campaignId,
     characterId, source: 'ddb_sync',
+    combatSync,
   });
 
   await reindexCharacter(campaignId, characterId);
@@ -1171,19 +1163,159 @@ const CustomAttackSchema = z.object({
   displayOrder:         z.number().int().default(0),
 });
 
+const CustomWeaponSchema = z.object({
+  name:         z.string().min(1).max(100),
+  category:     z.string().max(50).nullable().optional(),
+  damage:       z.string().max(50).nullable().optional(),
+  damageType:   z.string().max(50).nullable().optional(),
+  rangeNormal:  z.number().int().positive().nullable().optional(),
+  rangeLong:    z.number().int().positive().nullable().optional(),
+  properties:   z.array(z.string()).default([]),
+  notes:        z.string().max(500).nullable().optional(),
+  displayOrder: z.number().int().default(0),
+});
+
+const AttackProfileSchema = CustomAttackSchema.extend({
+  weaponId: z.string().uuid().nullable().optional(),
+});
+
+const StringListSchema = z.array(z.string().min(1).max(100)).optional();
+
+const CombatRulePredicateSchema = z.object({
+  attackIds: z.array(z.string().min(1).max(120)).optional(),
+  attackNames: StringListSchema,
+  attackSources: StringListSchema,
+  damageTypes: StringListSchema,
+  attackRange: z.enum(['melee', 'ranged']).optional(),
+  attackPropertiesAny: StringListSchema,
+  attackPropertiesAll: StringListSchema,
+  attackPropertiesNone: StringListSchema,
+  isSpellAttack: z.boolean().optional(),
+  isWeaponAttack: z.boolean().optional(),
+  targetCover: z.enum(['none', 'half', 'three_quarters', 'total']).optional(),
+  flanking: z.boolean().optional(),
+  rangedInMelee: z.boolean().optional(),
+  attackerConditionsAny: StringListSchema,
+  attackerConditionsAll: StringListSchema,
+  attackerConditionsNone: StringListSchema,
+  targetConditionsAny: StringListSchema,
+  targetConditionsAll: StringListSchema,
+  targetConditionsNone: StringListSchema,
+  activeFeaturesAny: StringListSchema,
+  activeFeaturesAll: StringListSchema,
+  activeFeaturesNone: StringListSchema,
+  targetIds: z.array(z.string().uuid()).optional(),
+}).strict();
+
+const CombatRuleDiceSchema = z.object({
+  count: z.number().int().min(1).max(20),
+  faces: z.number().int().min(2).max(100),
+}).strict();
+
+const CombatRuleAttackRollDiceSchema = CombatRuleDiceSchema.extend({
+  mode: z.enum(['add', 'subtract']),
+}).strict();
+
+const CombatRuleEffectSchema = z.object({
+  advantage: z.enum(['advantage', 'disadvantage']).optional(),
+  attackBonus: z.number().int().min(-100).max(100).optional(),
+  attackRollDice: CombatRuleAttackRollDiceSchema.optional(),
+  targetCoverAcBonus: z.number().int().min(0).max(10).optional(),
+  damageBonus: z.number().int().min(-100).max(100).optional(),
+  extraDice: CombatRuleDiceSchema.optional(),
+  reason: z.string().max(200).optional(),
+}).strict();
+
+const CombatRuleSchema = z.object({
+  name:         z.string().min(1).max(100),
+  trigger:      z.enum(['attack_roll', 'damage_roll']),
+  predicate:    CombatRulePredicateSchema.default({}),
+  effect:       CombatRuleEffectSchema.default({}),
+  priority:     z.number().int().default(0),
+  active:       z.boolean().default(true),
+  notes:        z.string().max(500).nullable().optional(),
+});
+
 async function assertCharacterOwnerOrDm(
   userId: string,
   campaignId: string,
   characterId: string,
 ): Promise<void> {
   const role = await assertRole(userId, campaignId, 'any');
-  if (role === 'dm') return;
-  const { rows: [owned] } = await query(
-    `SELECT 1 FROM characters WHERE id = $1 AND campaign_id = $2 AND owner_user_id = $3`,
-    [characterId, campaignId, userId]
-  );
-  if (!owned) throw new AppError(403, 'Not your character');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
 }
+
+// GET /v1/campaigns/:campaignId/characters/:characterId/spells/debug
+// Scans raw_ddb_json to show what spell buckets exist and which spell names they contain.
+// Useful for diagnosing why a specific spell doesn't appear in the processed list.
+router.get('/:characterId/spells/debug', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  await assertRole(userId, campaignId, 'any');
+
+  const { rows: [row] } = await query(
+    `SELECT raw_ddb_json, spells FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [characterId, campaignId]
+  );
+  if (!row) throw new AppError(404, 'Character not found');
+
+  const raw = row.raw_ddb_json as Record<string, unknown> | null;
+  if (!raw) {
+    res.json({ error: 'No raw DDB JSON stored — sync the character first.' });
+    return;
+  }
+
+  // Walk every known spell location in the DDB v5 response and collect names.
+  const buckets: Record<string, string[]> = {};
+
+  const classSpells = raw.classSpells as Array<{ characterClassId?: number; spells?: Array<Record<string, unknown>> }> | undefined;
+  for (const group of classSpells ?? []) {
+    const key = `classSpells[classId=${group.characterClassId ?? '?'}]`;
+    buckets[key] = (group.spells ?? [])
+      .map((s) => (s.definition as Record<string, unknown> | undefined)?.name as string | undefined)
+      .filter((n): n is string => typeof n === 'string');
+  }
+
+  const spells = raw.spells as Record<string, Array<Record<string, unknown>>> | undefined;
+  for (const [bucket, entries] of Object.entries(spells ?? {})) {
+    buckets[`spells.${bucket}`] = (entries ?? [])
+      .map((s) => (s.definition as Record<string, unknown> | undefined)?.name as string | undefined)
+      .filter((n): n is string => typeof n === 'string');
+  }
+
+  // Also scan options (invocations etc. can grant spells here)
+  const options = raw.options as Record<string, Array<Record<string, unknown>>> | undefined;
+  for (const [bucket, entries] of Object.entries(options ?? {})) {
+    const names = (entries ?? [])
+      .flatMap((opt) => {
+        const def = opt.definition as Record<string, unknown> | undefined;
+        const granted = def?.spells as Array<Record<string, unknown>> | undefined;
+        return (granted ?? [])
+          .map((s) => (s.definition as Record<string, unknown> | undefined)?.name as string | undefined)
+          .filter((n): n is string => typeof n === 'string');
+      });
+    if (names.length) buckets[`options.${bucket}[grantedSpells]`] = names;
+  }
+
+  // Summarise: total per bucket, and which bucket(s) contain a search term if provided.
+  const search = typeof req.query.search === 'string' ? req.query.search.toLowerCase() : null;
+  const summary = Object.fromEntries(
+    Object.entries(buckets).map(([k, names]) => [k, { count: names.length, names }])
+  );
+  const matches = search
+    ? Object.fromEntries(
+        Object.entries(buckets)
+          .filter(([, names]) => names.some((n) => n.toLowerCase().includes(search)))
+          .map(([k, names]) => [k, names.filter((n) => n.toLowerCase().includes(search))])
+      )
+    : null;
+
+  const processedSpells = (row.spells as Array<{ name: string }> | null) ?? [];
+  const processedNames = processedSpells.map((s) => s.name);
+  const processedMatch = search ? processedNames.filter((n) => n.toLowerCase().includes(search)) : null;
+
+  res.json({ buckets: summary, ...(matches ? { searchMatches: matches } : {}), ...(processedMatch ? { processedMatch } : {}) });
+});
 
 // POST /v1/campaigns/:campaignId/characters/:characterId/attacks
 router.post('/:characterId/attacks', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -1269,6 +1401,250 @@ router.delete('/:characterId/attacks/:attackId', requireAuth, async (req: AuthRe
   );
 
   if (!rowCount) throw new AppError(404, 'Custom attack not found');
+  res.status(204).end();
+});
+
+// ---------- Per-character combat configuration ----------
+
+router.get('/:characterId/combat-config', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  const role = await assertRole(userId, campaignId, 'any');
+  await assertCanEditCharacter(campaignId, characterId, userId, role);
+
+  const [weapons, profiles, rules] = await Promise.all([
+    query(
+      `SELECT id, name, category, damage, damage_type AS "damageType",
+              range_normal AS "rangeNormal", range_long AS "rangeLong",
+              properties, notes, source, source_ref AS "sourceRef",
+              is_customized AS "isCustomized",
+              display_order AS "displayOrder"
+         FROM character_weapons
+        WHERE character_id = $1 AND campaign_id = $2
+        ORDER BY display_order, created_at`,
+      [characterId, campaignId],
+    ),
+    query(
+      `SELECT id, weapon_id AS "weaponId", name,
+              ability_modifier AS "abilityModifier",
+              proficient,
+              attack_bonus_override AS "attackBonusOverride",
+              damage,
+              damage_type AS "damageType",
+              secondary_damage AS "secondaryDamage",
+              secondary_damage_type AS "secondaryDamageType",
+              is_melee AS "isMelee",
+              range_normal AS "rangeNormal",
+              range_long AS "rangeLong",
+              aoe_type AS "aoeType",
+              aoe_size AS "aoeSize",
+              properties,
+              is_spell AS "isSpell",
+              save_ability AS "saveAbility",
+              save_dc_override AS "saveDcOverride",
+              notes,
+              source,
+              source_ref AS "sourceRef",
+              is_customized AS "isCustomized",
+              display_order AS "displayOrder"
+         FROM character_attack_profiles
+        WHERE character_id = $1 AND campaign_id = $2
+        ORDER BY display_order, created_at`,
+      [characterId, campaignId],
+    ),
+    query(
+      `SELECT id, name, trigger, predicate, effect, priority, active, notes
+         FROM character_combat_rules
+        WHERE character_id = $1 AND campaign_id = $2
+        ORDER BY active DESC, priority DESC, created_at`,
+      [characterId, campaignId],
+    ),
+  ]);
+
+  res.json({ weapons: weapons.rows, attackProfiles: profiles.rows, rules: rules.rows });
+});
+
+router.post('/:characterId/weapons', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = CustomWeaponSchema.parse(req.body);
+
+  const { rows: [weapon] } = await query<{ id: string }>(
+    `INSERT INTO character_weapons (
+       character_id, campaign_id, name, category, damage, damage_type,
+       range_normal, range_long, properties, notes, display_order,
+       source, is_customized
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'manual', TRUE)
+     RETURNING id`,
+    [
+      characterId, campaignId, body.name, body.category ?? null, body.damage ?? null,
+      body.damageType ?? null, body.rangeNormal ?? null, body.rangeLong ?? null,
+      body.properties, body.notes ?? null, body.displayOrder,
+    ],
+  );
+  res.status(201).json({ id: weapon.id });
+});
+
+router.put('/:characterId/weapons/:weaponId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, weaponId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = CustomWeaponSchema.parse(req.body);
+
+  const { rowCount } = await query(
+    `UPDATE character_weapons SET
+       name = $1, category = $2, damage = $3, damage_type = $4,
+       range_normal = $5, range_long = $6, properties = $7, notes = $8,
+       display_order = $9, is_customized = TRUE, updated_at = NOW()
+     WHERE id = $10 AND character_id = $11 AND campaign_id = $12`,
+    [
+      body.name, body.category ?? null, body.damage ?? null, body.damageType ?? null,
+      body.rangeNormal ?? null, body.rangeLong ?? null, body.properties, body.notes ?? null,
+      body.displayOrder, weaponId, characterId, campaignId,
+    ],
+  );
+  if (!rowCount) throw new AppError(404, 'Custom weapon not found');
+  res.status(204).end();
+});
+
+router.delete('/:characterId/weapons/:weaponId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, weaponId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const { rowCount } = await query(
+    `DELETE FROM character_weapons WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [weaponId, characterId, campaignId],
+  );
+  if (!rowCount) throw new AppError(404, 'Custom weapon not found');
+  res.status(204).end();
+});
+
+router.post('/:characterId/attack-profiles', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = AttackProfileSchema.parse(req.body);
+
+  const { rows: [profile] } = await query<{ id: string }>(
+    `INSERT INTO character_attack_profiles (
+       character_id, campaign_id, weapon_id, name,
+       ability_modifier, proficient, attack_bonus_override,
+       damage, damage_type, secondary_damage, secondary_damage_type,
+       is_melee, range_normal, range_long,
+       aoe_type, aoe_size, properties, is_spell,
+       save_ability, save_dc_override, notes, display_order,
+       source, is_customized
+     ) VALUES (
+       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+       'manual', TRUE
+     )
+     RETURNING id`,
+    [
+      characterId, campaignId, body.weaponId ?? null, body.name,
+      body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
+      body.damage ?? null, body.damageType ?? null, body.secondaryDamage ?? null,
+      body.secondaryDamageType ?? null, body.isMelee, body.rangeNormal ?? null,
+      body.rangeLong ?? null, body.aoeType ?? null, body.aoeSize ?? null,
+      body.properties, body.isSpell, body.saveAbility ?? null,
+      body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+    ],
+  );
+  res.status(201).json({ id: profile.id });
+});
+
+router.put('/:characterId/attack-profiles/:profileId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, profileId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = AttackProfileSchema.parse(req.body);
+
+  const { rowCount } = await query(
+    `UPDATE character_attack_profiles SET
+       weapon_id = $1, name = $2, ability_modifier = $3, proficient = $4,
+       attack_bonus_override = $5, damage = $6, damage_type = $7,
+       secondary_damage = $8, secondary_damage_type = $9, is_melee = $10,
+       range_normal = $11, range_long = $12, aoe_type = $13, aoe_size = $14,
+       properties = $15, is_spell = $16, save_ability = $17,
+       save_dc_override = $18, notes = $19, display_order = $20,
+       is_customized = TRUE, updated_at = NOW()
+     WHERE id = $21 AND character_id = $22 AND campaign_id = $23`,
+    [
+      body.weaponId ?? null, body.name, body.abilityModifier, body.proficient,
+      body.attackBonusOverride ?? null, body.damage ?? null, body.damageType ?? null,
+      body.secondaryDamage ?? null, body.secondaryDamageType ?? null, body.isMelee,
+      body.rangeNormal ?? null, body.rangeLong ?? null, body.aoeType ?? null,
+      body.aoeSize ?? null, body.properties, body.isSpell, body.saveAbility ?? null,
+      body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+      profileId, characterId, campaignId,
+    ],
+  );
+  if (!rowCount) throw new AppError(404, 'Attack profile not found');
+  res.status(204).end();
+});
+
+router.delete('/:characterId/attack-profiles/:profileId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, profileId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const { rowCount } = await query(
+    `DELETE FROM character_attack_profiles WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [profileId, characterId, campaignId],
+  );
+  if (!rowCount) throw new AppError(404, 'Attack profile not found');
+  res.status(204).end();
+});
+
+router.post('/:characterId/combat-rules', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = CombatRuleSchema.parse(req.body);
+
+  const { rows: [rule] } = await query<{ id: string }>(
+    `INSERT INTO character_combat_rules (
+       character_id, campaign_id, name, trigger, predicate, effect, priority, active, notes
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     RETURNING id`,
+    [
+      characterId, campaignId, body.name, body.trigger,
+      JSON.stringify(body.predicate), JSON.stringify(body.effect),
+      body.priority, body.active, body.notes ?? null,
+    ],
+  );
+  res.status(201).json({ id: rule.id });
+});
+
+router.put('/:characterId/combat-rules/:ruleId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, ruleId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const body = CombatRuleSchema.parse(req.body);
+
+  const { rowCount } = await query(
+    `UPDATE character_combat_rules SET
+       name = $1, trigger = $2, predicate = $3, effect = $4,
+       priority = $5, active = $6, notes = $7, updated_at = NOW()
+     WHERE id = $8 AND character_id = $9 AND campaign_id = $10`,
+    [
+      body.name, body.trigger, JSON.stringify(body.predicate), JSON.stringify(body.effect),
+      body.priority, body.active, body.notes ?? null, ruleId, characterId, campaignId,
+    ],
+  );
+  if (!rowCount) throw new AppError(404, 'Combat rule not found');
+  res.status(204).end();
+});
+
+router.delete('/:characterId/combat-rules/:ruleId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, ruleId } = req.params;
+  const { userId } = req.user!;
+  await assertCharacterOwnerOrDm(userId, campaignId, characterId);
+  const { rowCount } = await query(
+    `DELETE FROM character_combat_rules WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [ruleId, characterId, campaignId],
+  );
+  if (!rowCount) throw new AppError(404, 'Combat rule not found');
   res.status(204).end();
 });
 

@@ -7,6 +7,7 @@ import { AuthRequest } from '../types';
 import { query, getClient } from '../db/client';
 import { publish } from '../events';
 import { emitTimelineEvent } from '../services/timeline';
+import { resolveD20WithInspiration } from '../services/inspirationRolls';
 
 // Sub-routers (each handles /:campaignId/... requests)
 import membersRouter from './members';
@@ -30,6 +31,7 @@ import skillCheckRequestsRouter from './skillCheckRequests';
 import dmAdjustRouter from './dmAdjust';
 import partyRouter from './party';
 import dmAiRouter from './dmAi';
+import playerAiRouter from './playerAi';
 
 const router = Router();
 
@@ -491,6 +493,10 @@ const DicePromptBroadcastSchema = z.object({
   dice: z.string().regex(/^\d*d\d+([+-]\d+)?$/i, 'Expected dice like 1d20+3'),
   advantage: z.enum(['none', 'advantage', 'disadvantage']).optional(),
   meta: z.record(z.unknown()).optional(),
+  /** Skill name (e.g. 'perception') — backend looks up character modifier for checks. */
+  skill: z.string().max(40).optional(),
+  /** Ability abbreviation (e.g. 'dex') — backend looks up saving throw modifier. */
+  ability: z.string().max(10).optional(),
 });
 
 // POST /v1/campaigns/:campaignId/dice-prompts
@@ -509,7 +515,57 @@ router.post('/:campaignId/dice-prompts', requireAuth, async (req: AuthRequest, r
   const targets = body.targetUserIds.filter((id) => allowed.has(id));
   if (targets.length === 0) throw new AppError(400, 'No valid targets in this campaign');
 
+  // Fetch characters for modifier lookup (one character per player)
+  const { rows: chars } = await query<{
+    userId: string;
+    skills: unknown;
+    savingThrows: unknown;
+    inspiration: boolean;
+  }>(
+    `SELECT COALESCE(assigned_user_id, owner_user_id) AS "userId",
+            skills,
+            saving_throws AS "savingThrows",
+            inspiration
+       FROM characters
+      WHERE campaign_id = $1
+        AND COALESCE(assigned_user_id, owner_user_id) = ANY($2::uuid[])`,
+    [campaignId, targets]
+  );
+  const charByUser = new Map(chars.map((c) => [c.userId, c]));
+
   for (const targetUserId of targets) {
+    const char = charByUser.get(targetUserId);
+    let modifier = 0;
+    let inspirationAvailable = false;
+
+    if (char) {
+      inspirationAvailable = char.inspiration === true;
+      if (body.skill && body.type === 'check') {
+        const skillsMap = char.skills as Record<string, { mod?: number }> | null;
+        modifier = typeof skillsMap?.[body.skill]?.mod === 'number' ? skillsMap[body.skill].mod! : 0;
+      } else if (body.ability && body.type === 'save') {
+        const savesMap = char.savingThrows as Record<string, { mod?: number }> | null;
+        modifier = typeof savesMap?.[body.ability]?.mod === 'number' ? savesMap[body.ability].mod! : 0;
+      }
+    }
+
+    const promptId = crypto.randomUUID();
+    const meta = {
+      ...(body.meta ?? {}),
+      ...(body.skill ? { skill: body.skill } : {}),
+      ...(body.ability ? { ability: body.ability } : {}),
+      skillModifier: modifier,
+      modifier,
+      inspirationAvailable,
+      pendingPromptId: promptId,
+    };
+
+    await query(
+      `INSERT INTO pending_dice_prompts (id, campaign_id, target_user_id, type, label, dice, advantage, meta)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [promptId, campaignId, targetUserId, body.type, body.label, body.dice, body.advantage ?? 'none', JSON.stringify(meta)]
+    );
+
     await publish(campaignId, 'dice.prompt', {
       campaignId,
       targetUserId,
@@ -517,11 +573,194 @@ router.post('/:campaignId/dice-prompts', requireAuth, async (req: AuthRequest, r
       label: body.label,
       dice: body.dice,
       advantage: body.advantage ?? 'none',
-      meta: body.meta ?? {},
+      meta,
     });
   }
 
   res.status(201).json({ campaignId, targets: targets.length });
+});
+
+// GET /v1/campaigns/:campaignId/dice-prompts/pending
+router.get('/:campaignId/dice-prompts/pending', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'any');
+
+  const { rows } = await query<{
+    id: string;
+    type: string;
+    label: string;
+    dice: string;
+    advantage: string;
+    meta: unknown;
+    result: number | null;
+  }>(
+    `SELECT id, type, label, dice, advantage, meta, result
+       FROM pending_dice_prompts
+      WHERE campaign_id = $1::uuid AND target_user_id = $2
+      ORDER BY created_at ASC`,
+    [campaignId, userId]
+  );
+
+  res.json(rows.map((r) => ({
+    id: r.id,
+    type: r.type,
+    label: r.label,
+    dice: r.dice,
+    advantage: r.advantage as 'none' | 'advantage' | 'disadvantage',
+    meta: (r.meta ?? {}) as Record<string, unknown>,
+    result: r.result ?? null,
+  })));
+});
+
+// GET /v1/campaigns/:campaignId/dice-prompts/active  (DM only — see all submitted results)
+router.get('/:campaignId/dice-prompts/active', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'dm');
+
+  const { rows } = await query<{
+    promptId: string;
+    targetUserId: string;
+    characterName: string | null;
+    label: string;
+    result: number | null;
+    submittedAt: string | null;
+  }>(
+    `SELECT p.id AS "promptId",
+            p.target_user_id AS "targetUserId",
+            c.name AS "characterName",
+            p.label,
+            p.result,
+            p.submitted_at AS "submittedAt"
+       FROM pending_dice_prompts p
+       LEFT JOIN characters c ON c.campaign_id = p.campaign_id
+                              AND COALESCE(c.assigned_user_id, c.owner_user_id) = p.target_user_id::uuid
+      WHERE p.campaign_id = $1::uuid
+      ORDER BY p.created_at ASC`,
+    [campaignId]
+  );
+
+  res.json(rows);
+});
+
+// DELETE /v1/campaigns/:campaignId/dice-prompts/:promptId
+router.delete('/:campaignId/dice-prompts/:promptId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId, promptId } = req.params;
+  await assertRole(userId, campaignId, 'any');
+
+  await query(
+    `DELETE FROM pending_dice_prompts
+      WHERE id = $1::uuid AND campaign_id = $2::uuid AND target_user_id = $3`,
+    [promptId, campaignId, userId]
+  );
+  res.status(204).send();
+});
+
+// DELETE /v1/campaigns/:campaignId/dice-prompts  (DM only — bulk dismiss all active prompts)
+router.delete('/:campaignId/dice-prompts', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId } = req.params;
+  await assertRole(userId, campaignId, 'dm');
+
+  await query(
+    `DELETE FROM pending_dice_prompts WHERE campaign_id = $1::uuid`,
+    [campaignId]
+  );
+
+  await publish(campaignId, 'dice.prompts_dismissed', { campaignId });
+  res.status(204).send();
+});
+
+// PATCH /v1/campaigns/:campaignId/dice-prompts/:promptId/result  (player — submit roll result)
+const DicePromptResultSchema = z.object({
+  total: z.number().int().min(1).max(200),
+  d20: z.number().int().min(1).max(20).optional(),
+  d20FaceValue2: z.number().int().min(1).max(20).optional(),
+});
+
+router.patch('/:campaignId/dice-prompts/:promptId/result', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { userId } = req.user!;
+  const { campaignId, promptId } = req.params;
+  await assertRole(userId, campaignId, 'any');
+
+  const body = DicePromptResultSchema.parse(req.body);
+
+  const { rows: [prompt] } = await query<{
+    label: string;
+    dice: string;
+    advantage: 'none' | 'advantage' | 'disadvantage';
+    meta: Record<string, unknown> | null;
+  }>(
+    `SELECT label, dice, advantage, meta
+       FROM pending_dice_prompts
+      WHERE id = $1::uuid AND campaign_id = $2::uuid AND target_user_id = $3`,
+    [promptId, campaignId, userId]
+  );
+  if (!prompt) throw new AppError(404, 'Prompt not found');
+
+  let total = body.total;
+
+  const { rows: chars } = await query<{ characterId: string; name: string }>(
+    `SELECT id AS "characterId", name
+       FROM characters
+      WHERE campaign_id = $1
+        AND COALESCE(assigned_user_id, owner_user_id) = $2
+      LIMIT 1`,
+    [campaignId, userId]
+  );
+  const characterName = chars[0]?.name ?? null;
+  const characterId = chars[0]?.characterId ?? null;
+  const isD20Prompt = /^1d20([+-]\d+)?$/i.test(prompt.dice.trim());
+  const promptModifier = typeof prompt.meta?.modifier === 'number'
+    ? prompt.meta.modifier
+    : typeof prompt.meta?.skillModifier === 'number'
+      ? prompt.meta.skillModifier
+      : (() => {
+        const match = prompt.dice.trim().match(/^1d20([+-]\d+)$/i);
+        return match ? parseInt(match[1], 10) : 0;
+      })();
+  let inspirationUsed = false;
+  let inspirationD20: number | null = null;
+  if (isD20Prompt && body.d20 != null && characterId) {
+    const roll = await resolveD20WithInspiration({
+      campaignId,
+      characterId,
+      primaryD20: body.d20,
+      secondaryD20: body.d20FaceValue2,
+      mode: prompt.advantage ?? 'none',
+      reason: `Automatic inspiration on ${prompt.label}`,
+      actionContext: {
+        campaignId,
+        actorUserId: userId,
+        originatedVia: 'player_action',
+      },
+    });
+    total = roll.d20 + promptModifier;
+    inspirationUsed = roll.inspirationUsed;
+    inspirationD20 = roll.inspirationD20;
+  }
+
+  await query(
+    `UPDATE pending_dice_prompts
+        SET result = $1, submitted_at = now()
+      WHERE id = $2::uuid AND campaign_id = $3::uuid AND target_user_id = $4`,
+    [total, promptId, campaignId, userId]
+  );
+
+  await publish(campaignId, 'dice.prompt_result', {
+    campaignId,
+    playerUserId: userId,
+    characterName,
+    label: prompt.label,
+    total,
+    promptId,
+    inspirationUsed,
+    inspirationD20,
+  });
+
+  res.json({ total, inspirationUsed, inspirationD20 });
 });
 
 // ---------------------------------------------------------------------------
@@ -551,5 +790,6 @@ router.use('/:campaignId/skill-check-requests', skillCheckRequestsRouter);
 router.use('/:campaignId/adjust', dmAdjustRouter);
 router.use('/:campaignId/party', partyRouter);
 router.use('/:campaignId/dm-ai', dmAiRouter);
+router.use('/:campaignId/player-ai', playerAiRouter);
 
 export default router;

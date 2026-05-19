@@ -21,7 +21,7 @@ import { indexTimelineEvent } from './campaignEmbeddingWrites';
 
 export type TimelineCategory = 'combat' | 'adventuring' | 'interaction';
 export type TimelineVisibility = 'public' | 'dm_only';
-export type TimelineOrigin = 'dm_direct' | 'dm_ai_narrate' | 'player_action' | 'system';
+export type TimelineOrigin = 'dm_direct' | 'dm_ai_narrate' | 'dm_ai_build' | 'player_action' | 'system';
 
 export type TimelineRefEntityType =
   | 'npc'

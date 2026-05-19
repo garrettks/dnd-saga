@@ -70,7 +70,7 @@ export interface DdbCharacterDataLike {
       canCastSpells?: boolean;
       hitDice?: number | null;
       spellCastingAbilityId?: number | null;
-      spellRules?: { levelCantripsKnownMaxes?: number[] };
+      spellRules?: { levelCantripsKnownMaxes?: number[]; levelSpellSlots?: number[][] };
       classFeatures?: Array<{ name?: string }>;
     };
   }>;
@@ -536,25 +536,119 @@ export function computeSpellcasting(
       const attackBonus = proficiencyBonus + abilityMod(abilities[ability]);
       const saveDc = 8 + attackBonus;
       const cantripsKnown = klass.definition?.spellRules?.levelCantripsKnownMaxes?.[classLevel] ?? null;
-      const slots = { ...globalSlots.slots, ...pactSlots.slots };
-      const slotsMax = { ...globalSlots.slotsMax, ...pactSlots.slotsMax };
+
+      // Use levelSpellSlots table as authoritative max (tracking array max = used+available
+      // is unreliable when a character hasn't started tracking slots yet, showing 0/0).
+      const tableRow = klass.definition?.spellRules?.levelSpellSlots?.[classLevel] ?? [];
+      const slotsMax: Record<string, number> = { ...globalSlots.slotsMax, ...pactSlots.slotsMax };
+      tableRow.forEach((count, idx) => {
+        const lvl = String(idx + 1);
+        if (count > 0) slotsMax[lvl] = Math.max(slotsMax[lvl] ?? 0, count);
+      });
+
+      // For current slots: use the tracking array. If a level's tracked max is 0 but the
+      // class table gives it slots, the tracking is uninitialized — default to full.
+      const trackingMax = { ...globalSlots.slotsMax, ...pactSlots.slotsMax };
+      const trackingCurrent = { ...globalSlots.slots, ...pactSlots.slots };
+      const slots: Record<string, number> = {};
+      for (const [lvl, max] of Object.entries(slotsMax)) {
+        const hasTracking = (trackingMax[lvl] ?? 0) > 0;
+        slots[lvl] = hasTracking ? (trackingCurrent[lvl] ?? max) : max;
+      }
+
       return { className, ability, attackBonus, saveDc, cantripsKnown, slots, slotsMax };
     });
 }
 
+function ddbActivationText(activation: Record<string, unknown> | null | undefined): string | null {
+  if (!activation) return null;
+  const type = activation.activationType as number;
+  const time = (activation.activationTime as number) ?? 1;
+  switch (type) {
+    case 1: return time === 1 ? '1 action' : `${time} actions`;
+    case 2: return 'No action required';
+    case 3: return time === 1 ? '1 bonus action' : `${time} bonus actions`;
+    case 4: return '1 reaction';
+    case 6: return time === 1 ? '1 minute' : `${time} minutes`;
+    case 7: return time === 1 ? '1 hour' : `${time} hours`;
+    default: return null;
+  }
+}
+
+function ddbRangeText(range: Record<string, unknown> | null | undefined): string | null {
+  if (!range) return null;
+  const origin = range.origin as string | undefined;
+  const value = range.rangeValue as number | null | undefined;
+  const aoeType = range.aoeType as string | null | undefined;
+  const aoeSize = range.aoeSize as number | null | undefined;
+  switch (origin) {
+    case 'Ranged': return value ? `${value} feet` : 'Ranged';
+    case 'Self': return (aoeType && aoeSize) ? `Self (${aoeSize}-foot ${aoeType.toLowerCase()})` : 'Self';
+    case 'Touch': return 'Touch';
+    case 'Sight': return 'Sight';
+    case 'Unlimited': return 'Unlimited';
+    case 'Special': return 'Special';
+    default: return origin ?? null;
+  }
+}
+
+function ddbDurationText(duration: Record<string, unknown> | null | undefined): string | null {
+  if (!duration) return null;
+  const type = duration.durationType as string | undefined;
+  const interval = duration.durationInterval as number | null | undefined;
+  const unit = duration.durationUnit as string | null | undefined;
+  if (type === 'Instantaneous') return 'Instantaneous';
+  if ((type === 'Time' || type === 'Concentration') && interval && unit) {
+    return `${interval} ${unit}${interval > 1 ? 's' : ''}`;
+  }
+  return type ?? null;
+}
+
+function ddbComponentsList(components: Record<string, unknown> | null | undefined): string[] {
+  if (!components) return [];
+  const out: string[] = [];
+  if (components.verbal) out.push('V');
+  if (components.somatic) out.push('S');
+  if (components.material) out.push('M');
+  return out;
+}
+
+function ddbSchoolName(school: unknown): string | null {
+  if (typeof school === 'string') return school.charAt(0).toUpperCase() + school.slice(1);
+  if (school && typeof school === 'object') {
+    const name = (school as Record<string, unknown>).name;
+    if (typeof name === 'string') return name;
+  }
+  return null;
+}
+
+function stripHtmlTags(html: string | null | undefined): string {
+  if (!html) return '';
+  return html
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ').trim();
+}
+
 export function collectSpells(d: DdbCharacterDataLike): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
   const pushSpell = (rawSpell: Record<string, unknown>, source: string) => {
     const definition = (rawSpell.definition ?? {}) as Record<string, unknown>;
     const name = typeof definition.name === 'string' ? definition.name : null;
     if (!name) return;
+    const level = typeof definition.level === 'number' ? definition.level : 0;
+    const dedupeKey = `${name}|${level}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
     out.push({
       name,
       slug:
         (definition.spellGroups as Array<{ slug?: string }> | undefined)?.[0]?.slug
         ?? name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
       level: typeof definition.level === 'number' ? definition.level : 0,
-      school: definition.school ?? null,
+      school: ddbSchoolName(definition.school),
       prepared: Boolean(rawSpell.prepared),
       alwaysPrepared: Boolean(rawSpell.alwaysPrepared),
       concentration: Boolean(definition.concentration),
@@ -564,8 +658,13 @@ export function collectSpells(d: DdbCharacterDataLike): Array<Record<string, unk
       attackType: definition.attackType ?? null,
       requiresSavingThrow: Boolean(definition.requiresSavingThrow),
       saveDcAbilityId: definition.saveDcAbilityId ?? null,
-      range: definition.range ?? null,
-      activation: definition.activation ?? null,
+      castingTime: ddbActivationText(definition.activation as Record<string, unknown> | null),
+      range: ddbRangeText(definition.range as Record<string, unknown> | null),
+      duration: ddbDurationText(definition.duration as Record<string, unknown> | null),
+      components: ddbComponentsList(definition.components as Record<string, unknown> | null),
+      material: typeof definition.componentsDescription === 'string' ? definition.componentsDescription : null,
+      description: stripHtmlTags(definition.description as string | null),
+      higherLevelDescription: typeof definition.higherLevelDescription === 'string' ? definition.higherLevelDescription : null,
       source,
     });
   };

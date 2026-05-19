@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
-import { useQueries, useQuery } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, ShieldOff, Users } from 'lucide-react';
 import { campaigns, characters, resolveBackendUrl } from '@/lib/api';
 import type {
@@ -14,11 +14,6 @@ import type {
 import { queryKeys } from '@/lib/queryClient';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Badge } from '@/components/ui/badge';
-
-interface LinkedMember {
-  member: Member;
-  characterId: string;
-}
 
 function HpBar({
   current,
@@ -55,18 +50,23 @@ function HpBar({
 function PartyMemberCard({
   campaignId,
   member,
+  assignedMember,
+  players,
   characterId,
   summary,
   detail,
   detailLoading,
 }: {
   campaignId: string;
-  member: Member;
+  member?: Member;
+  assignedMember?: Member;
+  players: Member[];
   characterId: string;
   summary: Character | undefined;
   detail: CharacterDetail | undefined;
   detailLoading: boolean;
 }) {
+  const queryClient = useQueryClient();
   const avatarUrl = resolveBackendUrl(detail?.avatarUrl ?? detail?.avatar_url ?? null);
   const hpCurrent = detail?.hpCurrent ?? summary?.hpCurrent ?? null;
   const hpMax = detail?.hpMax ?? summary?.hpMax ?? null;
@@ -79,83 +79,130 @@ function PartyMemberCard({
   const initiative = detail?.initiativeModifier ?? null;
 
   const displayName =
-    detail?.name ?? member.characterName ?? summary?.name ?? 'Unknown';
+    detail?.name ?? member?.characterName ?? summary?.name ?? 'Unknown';
+  const kind = detail?.kind ?? summary?.kind ?? 'pc';
+  const assignedUserId = detail?.assignedUserId ?? summary?.assignedUserId ?? null;
+  const assignmentMutation = useMutation({
+    mutationFn: (nextAssignedUserId: string | null) =>
+      characters.assignCompanion(campaignId, characterId, nextAssignedUserId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.list(campaignId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.detail(campaignId, characterId) });
+    },
+  });
 
   return (
-    <Link
-      href={`/campaigns/${campaignId}/party/${characterId}`}
-      className="group block rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/60 hover:bg-card/80"
-    >
-      <div className="flex items-start gap-3">
-        <div className="h-14 w-14 shrink-0 overflow-hidden rounded-full border border-border bg-muted">
-          {avatarUrl ? (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img
-              src={avatarUrl}
-              alt={`${displayName} avatar`}
-              className="h-full w-full object-cover"
-            />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-base font-semibold text-muted-foreground">
-              {displayName.slice(0, 1).toUpperCase()}
+    <div className="rounded-lg border border-border bg-card p-3 transition-colors hover:border-primary/60 hover:bg-card/80">
+      <Link href={`/campaigns/${campaignId}/party/${characterId}`} className="group block">
+        <div className="flex items-start gap-3">
+          <div className="h-14 w-14 shrink-0 overflow-hidden rounded-full border border-border bg-muted">
+            {avatarUrl ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={avatarUrl}
+                alt={`${displayName} avatar`}
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-base font-semibold text-muted-foreground">
+                {displayName.slice(0, 1).toUpperCase()}
+              </div>
+            )}
+          </div>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="truncate font-[family-name:var(--font-display)] text-base text-foreground">
+                  {displayName}
+                </p>
+                <p className="truncate text-xs text-muted-foreground">
+                  {kind === 'companion'
+                    ? assignedMember
+                      ? `Companion assigned to ${assignedMember.displayName}`
+                      : 'Companion controlled by the DM'
+                    : member
+                      ? `Played by ${member.displayName}`
+                      : 'Party character'}
+                </p>
+              </div>
+              <ChevronRight
+                className="mt-1 h-4 w-4 shrink-0 text-muted-foreground group-hover:text-foreground"
+                aria-hidden
+              />
             </div>
+
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <Badge variant={kind === 'companion' ? 'default' : 'secondary'} className="text-[10px]">
+                {kind === 'companion' ? 'Companion' : className}
+                {kind !== 'companion' && level != null ? ` ${level}` : ''}
+              </Badge>
+              {kind === 'companion' && (
+                <Badge variant="secondary" className="text-[10px]">
+                  {className}
+                  {level != null ? ` ${level}` : ''}
+                </Badge>
+              )}
+              {subclass && (
+                <Badge variant="outline" className="text-[10px]">
+                  {subclass}
+                </Badge>
+              )}
+              {race && (
+                <span className="text-xs text-muted-foreground">{race}</span>
+              )}
+            </div>
+
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">
+              <HpBar current={hpCurrent} max={hpMax} />
+              <StatChip label="AC" value={ac ?? (detailLoading ? '…' : '—')} />
+              <StatChip
+                label="Speed"
+                value={speed != null ? `${speed} ft` : detailLoading ? '…' : '—'}
+              />
+              <StatChip
+                label="Init"
+                value={
+                  initiative != null
+                    ? initiative >= 0
+                      ? `+${initiative}`
+                      : `${initiative}`
+                    : detailLoading
+                      ? '…'
+                      : '—'
+                }
+              />
+            </div>
+          </div>
+        </div>
+      </Link>
+      {kind === 'companion' && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3">
+          <label className="text-xs font-medium text-muted-foreground" htmlFor={`assign-${characterId}`}>
+            Assigned player
+          </label>
+          <select
+            id={`assign-${characterId}`}
+            value={assignedUserId ?? ''}
+            disabled={assignmentMutation.isPending}
+            onChange={(event) =>
+              assignmentMutation.mutate(event.target.value ? event.target.value : null)
+            }
+            className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
+          >
+            <option value="">DM only</option>
+            {players.map((player) => (
+              <option key={player.userId} value={player.userId}>
+                {player.displayName}
+              </option>
+            ))}
+          </select>
+          {assignmentMutation.isError && (
+            <span className="text-xs text-destructive">Could not update assignment.</span>
           )}
         </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate font-[family-name:var(--font-display)] text-base text-foreground">
-                {displayName}
-              </p>
-              <p className="truncate text-xs text-muted-foreground">
-                Played by {member.displayName}
-              </p>
-            </div>
-            <ChevronRight
-              className="mt-1 h-4 w-4 shrink-0 text-muted-foreground group-hover:text-foreground"
-              aria-hidden
-            />
-          </div>
-
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <Badge variant="secondary" className="text-[10px]">
-              {className}
-              {level != null ? ` ${level}` : ''}
-            </Badge>
-            {subclass && (
-              <Badge variant="outline" className="text-[10px]">
-                {subclass}
-              </Badge>
-            )}
-            {race && (
-              <span className="text-xs text-muted-foreground">{race}</span>
-            )}
-          </div>
-
-          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <HpBar current={hpCurrent} max={hpMax} />
-            <StatChip label="AC" value={ac ?? (detailLoading ? '…' : '—')} />
-            <StatChip
-              label="Speed"
-              value={speed != null ? `${speed} ft` : detailLoading ? '…' : '—'}
-            />
-            <StatChip
-              label="Init"
-              value={
-                initiative != null
-                  ? initiative >= 0
-                    ? `+${initiative}`
-                    : `${initiative}`
-                  : detailLoading
-                    ? '…'
-                    : '—'
-              }
-            />
-          </div>
-        </div>
-      </div>
-    </Link>
+      )}
+    </div>
   );
 }
 
@@ -188,17 +235,6 @@ export default function PartyPage() {
     enabled: !!campaignId,
   });
 
-  // The DM's own character — if they have one linked — is never part of
-  // the party, even if it's bound to their campaign_members row. Mirrors
-  // the backend rule applied in /v1/campaigns/:id/characters.
-  const linked: LinkedMember[] =
-    campaign?.members
-      .filter(
-        (m): m is Member & { characterId: string } =>
-          m.role === 'player' && !!m.characterId,
-      )
-      .map((m) => ({ member: m, characterId: m.characterId! })) ?? [];
-
   const { data: summaries } = useQuery<Character[]>({
     queryKey: queryKeys.characters.list(campaignId),
     queryFn: () => characters.list(campaignId),
@@ -206,9 +242,9 @@ export default function PartyPage() {
   });
 
   const detailQueries = useQueries({
-    queries: linked.map(({ characterId }) => ({
-      queryKey: queryKeys.characters.detail(campaignId, characterId),
-      queryFn: () => characters.get(campaignId, characterId),
+    queries: (summaries ?? []).map((summary) => ({
+      queryKey: queryKeys.characters.detail(campaignId, summary.characterId),
+      queryFn: () => characters.get(campaignId, summary.characterId),
       enabled: !!campaignId && campaign?.role === 'dm',
     })),
   });
@@ -247,6 +283,8 @@ export default function PartyPage() {
   const unlinkedPlayers = campaign.members.filter(
     (m) => m.role === 'player' && !m.characterId,
   );
+  const players = campaign.members.filter((m) => m.role === 'player');
+  const partyCharacters = summaries ?? [];
 
   return (
     <main className="flex-1 p-4 pb-24">
@@ -255,26 +293,30 @@ export default function PartyPage() {
         <h1 className="text-lg font-bold text-foreground">Party</h1>
       </div>
 
-      {linked.length === 0 ? (
+      {partyCharacters.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border p-6 text-center">
-          <p className="text-sm text-foreground">No characters linked yet.</p>
+          <p className="text-sm text-foreground">No party members yet.</p>
           <p className="mt-1 text-xs text-muted-foreground">
             Link a player&apos;s D&amp;D Beyond character from Settings →
-            Members.
+            Members, or promote an NPC from the world roster.
           </p>
         </div>
       ) : (
         <div className="space-y-2">
-          {linked.map(({ member, characterId }, idx) => {
-            const summary = summaries?.find(
-              (c) => c.characterId === characterId,
-            );
+          {partyCharacters.map((summary, idx) => {
+            const characterId = summary.characterId;
+            const member = campaign.members.find((m) => m.characterId === characterId);
+            const assignedMember = summary.assignedUserId
+              ? campaign.members.find((m) => m.userId === summary.assignedUserId)
+              : undefined;
             const q = detailQueries[idx];
             return (
               <PartyMemberCard
                 key={characterId}
                 campaignId={campaignId}
                 member={member}
+                assignedMember={assignedMember}
+                players={players}
                 characterId={characterId}
                 summary={summary}
                 detail={q?.data}

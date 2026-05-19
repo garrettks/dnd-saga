@@ -3,6 +3,7 @@ import { requireAuth } from '../middleware/auth';
 import { AuthRequest } from '../types';
 import { assertRole } from './campaigns';
 import { query } from '../db/client';
+import { partyCharacterPredicate } from '../services/partyRoster';
 
 const router = Router({ mergeParams: true });
 
@@ -19,7 +20,7 @@ router.get('/passives', requireAuth, async (req: AuthRequest, res: Response) => 
             COALESCE((c.passive_overrides->>'investigation')::int, c.passive_investigation, 10) AS "passiveInvestigation",
             COALESCE((c.passive_overrides->>'insight')::int, c.passive_insight, 10) AS "passiveInsight"
        FROM characters c
-      WHERE c.campaign_id = $1
+      WHERE ${partyCharacterPredicate('c')}
       ORDER BY c.name ASC`,
     [campaignId]
   );

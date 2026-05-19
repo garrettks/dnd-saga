@@ -133,6 +133,11 @@ export interface AdvisorActionResult {
   message: string;
 }
 
+export interface WorldBuildProposal {
+  kind: 'location' | 'npc' | 'location_detail';
+  payload: Record<string, unknown>;
+}
+
 export interface NdjsonEvent {
   type: string;
   text?: string;
@@ -144,7 +149,7 @@ export interface NdjsonEvent {
   /** DM table log: status message during processing (context build, item search, etc.). */
   status?: string;
   /** DM table log: a single proposal streamed inline as it is extracted. */
-  proposal?: DmDraftProposalRow;
+  proposal?: DmDraftProposalRow | WorldBuildProposal;
   citations?: Array<{ entityType: string; name: string }>;
   id?: string;
   kind?: AdvisorAction['kind'];
@@ -257,6 +262,9 @@ export interface Character {
   hpCurrent: number | null;
   hpMax: number | null;
   ownerId: string;
+  kind?: 'pc' | 'companion';
+  linkedNpcId?: string | null;
+  assignedUserId?: string | null;
 }
 
 export interface Session {
@@ -349,13 +357,54 @@ export const campaigns = {
       dice: string;
       advantage?: 'none' | 'advantage' | 'disadvantage';
       meta?: Record<string, unknown>;
+      /** Skill key (e.g. 'perception') — backend resolves per-character modifier. */
+      skill?: string;
+      /** Ability abbreviation (e.g. 'dex') — backend resolves saving throw modifier. */
+      ability?: string;
     }
   ) =>
     apiFetch<{ campaignId: string; targets: number }>(`/campaigns/${id}/dice-prompts`, {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  getPendingDicePrompts: (id: string) =>
+    apiFetch<Array<{
+      id: string;
+      type: string;
+      label: string;
+      dice: string;
+      advantage: 'none' | 'advantage' | 'disadvantage';
+      meta: Record<string, unknown>;
+      result: number | null;
+    }>>(`/campaigns/${id}/dice-prompts/pending`),
+  clearPendingDicePrompt: (id: string, promptId: string) =>
+    apiFetch<void>(`/campaigns/${id}/dice-prompts/${promptId}`, { method: 'DELETE' }),
+  submitDicePromptResult: (
+    id: string,
+    promptId: string,
+    data: { total: number; d20?: number; d20FaceValue2?: number }
+  ) =>
+    apiFetch<{ total: number; inspirationUsed: boolean; inspirationD20: number | null }>(
+      `/campaigns/${id}/dice-prompts/${promptId}/result`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      }
+    ),
+  getActiveDicePrompts: (id: string) =>
+    apiFetch<ActiveDicePromptResult[]>(`/campaigns/${id}/dice-prompts/active`),
+  dismissAllDicePrompts: (id: string) =>
+    apiFetch<void>(`/campaigns/${id}/dice-prompts`, { method: 'DELETE' }),
 };
+
+export interface ActiveDicePromptResult {
+  promptId: string;
+  targetUserId: string;
+  characterName: string | null;
+  label: string;
+  result: number | null;
+  submittedAt: string | null;
+}
 
 // ---- Members ----------------------------------------------------------------
 export const members = {
@@ -408,7 +457,30 @@ export interface CharacterConditionPersistent {
   appliedViaEventId: string | null;
 }
 
+export interface CharacterSpell {
+  name: string;
+  slug: string;
+  level: number;
+  school: string | null;
+  prepared: boolean;
+  alwaysPrepared: boolean;
+  concentration: boolean;
+  ritual: boolean;
+  castingTime: string | null;
+  range: string | null;
+  duration: string | null;
+  components: string[];
+  material: string | null;
+  description: string;
+  higherLevelDescription: string | null;
+  source: string;
+}
+
 export interface CharacterDetail extends Character {
+  ownerUserId:       string;
+  kind?:             'pc' | 'companion';
+  linkedNpcId?:      string | null;
+  assignedUserId?:   string | null;
   subclass:          string | null;
   race:              string | null;
   background:        string | null;
@@ -445,7 +517,7 @@ export interface CharacterDetail extends Character {
     tools: string[];
     expertise: string[];
   } | null;
-  spells:            object[] | null;
+  spells:            CharacterSpell[] | null;
   savingThrows:      Record<string, { mod: number; proficient: boolean }> | null;
   skills:            Record<string, { mod: number; proficient: boolean; expertise: boolean; ability: string }> | null;
   inventory:         object[] | null;
@@ -474,7 +546,7 @@ export interface CharacterDetail extends Character {
     slotsMax: Record<string, number>;
   }> | null;
   attacks:           Array<{
-    id?: string;
+    id: string;
     name: string;
     attackBonus: number;
     damage: string | null;
@@ -495,6 +567,7 @@ export interface CharacterDetail extends Character {
   hitDiceCurrent:    number | null;
   arcaneRecoveryUsed: boolean;
   notes:             string | null;
+  backstory:         string | null;
   lastSyncedAt:      string | null;
   ddbCharacterId:    string | null;
   rawDdbJson?:       Record<string, unknown> | null;
@@ -605,6 +678,99 @@ export interface CustomAttackPayload {
   displayOrder?:        number;
 }
 
+export interface CustomWeaponPayload {
+  name: string;
+  category?: string | null;
+  damage?: string | null;
+  damageType?: string | null;
+  rangeNormal?: number | null;
+  rangeLong?: number | null;
+  properties: string[];
+  notes?: string | null;
+  displayOrder?: number;
+  source?: string;
+  sourceRef?: string | null;
+  isCustomized?: boolean;
+}
+
+export interface AttackProfilePayload extends CustomAttackPayload {
+  weaponId?: string | null;
+  source?: string;
+  sourceRef?: string | null;
+  isCustomized?: boolean;
+}
+
+export type CombatRuleTrigger = 'attack_roll' | 'damage_roll';
+export type CombatRuleCover = 'none' | 'half' | 'three_quarters' | 'total';
+
+export interface CombatRulePredicate {
+  attackIds?: string[];
+  attackNames?: string[];
+  attackSources?: string[];
+  damageTypes?: string[];
+  attackRange?: 'melee' | 'ranged';
+  attackPropertiesAny?: string[];
+  attackPropertiesAll?: string[];
+  attackPropertiesNone?: string[];
+  isSpellAttack?: boolean;
+  isWeaponAttack?: boolean;
+  targetCover?: CombatRuleCover;
+  flanking?: boolean;
+  rangedInMelee?: boolean;
+  attackerConditionsAny?: string[];
+  attackerConditionsAll?: string[];
+  attackerConditionsNone?: string[];
+  targetConditionsAny?: string[];
+  targetConditionsAll?: string[];
+  targetConditionsNone?: string[];
+  activeFeaturesAny?: string[];
+  activeFeaturesAll?: string[];
+  activeFeaturesNone?: string[];
+  targetIds?: string[];
+}
+
+export interface CombatRuleDice {
+  count: number;
+  faces: number;
+}
+
+export interface CombatRuleAttackRollDice extends CombatRuleDice {
+  mode: 'add' | 'subtract';
+}
+
+export interface CombatRuleEffect {
+  advantage?: 'advantage' | 'disadvantage';
+  attackBonus?: number;
+  attackRollDice?: CombatRuleAttackRollDice;
+  targetCoverAcBonus?: number;
+  damageBonus?: number;
+  extraDice?: CombatRuleDice;
+  reason?: string;
+}
+
+export interface CombatRulePayload {
+  name: string;
+  trigger: CombatRuleTrigger;
+  predicate: CombatRulePredicate;
+  effect: CombatRuleEffect;
+  priority?: number;
+  active?: boolean;
+  notes?: string | null;
+}
+
+export interface CharacterCombatConfig {
+  weapons: Array<CustomWeaponPayload & { id: string; displayOrder: number }>;
+  attackProfiles: Array<AttackProfilePayload & { id: string; displayOrder: number }>;
+  rules: Array<CombatRulePayload & { id: string; priority: number; active: boolean }>;
+}
+
+export interface CombatRuleReason {
+  source: 'condition' | 'transient_effect' | 'rule' | 'override';
+  label: string;
+  detail?: string;
+  ruleId?: string;
+}
+
 export const characters = {
   list: (campaignId: string) => apiFetch<Character[]>(`/campaigns/${campaignId}/characters`),
   create: (campaignId: string, data: object) =>
@@ -619,13 +785,18 @@ export const characters = {
       `/campaigns/${campaignId}/characters/${characterId}/conditions`
     ),
   update: (campaignId: string, characterId: string,
-           data: { name?: string; level?: number; hpCurrent?: number; hpTemp?: number; hpMax?: number; ac?: number }) =>
+           data: { name?: string; level?: number; hpCurrent?: number; hpTemp?: number; hpMax?: number; ac?: number; subclass?: string | null }) =>
     apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     }),
   sync: (campaignId: string, characterId: string) =>
     apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}/sync`, { method: 'POST' }),
+  assignCompanion: (campaignId: string, characterId: string, assignedUserId: string | null) =>
+    apiFetch<{ characterId: string; assignedUserId: string | null; assignedUserName: string | null }>(
+      `/campaigns/${campaignId}/characters/${characterId}/companion-assignment`,
+      { method: 'PATCH', body: JSON.stringify({ assignedUserId }) }
+    ),
   uploadAvatar: (campaignId: string, characterId: string, file: File) => {
     const formData = new FormData();
     formData.append('avatar', file);
@@ -737,6 +908,53 @@ export const characters = {
       `/campaigns/${campaignId}/characters/${characterId}/attacks/${attackId}`,
       { method: 'DELETE' }
     ),
+  getCombatConfig: (campaignId: string, characterId: string) =>
+    apiFetch<CharacterCombatConfig>(`/campaigns/${campaignId}/characters/${characterId}/combat-config`),
+  createWeapon: (campaignId: string, characterId: string, data: CustomWeaponPayload) =>
+    apiFetch<{ id: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/weapons`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  updateWeapon: (campaignId: string, characterId: string, weaponId: string, data: CustomWeaponPayload) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/weapons/${weaponId}`,
+      { method: 'PUT', body: JSON.stringify(data) }
+    ),
+  deleteWeapon: (campaignId: string, characterId: string, weaponId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/weapons/${weaponId}`,
+      { method: 'DELETE' }
+    ),
+  createAttackProfile: (campaignId: string, characterId: string, data: AttackProfilePayload) =>
+    apiFetch<{ id: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/attack-profiles`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  updateAttackProfile: (campaignId: string, characterId: string, profileId: string, data: AttackProfilePayload) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/attack-profiles/${profileId}`,
+      { method: 'PUT', body: JSON.stringify(data) }
+    ),
+  deleteAttackProfile: (campaignId: string, characterId: string, profileId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/attack-profiles/${profileId}`,
+      { method: 'DELETE' }
+    ),
+  createCombatRule: (campaignId: string, characterId: string, data: CombatRulePayload) =>
+    apiFetch<{ id: string }>(
+      `/campaigns/${campaignId}/characters/${characterId}/combat-rules`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  updateCombatRule: (campaignId: string, characterId: string, ruleId: string, data: CombatRulePayload) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/combat-rules/${ruleId}`,
+      { method: 'PUT', body: JSON.stringify(data) }
+    ),
+  deleteCombatRule: (campaignId: string, characterId: string, ruleId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/combat-rules/${ruleId}`,
+      { method: 'DELETE' }
+    ),
 };
 
 // ---- Party inventory -------------------------------------------------------
@@ -753,6 +971,11 @@ export interface PartyInventoryItem {
 export const partyInventory = {
   list: (campaignId: string) =>
     apiFetch<PartyInventoryItem[]>(`/campaigns/${campaignId}/inventory`),
+  transferFrom: (campaignId: string, sourceCampaignId: string, options?: { includeCurrency?: boolean }) =>
+    apiFetch<{ itemsMoved: number }>(
+      `/campaigns/${campaignId}/inventory/transfer-from/${sourceCampaignId}`,
+      { method: 'POST', body: JSON.stringify({ includeCurrency: options?.includeCurrency ?? false }) }
+    ),
 };
 
 // ---- Sessions ---------------------------------------------------------------
@@ -1080,6 +1303,7 @@ export const skillCheckRequests = {
       groupCheck?: boolean;
       /** Server resolves using passive scores — no dice prompts (Perception / Investigation / Insight only). */
       resolveWithPassives?: boolean;
+      advantage?: 'none' | 'advantage' | 'disadvantage';
     }
   ) =>
     apiFetch<{
@@ -1100,9 +1324,18 @@ export const skillCheckRequests = {
       d20: number;
       d20FaceValue2?: number;
       spendInspiration?: boolean;
+      advantage?: 'none' | 'advantage' | 'disadvantage';
     }
   ) =>
-    apiFetch<{ requestId: string; characterId: string; passed: boolean }>(
+    apiFetch<{
+      requestId: string;
+      characterId: string;
+      passed: boolean;
+      total?: number;
+      d20?: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
+    }>(
       `/campaigns/${campaignId}/skill-check-requests/${requestId}/results`,
       { method: 'POST', body: JSON.stringify(data) }
     ),
@@ -1227,6 +1460,46 @@ export const dmAi = {
       method: 'PATCH',
       body: JSON.stringify({ proposalIds }),
     }),
+  worldBuildStream: (
+    campaignId: string,
+    message: string,
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }>,
+    entityHint: 'location' | 'npc' | 'location_detail' | undefined,
+    onEvent: (event: NdjsonEvent) => void,
+    options?: { signal?: AbortSignal }
+  ) =>
+    streamNdjson(
+      `/campaigns/${campaignId}/dm-ai/build`,
+      { message, conversationHistory, entityHint },
+      onEvent,
+      options
+    ),
+  worldBuildApply: (
+    campaignId: string,
+    kind: 'location' | 'npc' | 'location_detail',
+    payload: Record<string, unknown>
+  ) =>
+    apiFetch<{ id: string; name: string }>(
+      `/campaigns/${campaignId}/dm-ai/build/apply`,
+      { method: 'POST', body: JSON.stringify({ kind, payload }) }
+    ),
+};
+
+// ---- Player AI --------------------------------------------------------------
+export const playerAi = {
+  chatStream: (
+    campaignId: string,
+    message: string,
+    conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }> | undefined,
+    onEvent: (event: NdjsonEvent) => void,
+    options?: { signal?: AbortSignal; characterId?: string | null }
+  ) =>
+    streamNdjson(
+      `/campaigns/${campaignId}/player-ai/chat`,
+      { message, conversationHistory, characterId: options?.characterId ?? undefined },
+      onEvent,
+      { signal: options?.signal }
+    ),
 };
 
 // ---- Alerts -----------------------------------------------------------------
@@ -1258,6 +1531,7 @@ export interface Npc {
   dispositionSummary?: string | null;
   showInWorldRoster?: boolean;
   travelsWithParty?: boolean;
+  linkedCharacterId?: string | null;
 }
 
 export interface NpcStatBlockRef {
@@ -1284,6 +1558,11 @@ export const npcs = {
   update: (campaignId: string, npcId: string, data: object) =>
     apiFetch<Npc>(`/campaigns/${campaignId}/npcs/${npcId}`, {
       method: 'PATCH', body: JSON.stringify(data),
+    }),
+  promoteToParty: (campaignId: string, npcId: string, assignedUserId?: string | null) =>
+    apiFetch<Character>(`/campaigns/${campaignId}/npcs/${npcId}/promote-to-party`, {
+      method: 'POST',
+      body: JSON.stringify({ assignedUserId: assignedUserId ?? null }),
     }),
   delete: (campaignId: string, npcId: string) =>
     apiFetch<void>(`/campaigns/${campaignId}/npcs/${npcId}`, { method: 'DELETE' }),
@@ -1401,6 +1680,8 @@ export interface AttackResult {
   d20: number;
   attackTotal: number;
   targetAc: number | null;
+  inspirationUsed?: boolean;
+  inspirationD20?: number | null;
   rawDamage?: number;
   finalDamage?: number;
   damageType?: string | null;
@@ -1456,6 +1737,8 @@ export const encounters = {
       modifier: number;
       phaseChanged: boolean;
       currentTurnCombatantId: string | null;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
     }>(
       `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/initiative`,
       { method: 'PATCH', body: JSON.stringify(payload) }
@@ -1597,7 +1880,13 @@ export const encounters = {
     combatantId: string,
     roll: number
   ) =>
-    apiFetch<{ success: boolean; dc: number; total: number }>(
+    apiFetch<{
+      success: boolean;
+      dc: number;
+      total: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
+    }>(
       `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/perception-check`,
       { method: 'POST', body: JSON.stringify({ roll }) }
     ),
@@ -1611,7 +1900,8 @@ export const encounters = {
     data: {
       attackerId: string;
       targetId: string;
-      attackName: string;
+      attackId?: string;
+      attackName?: string;
       d20FaceValue: number;
       d20FaceValue2?: number;
       // Omit to get a phase-1 (to-hit only) response that tells the client
@@ -1619,6 +1909,10 @@ export const encounters = {
       damageDice?: number[];
       advantageOverride?: 'none' | 'advantage' | 'disadvantage';
       attackRange?: 'melee' | 'ranged';
+      targetCover?: CombatRuleCover;
+      flanking?: boolean;
+      rangedInMelee?: boolean;
+      attackRollDiceFaces?: number[];
     }
   ) =>
     apiFetch<{
@@ -1628,19 +1922,41 @@ export const encounters = {
       d20: number;
       attackTotal: number;
       targetAc: number | null;
+      targetEffectiveAc?: number | null;
       advantage: 'none' | 'advantage' | 'disadvantage';
+      attackId?: string;
       attackName: string;
       damageType?: string | null;
+      modifierReasons?: {
+        advantage: CombatRuleReason[];
+        disadvantage: CombatRuleReason[];
+        attackBonus: CombatRuleReason[];
+        attackRollDice?: CombatRuleReason[];
+        targetCover?: CombatRuleReason[];
+        damageBonus: CombatRuleReason[];
+      };
+      attackRollDice?: Array<{
+        faces: number;
+        value: number;
+        mode: 'add' | 'subtract';
+        source?: string;
+        ruleId?: string;
+      }>;
+      attackRollDiceTotal?: number;
+      targetCoverAcBonus?: number;
       // Present on phase === 'to_hit' with hit === true so the client knows
       // how many dice of what size to prompt the user to roll.
       damageSpec?: string;
       damageDiceCount?: number;
       damageDiceSides?: number;
       damageBonus?: number;
+      featureExtraDice?: Array<{ count: number; faces: number; source?: string; ruleId?: string }>;
       // Present on phase === 'resolved' with hit === true.
       finalDamage?: number;
       hpCurrent?: number;
       hpTemp?: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
     }>(`/campaigns/${campaignId}/encounters/${encounterId}/attacks/from-sheet`, {
       method: 'POST',
       body: JSON.stringify(data),
@@ -1673,8 +1989,31 @@ export const encounters = {
       { method: 'POST', body: JSON.stringify(data) }
     ),
   deathSave: (campaignId: string, encounterId: string, combatantId: string, roll: number) =>
-    apiFetch<object>(
+    apiFetch<{
+      successes: number;
+      failures: number;
+      isStable: boolean;
+      isDead: boolean;
+      hpCurrent: number | null;
+      roll?: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
+    }>(
       `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/death-save`,
+      { method: 'POST', body: JSON.stringify({ roll }) }
+    ),
+  concentrationSave: (campaignId: string, encounterId: string, combatantId: string, roll: number) =>
+    apiFetch<{
+      saved: boolean;
+      dc: number;
+      totalWithModifier: number;
+      spellName: string | null;
+      concentrationDropped: boolean;
+      d20?: number;
+      inspirationUsed?: boolean;
+      inspirationD20?: number | null;
+    }>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/concentration-save`,
       { method: 'POST', body: JSON.stringify({ roll }) }
     ),
   addCondition: (campaignId: string, encounterId: string, combatantId: string,
