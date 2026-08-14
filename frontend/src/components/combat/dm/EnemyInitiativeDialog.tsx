@@ -16,11 +16,17 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { DieIcon } from '@/components/ui/DieIcon';
 import type { EncounterCombatant } from '@/components/combat/CombatView';
+import {
+  initiativeTypeLabel,
+  isManualInitiativeCombatant,
+} from '@/components/combat/initiativeGrouping';
 
 interface EnemyInitiativeDialogProps {
   campaignId: string;
   encounterId: string;
   combatants: EncounterCombatant[];
+  /** DM user id — unassigned companions (controller = DM) stay in this dialog. */
+  dmUserId?: string | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }
@@ -28,35 +34,36 @@ interface EnemyInitiativeDialogProps {
 interface RollDraft {
   combatantId: string;
   name: string;
+  typeLabel: string;
   modifier: number;
   existing: number | null;
   d20: string;
 }
 
-// DM-only sheet for entering d20 rolls for every enemy/NPC in the encounter.
-// Mirrors the player-side raw-d20 entry: DM types the number shown on the die,
-// we display the modifier and auto-computed total, and submitting sends one
-// bulk request so the server can atomically flip the phase if this completes
-// the roster.
+// DM-only sheet for entering d20 rolls for every enemy/NPC/unassigned companion.
+// Assigned companions roll on their player's client. Mirrors the player-side
+// raw-d20 entry: DM types the number shown on the die, we display the modifier
+// and auto-computed total, and submitting sends one bulk request so the server
+// can atomically flip the phase if this completes the roster.
 export function EnemyInitiativeDialog({
   campaignId,
   encounterId,
   combatants,
+  dmUserId,
   open,
   onOpenChange,
 }: EnemyInitiativeDialogProps) {
   const enemyRows = useMemo(
     () =>
-      combatants.filter(
-        (c) => !c.isDefeated && (c.type === 'enemy' || c.type === 'npc')
-      ),
-    [combatants]
+      combatants.filter((c) => isManualInitiativeCombatant(c, dmUserId)),
+    [combatants, dmUserId]
   );
 
   const [drafts, setDrafts] = useState<RollDraft[]>(() =>
     enemyRows.map((c) => ({
       combatantId: c.combatantId,
       name: c.name,
+      typeLabel: initiativeTypeLabel(c),
       modifier: c.initiativeModifier ?? 0,
       existing: c.initiative ?? null,
       d20: '',
@@ -74,6 +81,7 @@ export function EnemyInitiativeDialog({
       enemyRows.map((c) => ({
         combatantId: c.combatantId,
         name: c.name,
+        typeLabel: initiativeTypeLabel(c),
         modifier: c.initiativeModifier ?? 0,
         existing: c.initiative ?? null,
         d20: '',
@@ -123,17 +131,17 @@ export function EnemyInitiativeDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <DieIcon dice="1d20" size={28} />
-            Roll Initiative for Enemies &amp; NPCs
+            Roll Initiative for Manual Combatants
           </DialogTitle>
           <DialogDescription>
             Enter the d20 face for each combatant — the app will add each
             modifier automatically. {pendingDrafts.length === 0
-              ? 'All enemies already rolled; edits are optional.'
+              ? 'All manual combatants already rolled; edits are optional.'
               : `${pendingDrafts.length} still need a roll.`}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+        <div className="space-y-2 pr-1">
           {drafts.map((draft) => {
             const n = parseInt(draft.d20, 10);
             const valid = !isNaN(n) && n >= 1 && n <= 20;
@@ -154,7 +162,7 @@ export function EnemyInitiativeDialog({
                     {draft.name}
                   </p>
                   <p className="text-[11px] text-muted-foreground">
-                    modifier {modLabel}
+                    {draft.typeLabel} · modifier {modLabel}
                     {draft.existing !== null && (
                       <span className="ml-2 text-emerald-400">
                         current: {draft.existing}

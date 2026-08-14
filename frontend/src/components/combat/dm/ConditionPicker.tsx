@@ -88,7 +88,7 @@ export function ConditionPicker({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" className="max-h-[60vh] overflow-y-auto">
+      <SheetContent side="bottom" className="max-h-[60dvh] overflow-y-auto">
         <SheetHeader>
           <SheetTitle>Add / Remove Conditions</SheetTitle>
         </SheetHeader>

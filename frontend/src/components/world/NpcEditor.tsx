@@ -16,7 +16,11 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sparkles, Wand2 } from 'lucide-react';
 import { EnemyForm, blankEnemy } from '@/components/combat/dm/EnemySetupStep';
-import type { EnemyData } from '@/components/combat/dm/EnemyRosterSearch';
+import {
+  srdResultToEnemyData,
+  type EnemyData,
+  type SrdResult,
+} from '@/components/combat/dm/EnemyRosterSearch';
 
 export interface NpcEditorInitial {
   npcId?: string;
@@ -32,6 +36,7 @@ export interface NpcEditorInitial {
   statBlockProfile?: Record<string, unknown> | null;
   showInWorldRoster?: boolean;
   travelsWithParty?: boolean;
+  linkedCharacterId?: string | null;
 }
 
 interface Props {
@@ -81,7 +86,13 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
     const prof = initial?.statBlockProfile;
     if (src === 'srd' && initial?.statBlockRef) {
       setStatBlockSource('srd');
-      setCustomEnemy(null);
+      // SRD-sourced stats are materialized into an editable profile; load it so
+      // the DM can keep tweaking the pulled stat block.
+      setCustomEnemy(
+        prof && typeof prof === 'object' && Object.keys(prof).length > 0
+          ? npcStatProfileToEnemyData(initial?.name ?? 'Creature', prof as Record<string, unknown>)
+          : null
+      );
     } else if (prof && typeof prof === 'object' && Object.keys(prof).length > 0) {
       setStatBlockSource('custom');
       setCustomEnemy(npcStatProfileToEnemyData(initial?.name ?? 'Creature', prof as Record<string, unknown>));
@@ -115,11 +126,18 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
       if (statBlockSource === 'none') {
         statBlock = { source: null, ref: null, profile: null };
       } else if (statBlockSource === 'srd') {
-        statBlock = {
-          source: 'srd',
-          ref: statBlockRef.trim() || null,
-          profile: null,
-        };
+        // Pull the creature's stats into an editable profile so the DM's edits
+        // persist. The slug is retained purely as provenance.
+        statBlock = customEnemy
+          ? {
+              source: 'srd',
+              ref: statBlockRef.trim() || null,
+              profile: enemyDataToNpcStatProfile({
+                ...customEnemy,
+                name: name.trim() || customEnemy.name,
+              }),
+            }
+          : { source: 'srd', ref: statBlockRef.trim() || null, profile: null };
       } else {
         const base = customEnemy ?? blankEnemy();
         const merged: EnemyData = { ...base, name: name.trim() || base.name };
@@ -146,20 +164,45 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
 
       if (initial?.npcId) {
         const npc = await npcs.update(campaignId, initial.npcId, payload);
-        return npc.npcId;
+        return {
+          npcId: npc.npcId,
+          linkedCharacterId: npc.linkedCharacterId ?? null,
+        };
       }
       const created = await npcs.create(campaignId, payload);
-      return created.npcId;
+      return {
+        npcId: created.npcId,
+        linkedCharacterId: created.linkedCharacterId ?? null,
+      };
     },
-    onSuccess: (id) => {
+    onSuccess: ({ npcId, linkedCharacterId }) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
       if (initial?.npcId) {
         queryClient.invalidateQueries({
           queryKey: queryKeys.npcs.detail(campaignId, initial.npcId),
         });
       }
+      // Party companion sheets are snapshots of the NPC; invalidate so edits
+      // show up on the linked character sheet without a hard refresh.
+      const companionId =
+        linkedCharacterId ??
+        npcLive?.linkedCharacterId ??
+        initial?.linkedCharacterId ??
+        null;
+      if (companionId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.list(campaignId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, companionId),
+        });
+      } else if (initial?.npcId) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.all(campaignId),
+        });
+      }
       onOpenChange(false);
-      onSaved?.(id);
+      onSaved?.(npcId);
     },
   });
 
@@ -175,16 +218,23 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
     onSuccess: (matches) => setEnrichResults(matches),
   });
 
-  const srdOptions = Array.isArray((srdHits as { results?: unknown })?.results)
-    ? ((srdHits as { results: Array<{ name?: string; slug?: string }> }).results ?? [])
+  const srdOptions: SrdResult[] = Array.isArray((srdHits as { results?: unknown })?.results)
+    ? ((srdHits as { results: SrdResult[] }).results ?? [])
     : [];
+
+  function pullSrdCreature(result: SrdResult) {
+    const mapped = srdResultToEnemyData(result);
+    if (result.slug) setStatBlockRef(result.slug);
+    if (result.name) setSrdSearch(result.name);
+    setCustomEnemy({ ...mapped, name: name.trim() || mapped.name });
+  }
 
   const canSave = name.trim().length > 0;
 
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
+        <DialogContent className="max-w-xl max-h-[85dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{initial?.npcId ? 'Edit NPC' : 'New NPC'}</DialogTitle>
             <DialogDescription>
@@ -315,11 +365,14 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
                 className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm"
               >
                 <option value="none">No stat block</option>
-                <option value="srd">SRD monster (slug)</option>
+                <option value="srd">SRD creature (pull &amp; edit stats)</option>
                 <option value="custom">Custom stats (combat-ready)</option>
               </select>
               {statBlockSource === 'srd' && (
                 <div className="space-y-1.5">
+                  <p className="text-xs text-muted-foreground">
+                    Search a creature to pull its full stat block, then edit it to fit your NPC.
+                  </p>
                   <Input
                     value={srdSearch}
                     onChange={(e) => setSrdSearch(e.target.value)}
@@ -332,10 +385,7 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
                         <button
                           key={`${r.slug ?? i}`}
                           type="button"
-                          onClick={() => {
-                            if (r.slug) setStatBlockRef(r.slug);
-                            if (r.name) setSrdSearch(r.name);
-                          }}
+                          onClick={() => pullSrdCreature(r)}
                           className="rounded-full border border-border px-2 py-0.5 text-xs hover:bg-secondary"
                         >
                           {r.name ?? r.slug}
@@ -343,12 +393,33 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
                       ))}
                     </div>
                   )}
-                  <Input
-                    value={statBlockRef}
-                    onChange={(e) => setStatBlockRef(e.target.value)}
-                    placeholder="Monster slug (e.g. goblin)"
-                    className="h-8 text-sm"
-                  />
+                  {customEnemy ? (
+                    <div className="rounded-md border border-border bg-card/50 p-2 space-y-1.5">
+                      <p className="text-xs text-foreground/90">
+                        Pulled{statBlockRef ? ` “${statBlockRef}”` : ''}: HP {customEnemy.hpMax} · AC{' '}
+                        {customEnemy.ac} · Init {customEnemy.initiativeModifier >= 0 ? '+' : ''}
+                        {customEnemy.initiativeModifier}
+                        {customEnemy.cr ? ` · CR ${customEnemy.cr}` : ''}
+                      </p>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="w-full"
+                        onClick={() => setCustomFormOpen(true)}
+                      >
+                        <Wand2 size={14} className="mr-1.5" />
+                        Edit pulled stat block
+                      </Button>
+                    </div>
+                  ) : (
+                    <Input
+                      value={statBlockRef}
+                      onChange={(e) => setStatBlockRef(e.target.value)}
+                      placeholder="Monster slug (e.g. goblin)"
+                      className="h-8 text-sm"
+                    />
+                  )}
                 </div>
               )}
               {statBlockSource === 'custom' && (
@@ -407,7 +478,7 @@ export function NpcEditor({ campaignId, open, initial, onOpenChange, onSaved }: 
       </Dialog>
 
       <Dialog open={customFormOpen} onOpenChange={setCustomFormOpen}>
-        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+        <DialogContent className="max-w-lg max-h-[90dvh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Custom stat block</DialogTitle>
             <DialogDescription>Used when this NPC is added to an encounter.</DialogDescription>

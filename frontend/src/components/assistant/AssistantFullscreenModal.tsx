@@ -47,10 +47,10 @@ export function AssistantFullscreenModal({
   );
   const title = 'Assistant';
   const description = isDm
-    ? 'DM AI: ask/narrate/build. Chronicle: narrate any character\'s actions and log them to the shared timeline.'
+    ? 'DM AI: ask/narrate/build. Chronicle: describe table events and log them to the shared timeline.'
     : characterId
-      ? `Advisor: personal sheet help for ${characterName ?? 'your character'}. Chronicle: narrate actions and log them to the shared timeline.`
-      : 'Chronicle: narrate character actions and log them to the shared timeline.';
+      ? `Advisor: personal sheet help for ${characterName ?? 'your character'}. Chronicle: describe what happened and log it to the shared timeline.`
+      : 'Chronicle: describe what happened and log it to the shared timeline.';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -60,7 +60,7 @@ export function AssistantFullscreenModal({
           'fixed inset-0 z-[200] h-[100dvh] w-screen max-w-none',
           'translate-x-0 translate-y-0 left-0 top-0',
           'rounded-none border-0 p-0',
-          'flex flex-col',
+          'flex flex-col overflow-hidden',
         ].join(' ')}
       >
         <DialogHeader className="shrink-0 border-b border-border px-4 py-3 text-left">
@@ -99,7 +99,6 @@ export function AssistantFullscreenModal({
               <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
                 <PlayerAiChatPanel
                   campaignId={campaignId}
-                  defaultCharacterId={null}
                   className="h-full"
                 />
               </TabsContent>
@@ -127,7 +126,6 @@ export function AssistantFullscreenModal({
               <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
                 <PlayerAiChatPanel
                   campaignId={campaignId}
-                  defaultCharacterId={characterId}
                   className="h-full"
                 />
               </TabsContent>

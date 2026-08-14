@@ -19,29 +19,12 @@ import { Pencil, Plus, Search, Sword, Trash2 } from 'lucide-react';
 import {
   EnemyForm,
   blankEnemy,
+  savedEnemyToData,
 } from '@/components/combat/dm/EnemySetupStep';
 import { EnemyRosterSearch, type EnemyData } from '@/components/combat/dm/EnemyRosterSearch';
 
 interface Props {
   campaignId: string;
-}
-
-function savedToData(e: SavedEnemy): EnemyData {
-  return {
-    name: e.name,
-    hpMax: e.hpMax,
-    ac: e.ac,
-    initiativeModifier: e.initiativeModifier,
-    speed: e.speed ?? '',
-    creatureType: e.creatureType ?? '',
-    cr: e.cr ?? '',
-    damageResistances: e.damageResistances ?? [],
-    damageImmunities: e.damageImmunities ?? [],
-    damageVulnerabilities: e.damageVulnerabilities ?? [],
-    legendaryResistance: e.legendaryResistance ?? 0,
-    profile: e.profile ?? {},
-    perceptionDc: e.perceptionDc ?? null,
-  };
 }
 
 function dataToPayload(e: EnemyData) {
@@ -198,7 +181,7 @@ export function SavedEnemyRoster({ campaignId }: Props) {
             </DialogDescription>
           </DialogHeader>
           <EnemyForm
-            initial={editing ? savedToData(editing) : seed ?? blankEnemy()}
+            initial={editing ? savedEnemyToData(editing) : seed ?? blankEnemy()}
             onConfirm={(data) => {
               const payload = dataToPayload(data);
               if (editing) {

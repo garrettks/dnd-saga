@@ -78,6 +78,22 @@ export function clampHistory(
 // plus a small rolling window of prior turns. Prior turns are heavily
 // truncated — we only need enough signal to disambiguate pronouns and
 // carry entity names forward.
+/** System-prompt rule shared by player-facing AI endpoints. */
+export const PLAYER_ENEMY_HEALTH_RULE =
+  'Never share enemy or NPC health stats (current HP, max HP, remaining HP, bloodied status, or hit point totals from stat blocks). The DM tracks that — if asked, say you do not know and the DM will describe visible wounds or defeat.';
+
+// Lines from SRD monster stat blocks that expose HP the player UI hides.
+const ENEMY_HP_LINE =
+  /^\s*(hit_points|hp|hit dice|average hit points)\s*:/i;
+
+/** Strip HP fields from SRD retrieval chunks before player-facing prompts. */
+export function redactEnemyHealthFromSrdContent(content: string): string {
+  return content
+    .split('\n')
+    .filter((line) => !ENEMY_HP_LINE.test(line))
+    .join('\n');
+}
+
 export function buildRetrievalQuery(
   message: string,
   history: ChatTurn[],

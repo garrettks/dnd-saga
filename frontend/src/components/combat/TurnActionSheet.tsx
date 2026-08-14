@@ -38,7 +38,7 @@ interface Props {
   onEndTurn: () => void;
   endingTurn?: boolean;
   onAttack?: (slot?: 'action' | 'bonus_action' | 'reaction') => void;
-  onCastSpell?: () => void;
+  onCastSpell?: (slot?: 'action' | 'bonus_action') => void;
   onUseItem?: () => void;
 }
 
@@ -268,8 +268,8 @@ export function TurnActionSheet({
       // dialog and closing it without rolling must not burn the action.
       return;
     }
-    if (def.kind === 'cast_spell' && onCastSpell) {
-      onCastSpell();
+    if ((def.kind === 'cast_spell' || def.kind === 'bonus_spell') && onCastSpell) {
+      onCastSpell(def.slot as 'action' | 'bonus_action');
       // Slot consumption is tracked on the cast-spell endpoint; skip the
       // generic turn-action log so we don't double-count the Action.
       return;
@@ -297,7 +297,7 @@ export function TurnActionSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
         side="bottom"
-        className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90vh] overflow-y-auto"
+        className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90dvh] overflow-y-auto"
       >
         <SheetHeader className="mb-3">
           <SheetTitle className="text-foreground">

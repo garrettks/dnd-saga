@@ -189,7 +189,7 @@ export function UseItemDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+        <div className="space-y-1.5 pr-1">
           {loading && (
             <p className="text-sm text-muted-foreground">Loading inventory…</p>
           )}

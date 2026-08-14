@@ -248,17 +248,18 @@ function GenericDicePrompt({
       return;
     }
 
-    const total = dieFace + promptModifier;
-
     if (prompt.meta?.kind === 'perception_reveal' && combatantId && encounterId) {
-      perceptionCheckMutation.mutate(total);
-    } else {
-      submitResultMutation.mutate({
-        total,
-        d20: primaryD20 ? v1 : undefined,
-        d20FaceValue2: primaryD20 && v2 != null ? v2 : undefined,
-      });
+      // Backend expects the raw d20 face and applies the skill modifier itself.
+      perceptionCheckMutation.mutate(dieFace);
+      return;
     }
+
+    const total = dieFace + promptModifier;
+    submitResultMutation.mutate({
+      total,
+      d20: primaryD20 ? v1 : undefined,
+      d20FaceValue2: primaryD20 && v2 != null ? v2 : undefined,
+    });
   }
 
   if (!prompt) return null;
@@ -494,7 +495,7 @@ export function DicePromptSheet({
     <Sheet open={isOpen} onOpenChange={(open) => { if (!open) handleClose(); }}>
       <SheetContent
         side="bottom"
-        className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90vh] overflow-y-auto"
+        className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90dvh] overflow-y-auto"
       >
         <SheetHeader className="mb-4">
           <SheetTitle className="text-foreground">{getTitle()}</SheetTitle>

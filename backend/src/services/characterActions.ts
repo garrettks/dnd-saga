@@ -19,8 +19,7 @@ import { z } from 'zod';
 import { query } from '../db/client';
 import { publish } from '../events';
 import { resolveCharacterByName } from './characterNameResolver';
-import { findSrdItem } from './srdItemLookup';
-import { fetchItemConfigBySlug } from './dndItemCatalogSearch';
+import { resolveStrictItemConfigForAward } from './dndItemCatalogSearch';
 
 // ---------------------------------------------------------------------------
 // Action schemas
@@ -365,13 +364,9 @@ async function applyAddItem(
   characterId: string,
   a: Extract<Action, { kind: 'add_item' }>
 ): Promise<ApplyResult> {
-  const srd = await findSrdItem(a.name);
-
-  let catalog = null;
-  if (srd?.slug) {
-    const src = srd.entity_type === 'magic-item' ? 'srd-magic-item' : 'srd-equipment';
-    catalog = await fetchItemConfigBySlug(srd.slug, src);
-  }
+  // Strict exact/prefix name match only — embedding NN remaps homebrew names
+  // onto unrelated SRD items (e.g. "Iron Maiden's circlet" → Talisman of Ultimate Evil).
+  const catalog = await resolveStrictItemConfigForAward(a.name);
 
   const base = catalog
     ? {
@@ -390,9 +385,10 @@ async function applyAddItem(
         ...(catalog.armor ? { armor: catalog.armor } : {}),
       }
     : {
-        name: srd?.name ?? a.name,
-        ...(srd?.slug ? { slug: srd.slug } : {}),
-        ...(srd?.content ? { description: srd.content } : {}),
+        name: a.name.trim(),
+        source: 'manual',
+        equipable: false,
+        consumable: false,
       };
 
   const item: InventoryItem = {
@@ -415,10 +411,10 @@ async function applyAddItem(
   return {
     status: 'success',
     action: a,
-    result: { item, matchedSrd: Boolean(srd) },
-    message: srd
+    result: { item, matchedSrd: Boolean(catalog) },
+    message: catalog
       ? `Added ${item.name} to your inventory (matched SRD entry).`
-      : `Added ${item.name} to your inventory.`,
+      : `Added ${item.name} to your inventory as a custom item.`,
   };
 }
 
@@ -1058,6 +1054,8 @@ Rules:
 - Hypotheticals and planning questions produce NO actions.
 - Use integer deltas (positive = gain, negative = loss). Use specific item
   names when given, otherwise a short canonical name ("Iron longsword").
+- For homebrew / custom items, keep the player's exact name and optional
+  description in add_item — do not rename them to a similar SRD item.
 - Never propose adjust_spell_slots if the character has 0 remaining slots at that
   level — surface the shortfall in prose instead.
 - Never repeat an action already marked [applied] in prior turns or marked

@@ -4,8 +4,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
 import { Button } from '@/components/ui/button';
 import { InitiativeStatusPanel } from '@/components/combat/InitiativeStatusPanel';
+import {
+  isManualInitiativeCombatant,
+  isPlayerRolledInitiative,
+} from '@/components/combat/initiativeGrouping';
 import { EnemyInitiativeDialog } from './EnemyInitiativeDialog';
 import { Dices, Send, Users, Swords } from 'lucide-react';
 import type { EncounterDetail } from '@/components/combat/CombatView';
@@ -18,15 +23,18 @@ interface Props {
 
 // DM-facing replacement for InitiativePromptLauncher. Rendered by the DM
 // panel only while phase === 'rolling_initiative'. It:
-//   1) Auto-pings every player's client to roll (once per encounter).
-//   2) Shows the shared InitiativeStatusPanel so the DM sees live progress.
-//   3) Exposes a single "Roll for enemies" button that opens
-//      EnemyInitiativeDialog; submitting there writes every enemy/NPC roll
-//      in one server transaction and — when that fills the last gap —
-//      flips the encounter phase to 'active'.
+//   1) Auto-pings every player's client to roll (once per encounter),
+//      including assigned companions.
+//   2) Shows InitiativeStatusPanel with inline total overrides (players +
+//      manual combatants) so the DM can fix bad/absent rolls before start.
+//   3) Exposes a "Roll for enemies" button that opens EnemyInitiativeDialog
+//      for d20+mod entry on enemies/NPCs/unassigned companions; submitting
+//      there writes every manual roll in one server transaction and — when
+//      that fills the last gap — flips the encounter phase to 'active'.
 export function RollInitiativePanel({ campaignId, encounterId, encounter }: Props) {
   const [enemyDialogOpen, setEnemyDialogOpen] = useState(false);
   const autoPromptedRef = useRef<string | null>(null);
+  const dmUserId = useDndStore((s) => s.currentUser?.userId ?? null);
 
   const invalidate = () =>
     queryClient.invalidateQueries({
@@ -38,19 +46,15 @@ export function RollInitiativePanel({ campaignId, encounterId, encounter }: Prop
     onSuccess: invalidate,
   });
 
-  const { pendingPlayers, pendingEnemies } = useMemo(() => {
+  const { pendingPlayers, pendingManual } = useMemo(() => {
     const pendingPlayers: number = encounter.combatants.filter(
-      (c) =>
-        !c.isDefeated && c.type === 'player_character' && c.initiative === null
+      (c) => isPlayerRolledInitiative(c, dmUserId) && c.initiative === null
     ).length;
-    const pendingEnemies: number = encounter.combatants.filter(
-      (c) =>
-        !c.isDefeated &&
-        (c.type === 'enemy' || c.type === 'npc') &&
-        c.initiative === null
+    const pendingManual: number = encounter.combatants.filter(
+      (c) => isManualInitiativeCombatant(c, dmUserId) && c.initiative === null
     ).length;
-    return { pendingPlayers, pendingEnemies };
-  }, [encounter.combatants]);
+    return { pendingPlayers, pendingManual };
+  }, [encounter.combatants, dmUserId]);
 
   // Fire the initial player prompts once per encounter so the DM doesn't have
   // to click "Prompt players" on open. If a player hasn't submitted by the
@@ -73,9 +77,7 @@ export function RollInitiativePanel({ campaignId, encounterId, encounter }: Prop
           <p className="text-xs text-amber-100/70">
             Combat begins automatically once everyone has rolled initiative.
             Pending: {pendingPlayers} player
-            {pendingPlayers === 1 ? '' : 's'} · {pendingEnemies} enem
-            {pendingEnemies === 1 ? 'y' : 'ies'}/NPC
-            {pendingEnemies === 1 ? '' : 's'}.
+            {pendingPlayers === 1 ? '' : 's'} · {pendingManual} manual.
           </p>
         </div>
       </header>
@@ -99,20 +101,29 @@ export function RollInitiativePanel({ campaignId, encounterId, encounter }: Prop
           onClick={() => setEnemyDialogOpen(true)}
         >
           <Dices size={14} className="mr-1.5" />
-          {pendingEnemies > 0
-            ? `Roll for ${pendingEnemies} enem${pendingEnemies === 1 ? 'y' : 'ies'}/NPC${pendingEnemies === 1 ? '' : 's'}`
-            : 'Edit enemy rolls'}
+          {pendingManual > 0
+            ? `Roll for ${pendingManual} manual combatant${pendingManual === 1 ? '' : 's'}`
+            : 'Edit manual rolls'}
         </Button>
       </div>
 
       <div className="rounded-lg border border-amber-900/50 bg-zinc-950/40 p-3">
-        <InitiativeStatusPanel combatants={encounter.combatants} />
+        <InitiativeStatusPanel
+          combatants={encounter.combatants}
+          editContext={{
+            campaignId,
+            encounterId,
+            onSaved: invalidate,
+          }}
+        />
       </div>
 
       {pendingPlayers > 0 && (
         <p className="flex items-center gap-1.5 text-xs text-amber-100/70">
           <Users size={12} />
-          Battle begins as soon as the last initiative is submitted.
+          Battle begins as soon as the last initiative is submitted. You can
+          enter or override a player&apos;s total above if they&apos;re absent
+          or rolled wrong.
         </p>
       )}
 
@@ -120,6 +131,7 @@ export function RollInitiativePanel({ campaignId, encounterId, encounter }: Prop
         campaignId={campaignId}
         encounterId={encounterId}
         combatants={encounter.combatants}
+        dmUserId={dmUserId}
         open={enemyDialogOpen}
         onOpenChange={setEnemyDialogOpen}
       />

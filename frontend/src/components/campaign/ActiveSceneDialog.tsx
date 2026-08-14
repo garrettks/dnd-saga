@@ -124,7 +124,7 @@ export function ActiveSceneDialog({ campaignId, sceneId, open, onOpenChange }: P
         if (!next) setNpcEditorOpen(false);
       }}
     >
-      <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-md max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Interaction scene</DialogTitle>
         </DialogHeader>

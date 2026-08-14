@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import {
   npcs,
   locations,
@@ -32,6 +32,7 @@ import { Button } from '@/components/ui/button';
 import { CheckCircle2, Circle, ChevronLeft } from 'lucide-react';
 import type { EntityOpenTarget } from './EntityChip';
 import { npcStatProfileToEnemyData } from '@/lib/npcStatBlock';
+import { PromoteNpcDialog } from '@/components/world/PromoteNpcDialog';
 
 interface Props {
   campaignId: string;
@@ -98,7 +99,7 @@ function NpcDetailBody({
   isDM: boolean;
   onOpenEntity: (t: EntityOpenTarget) => void;
 }) {
-  const queryClient = useQueryClient();
+  const [promoteOpen, setPromoteOpen] = useState(false);
   const { data, isLoading, isError } = useQuery({
     queryKey: queryKeys.npcs.detail(campaignId, npcId),
     queryFn: () => npcs.get(campaignId, npcId),
@@ -110,14 +111,6 @@ function NpcDetailBody({
   const { data: factionList } = useQuery({
     queryKey: queryKeys.factions.list(campaignId),
     queryFn: () => factions.list(campaignId),
-  });
-  const promoteMutation = useMutation({
-    mutationFn: () => npcs.promoteToParty(campaignId, npcId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.detail(campaignId, npcId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.list(campaignId) });
-    },
   });
 
   if (isLoading) return <DrawerSkeleton />;
@@ -138,8 +131,11 @@ function NpcDetailBody({
     return d.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
+  // Players may only see combat stats for NPCs traveling with the party; the
+  // backend also strips the profile for everyone else, so this is defense in depth.
+  const canSeeStats = isDM || Boolean(data.travelsWithParty);
   const rawProfile =
-    isDM && data.statBlockProfile && typeof data.statBlockProfile === 'object'
+    canSeeStats && data.statBlockProfile && typeof data.statBlockProfile === 'object'
       ? (data.statBlockProfile as Record<string, unknown>)
       : null;
   const combat = rawProfile ? npcStatProfileToEnemyData(data.name, rawProfile) : null;
@@ -180,10 +176,9 @@ function NpcDetailBody({
             size="sm"
             variant="outline"
             className="h-7 px-2 text-xs"
-            onClick={() => promoteMutation.mutate()}
-            disabled={promoteMutation.isPending}
+            onClick={() => setPromoteOpen(true)}
           >
-            {promoteMutation.isPending ? 'Promoting…' : 'Promote to party'}
+            Promote to party
           </Button>
         )}
         {data.factionId && (
@@ -217,6 +212,14 @@ function NpcDetailBody({
           </Button>
         )}
       </div>
+
+      <PromoteNpcDialog
+        campaignId={campaignId}
+        npcId={npcId}
+        npcName={data.name}
+        open={promoteOpen}
+        onOpenChange={setPromoteOpen}
+      />
       <div className="rounded-lg border border-violet-500/25 bg-violet-500/5 p-3 space-y-1.5">
         <p className="text-xs font-semibold text-violet-700 dark:text-violet-300 uppercase tracking-wide">
           Disposition
@@ -244,7 +247,7 @@ function NpcDetailBody({
           </p>
         )}
       </div>
-      {isDM && combat && (
+      {combat && (
         <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2">
           <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide">
             Combat &amp; stat block
@@ -303,7 +306,7 @@ function NpcDetailBody({
           )}
         </div>
       )}
-      {!isDM && data.hasStatBlock && (
+      {!isDM && !combat && data.hasStatBlock && (
         <p className="text-xs text-muted-foreground rounded-md border border-dashed border-border px-3 py-2">
           This NPC has DM combat stats; numbers are hidden in the journal. Ask your DM when it matters at the table.
         </p>
@@ -1021,7 +1024,7 @@ export function EntityDrawer({ campaignId, root, open, onClose, isDM }: Props) {
 
   return (
     <Sheet open={open} onOpenChange={(v) => !v && onClose()}>
-      <SheetContent side="bottom" className="max-h-[85vh] overflow-y-auto rounded-t-xl z-[60]">
+      <SheetContent side="bottom" className="max-h-[85dvh] overflow-y-auto rounded-t-xl z-[60]">
         <SheetHeader className="space-y-1">
           <div className="flex items-center gap-2">
             {stack.length > 1 && (

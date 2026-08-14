@@ -92,7 +92,7 @@ export function StartSceneDialog({
         if (!next) setNpcEditorOpen(false);
       }}
     >
-      <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-md max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Start interaction scene</DialogTitle>
         </DialogHeader>

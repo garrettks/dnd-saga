@@ -36,9 +36,9 @@ async function main(): Promise<void> {
   for (const row of rows) {
     const ddb = extractDdbData(row.raw_ddb_json);
     const mapped = mapDdbToCharacter(ddb);
-    // NOTE: `inventory` is intentionally omitted. App-side inventory is the
-    // source of truth (see backend/src/routes/characterPersonal.ts); a maintenance
-    // recompute must never wipe a player's manually-added items.
+    // NOTE: `inventory` and `currency` are intentionally omitted. App-side
+    // inventory/gold are the source of truth (characterPersonal.ts); a
+    // maintenance recompute must never wipe in-campaign items or earnings.
     await db.query(
       `UPDATE characters SET
          name = $1, class = $2, subclass = $3, level = $4,
@@ -53,10 +53,10 @@ async function main(): Promise<void> {
          condition_immunities = $31::text[], active_conditions = $32::text[], inspiration = $33,
          spellcasting = $34::jsonb, attacks = $35::jsonb,
          spell_slots = $36::jsonb, spell_slots_max = $37::jsonb,
-         spells = $38::jsonb, saving_throws = $39::jsonb, skills = $40::jsonb, currency = $41::jsonb,
-         traits = $42::jsonb, proficiencies = $43::jsonb, multiclass = $44::jsonb, personality = $45::jsonb,
+         spells = $38::jsonb, saving_throws = $39::jsonb, skills = $40::jsonb,
+         traits = $41::jsonb, proficiencies = $42::jsonb, multiclass = $43::jsonb, personality = $44::jsonb,
          last_synced_at = NOW(), updated_at = NOW()
-       WHERE id = $46 AND campaign_id = $47`,
+       WHERE id = $45 AND campaign_id = $46`,
       [
         mapped.name, mapped.class, mapped.subclass, mapped.level,
         mapped.race, mapped.background,
@@ -70,7 +70,7 @@ async function main(): Promise<void> {
         mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
         mapped.spellcasting, mapped.attacks,
         mapped.spell_slots, mapped.spell_slots_max,
-        mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+        mapped.spells, mapped.saving_throws, mapped.skills,
         mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
         row.id, row.campaign_id,
       ]

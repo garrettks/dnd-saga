@@ -339,7 +339,7 @@ function HistorySheet({ open, onClose, campaignId, characterId }: HistorySheetPr
 
   return (
     <Sheet open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
-      <SheetContent side="bottom" className="max-h-[70vh] overflow-y-auto rounded-t-2xl">
+      <SheetContent side="bottom" className="max-h-[70dvh] overflow-y-auto rounded-t-2xl">
         <SheetHeader className="mb-4">
           <SheetTitle>Currency History</SheetTitle>
           <SheetDescription>Recent currency transactions</SheetDescription>

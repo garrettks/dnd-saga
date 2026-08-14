@@ -98,7 +98,11 @@ export default function PartyCharacterPage() {
           </span>
         )}
       </div>
-      <CharacterSheet campaignId={campaignId} characterId={characterId} />
+      <CharacterSheet
+        campaignId={campaignId}
+        characterId={characterId}
+        isDm={campaign.role === 'dm'}
+      />
     </main>
   );
 }

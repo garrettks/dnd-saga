@@ -89,8 +89,19 @@ async function apiFetch<T>(
   const res = await fetch(`${BASE_URL}${path}`, { ...options, headers });
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new ApiError(res.status, body.error ?? res.statusText);
+    const body = await res.json().catch(() => ({ error: res.statusText })) as {
+      error?: string;
+      details?: Array<{ path?: string; message?: string }>;
+    };
+    let message = body.error ?? res.statusText;
+    if (Array.isArray(body.details) && body.details.length > 0) {
+      const detail = body.details
+        .map((d) => [d.path, d.message].filter(Boolean).join(': '))
+        .filter(Boolean)
+        .join('; ');
+      if (detail) message = `${message} (${detail})`;
+    }
+    throw new ApiError(res.status, message);
   }
 
   if (res.status === 204) return undefined as T;
@@ -102,6 +113,13 @@ export class ApiError extends Error {
     super(message);
     this.name = 'ApiError';
   }
+}
+
+/** Prefer the API's message when a mutation/query fails. */
+export function apiErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.message) return err.message;
+  if (err instanceof Error && err.message) return err.message;
+  return fallback;
 }
 
 // ---- NDJSON streaming helper ------------------------------------------------
@@ -138,6 +156,16 @@ export interface WorldBuildProposal {
   payload: Record<string, unknown>;
 }
 
+/** Player chronicle: a proposed timeline entry awaiting confirmation. */
+export interface PlayerChronicleProposal {
+  id: string;
+  kind: 'log_event';
+  summary: string;
+  category: 'combat' | 'adventuring' | 'interaction';
+  payload: { summary: string; category: string };
+  status: 'pending';
+}
+
 export interface NdjsonEvent {
   type: string;
   text?: string;
@@ -149,7 +177,7 @@ export interface NdjsonEvent {
   /** DM table log: status message during processing (context build, item search, etc.). */
   status?: string;
   /** DM table log: a single proposal streamed inline as it is extracted. */
-  proposal?: DmDraftProposalRow | WorldBuildProposal;
+  proposal?: DmDraftProposalRow | WorldBuildProposal | PlayerChronicleProposal;
   citations?: Array<{ entityType: string; name: string }>;
   id?: string;
   kind?: AdvisorAction['kind'];
@@ -288,6 +316,7 @@ export interface ImportableCharacter {
   class: string;
   level: number;
   itemCount: number;
+  gp: number;
   lastSyncedAt: string | null;
 }
 
@@ -575,6 +604,46 @@ export interface CharacterDetail extends Character {
   avatar_url?:       string | null;
 }
 
+// PATCH /characters/:id payload. Runtime fields (name/hp/ac/subclass) are
+// editable by the owner or assigned companion controller; the remaining
+// full-sheet authoring fields are DM-only and only for companions (enforced
+// server-side).
+export interface CharacterPatch {
+  name?:      string;
+  level?:     number;
+  hpCurrent?: number;
+  hpTemp?:    number;
+  hpMax?:     number;
+  ac?:        number;
+  subclass?:  string | null;
+  class?:     string;
+  race?:      string | null;
+  background?: string | null;
+  speed?:     number;
+  initiativeModifier?: number;
+  proficiencyBonus?:   number;
+  str?: number; dex?: number; con?: number; int?: number; wis?: number; cha?: number;
+  damageResistances?:    string[];
+  damageImmunities?:     string[];
+  damageVulnerabilities?: string[];
+  conditionImmunities?:  string[];
+  savingThrows?: Record<string, { mod: number; proficient: boolean }>;
+  skills?:       Record<string, { mod: number; proficient: boolean; expertise: boolean; ability: string }>;
+  senses?:       Record<string, number>;
+  proficiencies?: Record<string, string[]>;
+  spellSlotsMax?: Record<string, number>;
+  spellcasting?: Array<Record<string, unknown>>;
+  spells?:       Array<Record<string, unknown>>;
+  traits?:       Array<Record<string, unknown>>;
+  features?:     Array<Record<string, unknown>>;
+  hitDice?:      Array<Record<string, unknown>>;
+  passivePerception?:    number | null;
+  passiveInsight?:       number | null;
+  passiveInvestigation?: number | null;
+  inspiration?:  boolean;
+  backstory?:    string | null;
+}
+
 // Mirrors the gameplay metadata captured by the inventory add flow. All fields
 // beyond name/quantity are optional so manual entries remain lightweight; SRD
 // matches and player-tagged items can populate the rest to drive automation
@@ -784,8 +853,7 @@ export const characters = {
     apiFetch<CharacterConditionPersistent[]>(
       `/campaigns/${campaignId}/characters/${characterId}/conditions`
     ),
-  update: (campaignId: string, characterId: string,
-           data: { name?: string; level?: number; hpCurrent?: number; hpTemp?: number; hpMax?: number; ac?: number; subclass?: string | null }) =>
+  update: (campaignId: string, characterId: string, data: CharacterPatch) =>
     apiFetch<CharacterDetail>(`/campaigns/${campaignId}/characters/${characterId}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
@@ -1492,14 +1560,28 @@ export const playerAi = {
     message: string,
     conversationHistory: Array<{ role: 'user' | 'assistant'; content: string }> | undefined,
     onEvent: (event: NdjsonEvent) => void,
-    options?: { signal?: AbortSignal; characterId?: string | null }
+    options?: { signal?: AbortSignal }
   ) =>
     streamNdjson(
       `/campaigns/${campaignId}/player-ai/chat`,
-      { message, conversationHistory, characterId: options?.characterId ?? undefined },
+      { message, conversationHistory },
       onEvent,
       { signal: options?.signal }
     ),
+
+  logTimelineEntry: (
+    campaignId: string,
+    body: { summary: string; category: 'combat' | 'adventuring' | 'interaction' }
+  ) =>
+    apiFetch<{
+      eventId: string;
+      summary: string;
+      category: string;
+      occurredAt: string;
+    }>(`/campaigns/${campaignId}/player-ai/log`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 };
 
 // ---- Alerts -----------------------------------------------------------------
@@ -1667,11 +1749,13 @@ export interface AttackRequest {
   targetId: string;
   d20FaceValue: number;
   d20FaceValue2?: number;
-  damageDice: number[];
+  damageDice?: number[];
+  damageTotal?: number;
   damageBonus?: number;
   damageType?: string;
   attackBonus?: number;
   advantage?: 'none' | 'advantage' | 'disadvantage';
+  skipFeatureBonuses?: boolean;
 }
 
 export interface AttackResult {
@@ -1680,6 +1764,7 @@ export interface AttackResult {
   d20: number;
   attackTotal: number;
   targetAc: number | null;
+  awaitingDamage?: boolean;
   inspirationUsed?: boolean;
   inspirationD20?: number | null;
   rawDamage?: number;
@@ -1801,6 +1886,7 @@ export const encounters = {
       healingDice?: number[];
       useConcentration?: boolean;
       manualDamage?: { total: number; damageType: string; savedTargetIds?: string[] };
+      manualHeal?: { total: number };
     },
   ) =>
     apiFetch<{

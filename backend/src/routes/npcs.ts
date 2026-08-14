@@ -9,43 +9,14 @@ import { publish } from '../events';
 import { reindexNpcFromDatabase, removeNpc } from '../services/campaignEmbeddingWrites';
 import { reindexCharacter } from './characters';
 import { emitTimelineEvent } from '../services/timeline';
+import {
+  arrayFromProfile,
+  numberFromProfile,
+  stringFromProfile,
+  syncNpcStatBlockToLinkedCompanion,
+} from '../services/npcCompanionSync';
 
 const router = Router({ mergeParams: true });
-
-function numberFromProfile(
-  profile: Record<string, unknown> | null,
-  keys: string[],
-  fallback: number | null = null,
-): number | null {
-  if (!profile) return fallback;
-  for (const key of keys) {
-    const raw = profile[key];
-    if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-    if (typeof raw === 'string') {
-      const parsed = Number.parseInt(raw, 10);
-      if (Number.isFinite(parsed)) return parsed;
-    }
-  }
-  return fallback;
-}
-
-function stringFromProfile(profile: Record<string, unknown> | null, keys: string[]): string | null {
-  if (!profile) return null;
-  for (const key of keys) {
-    const raw = profile[key];
-    if (typeof raw === 'string' && raw.trim()) return raw.trim();
-  }
-  return null;
-}
-
-function arrayFromProfile(profile: Record<string, unknown> | null, keys: string[]): unknown[] | null {
-  if (!profile) return null;
-  for (const key of keys) {
-    const raw = profile[key];
-    if (Array.isArray(raw)) return raw;
-  }
-  return null;
-}
 
 const StatBlockRefSchema = z
   .object({
@@ -131,7 +102,13 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     res.json(rows);
   } else {
     res.json(
-      rows.map(({ dmNotesAvailable: _, combatBrief: __, ...r }) => r)
+      rows.map(({ dmNotesAvailable: _, combatBrief: __, ...r }) =>
+        // Only party NPCs expose any stat-block info to players. For everyone
+        // else, hide the fact stats exist and drop the SRD/saved-enemy ref.
+        r.travelsWithParty
+          ? r
+          : { ...r, hasStatBlock: false, statBlockSource: null, statBlockRef: null }
+      )
     );
   }
 });
@@ -206,7 +183,15 @@ router.get('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => {
       throw new AppError(404, 'NPC not found');
     }
     delete npc.dmNotes;
-    delete npc.statBlockProfile;
+    // Combat stats are only visible to players when the NPC travels with the
+    // party. For any other NPC, strip the stat block entirely (including the
+    // SRD/saved-enemy reference, which would otherwise resolve to full stats).
+    if (!npc.travelsWithParty) {
+      delete npc.statBlockProfile;
+      npc.statBlockSource = null;
+      npc.statBlockRef = null;
+      npc.hasStatBlock = false;
+    }
   }
 
   const isDm = role === 'dm';
@@ -329,6 +314,9 @@ router.post('/:npcId/promote-to-party', requireAuth, async (req: AuthRequest, re
         [updated.characterId, npcId, campaignId]
       );
       await client.query('COMMIT');
+      // Refresh companion sheet from the current NPC stat block (link may
+      // already have existed with stale copied stats).
+      await syncNpcStatBlockToLinkedCompanion(campaignId, npcId);
       await Promise.all([
         reindexCharacter(campaignId, updated.characterId),
         reindexNpcFromDatabase(campaignId, npcId),
@@ -439,6 +427,15 @@ router.patch('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => 
   await assertRole(req.user!.userId, campaignId, 'dm');
 
   const body = NpcPatchSchema.parse(req.body);
+
+  // Compare against the current row so re-saving an unchanged status (the
+  // editor always sends status) does not emit a public "is now alive" event.
+  const { rows: [before] } = await query<{ status: string; name: string }>(
+    `SELECT status, name FROM npcs WHERE id = $1 AND campaign_id = $2`,
+    [npcId, campaignId]
+  );
+  if (!before) throw new AppError(404, 'NPC not found');
+
   const sets: string[] = ['updated_at = NOW()'];
   const values: unknown[] = [];
   let i = 1;
@@ -494,13 +491,27 @@ router.patch('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => 
   );
   if (!npc) throw new AppError(404, 'NPC not found');
 
+  const shouldSyncCompanion =
+    body.name !== undefined ||
+    body.notes !== undefined ||
+    body.statBlock !== undefined;
+  const linkedCharacterId = shouldSyncCompanion
+    ? await syncNpcStatBlockToLinkedCompanion(campaignId, npc.npcId)
+    : null;
+
   await reindexNpcFromDatabase(campaignId, npc.npcId);
 
-  await publish(campaignId, 'world.npc_updated', { npcId, ...body });
+  await publish(campaignId, 'world.npc_updated', {
+    npcId,
+    linkedCharacterId,
+    ...body,
+  });
 
-  // Status transitions (alive → dead, etc.) and renames are public; everything
-  // else (notes, faction reorg, stat block tweaks) is DM-only context.
-  const isStatusChange = body.status !== undefined;
+  // Status transitions (alive → dead, etc.) are public; everything else
+  // (notes, faction reorg, stat block tweaks, re-saving the same status) is
+  // DM-only context.
+  const isStatusChange =
+    body.status !== undefined && body.status !== before.status;
   await emitTimelineEvent({
     campaignId,
     category: 'adventuring',
@@ -515,7 +526,12 @@ router.patch('/:npcId', requireAuth, async (req: AuthRequest, res: Response) => 
     refs: [{ entityType: 'npc', entityId: npc.npcId, label: npc.name }],
   });
 
-  res.json({ npcId: npc.npcId, name: npc.name, status: npc.status });
+  res.json({
+    npcId: npc.npcId,
+    name: npc.name,
+    status: npc.status,
+    linkedCharacterId,
+  });
 });
 
 // DELETE /v1/campaigns/:campaignId/npcs/:npcId

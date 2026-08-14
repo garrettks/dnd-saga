@@ -40,6 +40,30 @@ export interface OpportunityAttackOffer {
   isEnemyReaction: boolean;
 }
 
+export interface BattleEndPartyStat {
+  characterName: string;
+  damageTaken: number;
+  damageDealt: number;
+  healingDone: number;
+  kills: number;
+}
+
+export interface BattleEndSummary {
+  encounterId: string;
+  encounterName: string;
+  endedAt: string;
+  rounds: number;
+  autoEnded: boolean;
+  summary: {
+    totalKills: number;
+    totalDamageTaken: number;
+    totalDamageDealt: number;
+    totalHealingDone: number;
+    party: BattleEndPartyStat[];
+    defeatedEnemies: Array<{ name: string }>;
+  };
+}
+
 // ---- Store shape (locked after Phase 1) -------------------------------------
 
 interface DndStore {
@@ -66,6 +90,8 @@ interface DndStore {
   setMode: (mode: CampaignMode | null, encounterId?: string | null) => void;
   advanceTurn: (combatantId: string, round: number) => void;
   setEncounterPhase: (phase: EncounterPhase | null, currentTurnCombatantId?: string | null) => void;
+  battleEndSummary: BattleEndSummary | null;
+  setBattleEndSummary: (summary: BattleEndSummary | null) => void;
 
   // AppSync
   wsStatus: WsStatus;
@@ -132,6 +158,8 @@ export const useDndStore = create<DndStore>()(
           encounterPhase: phase,
           currentTurnCombatantId: currentTurnCombatantId ?? state.currentTurnCombatantId,
         })),
+      battleEndSummary: null,
+      setBattleEndSummary: (summary) => set({ battleEndSummary: summary }),
 
       // AppSync
       wsStatus: 'disconnected',

@@ -109,10 +109,68 @@ router.delete('/:userId', requireAuth, async (req: AuthRequest, res: Response) =
 
 const LinkCharacterSchema = z.object({
   ddbUrl: z.string().min(1).optional(),
-  // Optional source character to import inventory from when the new character
-  // is first linked. The server verifies ownership before copying.
+  // Optional source character to import inventory + currency from when the
+  // new character is first linked. The server verifies ownership before copying.
   importFromCharacterId: z.string().uuid().optional(),
 });
+
+const EMPTY_CURRENCY = { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 };
+
+function parseCurrency(value: unknown): typeof EMPTY_CURRENCY {
+  let raw: unknown = value;
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { return { ...EMPTY_CURRENCY }; }
+  }
+  if (!raw || typeof raw !== 'object') return { ...EMPTY_CURRENCY };
+  const o = raw as Record<string, unknown>;
+  return {
+    cp: Number(o.cp) || 0,
+    sp: Number(o.sp) || 0,
+    ep: Number(o.ep) || 0,
+    gp: Number(o.gp) || 0,
+    pp: Number(o.pp) || 0,
+  };
+}
+
+function currencyTotal(c: typeof EMPTY_CURRENCY): number {
+  return c.cp + c.sp + c.ep + c.gp + c.pp;
+}
+
+// App currency is the source of truth (same as inventory). DDB starting gold
+// is only a fallback for a brand-new character with no prior campaign sheet.
+async function resolveCurrencyForNewCharacter(
+  client: PoolClient,
+  opts: {
+    ownerUserId: string;
+    ddbCharacterId: string;
+    importFromCharacterId?: string;
+    ddbFallback: string;
+  }
+): Promise<string> {
+  if (opts.importFromCharacterId) {
+    const { rows: [src] } = await client.query<{ currency: unknown }>(
+      `SELECT currency FROM characters WHERE id = $1 AND owner_user_id = $2`,
+      [opts.importFromCharacterId, opts.ownerUserId]
+    );
+    if (src) return JSON.stringify(parseCurrency(src.currency));
+  }
+
+  const { rows: [prior] } = await client.query<{ currency: unknown }>(
+    `SELECT currency FROM characters
+      WHERE owner_user_id = $1
+        AND ddb_character_id = $2
+        AND currency IS NOT NULL
+      ORDER BY updated_at DESC
+      LIMIT 1`,
+    [opts.ownerUserId, opts.ddbCharacterId]
+  );
+  if (prior?.currency) {
+    const parsed = parseCurrency(prior.currency);
+    if (currencyTotal(parsed) > 0) return JSON.stringify(parsed);
+  }
+
+  return opts.ddbFallback;
+}
 
 // Copies the source character's inventory into the target character. Returns
 // the number of items copied, or null if no copy occurred (no source items,
@@ -257,11 +315,10 @@ router.post('/:userId/character', requireAuth, async (req: AuthRequest, res: Res
 
     let characterId: string;
 
-    // NOTE: `inventory` is intentionally omitted from both branches. App
-    // inventory is owned exclusively by the player via characterPersonal.ts;
-    // DDB never seeds or overwrites it, even on first link. New characters
-    // start with an empty inventory (column default) — players can import
-    // from a previous campaign via the import flow.
+    // NOTE: `inventory` and `currency` are intentionally omitted from UPDATE.
+    // Both are owned by the app (characterPersonal / worldActions). DDB never
+    // overwrites them on re-link or sync. New characters still seed currency
+    // from DDB as a fallback, then prefer gold from a previous campaign sheet.
     if (existing?.character_id) {
       const { rows: [updated] } = await client.query(
         `UPDATE characters SET
@@ -277,12 +334,12 @@ router.post('/:userId/character', requireAuth, async (req: AuthRequest, res: Res
            condition_immunities=$31::text[], active_conditions=$32::text[], inspiration=$33,
            spellcasting=$34::jsonb, attacks=$35::jsonb,
            spell_slots=$36::jsonb, spell_slots_max=$37::jsonb,
-           spells=$38::jsonb, saving_throws=$39::jsonb, skills=$40::jsonb, currency=$41::jsonb,
-           traits=$42::jsonb, proficiencies=$43::jsonb,
-           multiclass=$44::jsonb, personality=$45::jsonb,
-           raw_ddb_json=$46::jsonb, ddb_character_id=$47,
+           spells=$38::jsonb, saving_throws=$39::jsonb, skills=$40::jsonb,
+           traits=$41::jsonb, proficiencies=$42::jsonb,
+           multiclass=$43::jsonb, personality=$44::jsonb,
+           raw_ddb_json=$45::jsonb, ddb_character_id=$46,
            last_synced_at=NOW(), updated_at=NOW()
-         WHERE id=$48
+         WHERE id=$47
          RETURNING id AS "characterId"`,
         [
           mapped.name, mapped.class, mapped.subclass, mapped.level,
@@ -297,7 +354,7 @@ router.post('/:userId/character', requireAuth, async (req: AuthRequest, res: Res
           mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
           mapped.spellcasting, mapped.attacks,
           mapped.spell_slots, mapped.spell_slots_max,
-          mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+          mapped.spells, mapped.saving_throws, mapped.skills,
           mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
           JSON.stringify(ddbRaw), ddbId,
           existing.character_id,
@@ -305,6 +362,12 @@ router.post('/:userId/character', requireAuth, async (req: AuthRequest, res: Res
       );
       characterId = updated.characterId;
     } else {
+      const currencyJson = await resolveCurrencyForNewCharacter(client, {
+        ownerUserId: targetUserId,
+        ddbCharacterId: ddbId,
+        importFromCharacterId,
+        ddbFallback: mapped.currency,
+      });
       const { rows: [created] } = await client.query(
         `INSERT INTO characters
            (campaign_id, owner_user_id, name, class, subclass, level,
@@ -339,7 +402,7 @@ router.post('/:userId/character', requireAuth, async (req: AuthRequest, res: Res
           mapped.damage_resistances, mapped.damage_immunities, mapped.damage_vulnerabilities,
           mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
           mapped.spellcasting, mapped.attacks, mapped.spell_slots, mapped.spell_slots_max,
-          mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+          mapped.spells, mapped.saving_throws, mapped.skills, currencyJson,
           mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
           JSON.stringify(ddbRaw), ddbId,
         ]
@@ -411,8 +474,8 @@ router.post('/me/character', requireAuth, async (req: AuthRequest, res: Response
 
     let characterId: string;
 
-    // NOTE: see UPDATE/INSERT in /:userId/character above. `inventory` is
-    // intentionally omitted — DDB never seeds or overwrites app inventory.
+    // NOTE: see UPDATE/INSERT in /:userId/character above. `inventory` and
+    // `currency` are omitted from UPDATE — DDB never overwrites app gold/gear.
     if (existing?.character_id) {
       const { rows: [updated] } = await client.query(
         `UPDATE characters SET
@@ -428,12 +491,12 @@ router.post('/me/character', requireAuth, async (req: AuthRequest, res: Response
            condition_immunities=$31::text[], active_conditions=$32::text[], inspiration=$33,
            spellcasting=$34::jsonb, attacks=$35::jsonb,
            spell_slots=$36::jsonb, spell_slots_max=$37::jsonb,
-           spells=$38::jsonb, saving_throws=$39::jsonb, skills=$40::jsonb, currency=$41::jsonb,
-           traits=$42::jsonb, proficiencies=$43::jsonb,
-           multiclass=$44::jsonb, personality=$45::jsonb,
-           raw_ddb_json=$46::jsonb, ddb_character_id=$47,
+           spells=$38::jsonb, saving_throws=$39::jsonb, skills=$40::jsonb,
+           traits=$41::jsonb, proficiencies=$42::jsonb,
+           multiclass=$43::jsonb, personality=$44::jsonb,
+           raw_ddb_json=$45::jsonb, ddb_character_id=$46,
            last_synced_at=NOW(), updated_at=NOW()
-         WHERE id=$48
+         WHERE id=$47
          RETURNING id AS "characterId"`,
         [
           mapped.name, mapped.class, mapped.subclass, mapped.level,
@@ -448,7 +511,7 @@ router.post('/me/character', requireAuth, async (req: AuthRequest, res: Response
           mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
           mapped.spellcasting, mapped.attacks,
           mapped.spell_slots, mapped.spell_slots_max,
-          mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+          mapped.spells, mapped.saving_throws, mapped.skills,
           mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
           JSON.stringify(ddbRaw), ddbId,
           existing.character_id,
@@ -456,6 +519,12 @@ router.post('/me/character', requireAuth, async (req: AuthRequest, res: Response
       );
       characterId = updated.characterId;
     } else {
+      const currencyJson = await resolveCurrencyForNewCharacter(client, {
+        ownerUserId: userId,
+        ddbCharacterId: ddbId,
+        importFromCharacterId,
+        ddbFallback: mapped.currency,
+      });
       const { rows: [created] } = await client.query(
         `INSERT INTO characters
            (campaign_id, owner_user_id, name, class, subclass, level,
@@ -490,7 +559,7 @@ router.post('/me/character', requireAuth, async (req: AuthRequest, res: Response
           mapped.damage_resistances, mapped.damage_immunities, mapped.damage_vulnerabilities,
           mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
           mapped.spellcasting, mapped.attacks, mapped.spell_slots, mapped.spell_slots_max,
-          mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+          mapped.spells, mapped.saving_throws, mapped.skills, currencyJson,
           mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
           JSON.stringify(ddbRaw), ddbId,
         ]

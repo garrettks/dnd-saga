@@ -106,10 +106,9 @@ router.patch('/me/profile', requireAuth, async (req: AuthRequest, res: Response)
 // GET /v1/auth/me/importable-characters
 //
 // Lists the requesting user's own characters across every campaign they
-// own, used by character-link dialogs to offer "import inventory from a
-// previous campaign". Only characters with non-empty inventory are useful
-// for import; we still return the full list so the UI can render zero-item
-// rows as disabled if needed.
+// own, used by character-link dialogs to offer "import inventory and gold
+// from a previous campaign". Characters with empty inventory but non-zero
+// gold are still useful; the UI filters the picker.
 //
 // Optional ?excludeCampaignId=<uuid> filters out the campaign the link
 // dialog is currently targeting (you can't usefully import from yourself).
@@ -125,6 +124,7 @@ router.get('/me/importable-characters', requireAuth, async (req: AuthRequest, re
     class: string;
     level: number;
     itemCount: number;
+    gp: number;
     lastSyncedAt: string | null;
   }>(
     `SELECT c.id              AS "characterId",
@@ -134,6 +134,7 @@ router.get('/me/importable-characters', requireAuth, async (req: AuthRequest, re
             c.class,
             c.level,
             COALESCE(jsonb_array_length(c.inventory), 0) AS "itemCount",
+            COALESCE((c.currency->>'gp')::int, 0)        AS gp,
             c.last_synced_at  AS "lastSyncedAt"
        FROM characters c
        JOIN campaigns ca ON ca.id = c.campaign_id

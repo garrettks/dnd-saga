@@ -16,6 +16,7 @@ import { CombatTurnBanner } from '@/components/combat/CombatTurnBanner';
 import { FloatingAssistantBubble } from '@/components/assistant/FloatingAssistantBubble';
 import { DicePromptSheet } from '@/components/combat/DicePromptSheet';
 import { OpportunityOfferModal } from '@/components/combat/OpportunityOfferModal';
+import { BattleSummaryDialog } from '@/components/combat/BattleSummaryDialog';
 import { flushPendingNotes } from '@/lib/offlineQueue';
 import type { CampaignDetail } from '@/lib/api';
 
@@ -180,6 +181,7 @@ export default function CampaignLayout({ children }: { children: React.ReactNode
       />
       <DicePromptSheet campaignId={campaign.campaignId} />
       <OpportunityOfferModal />
+      <BattleSummaryDialog />
     </div>
   );
 }

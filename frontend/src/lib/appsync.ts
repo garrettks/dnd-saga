@@ -64,11 +64,57 @@ function dispatch(ev: AppSyncEvent) {
           ev.payload.currentRound as number,
         );
       }
+      if (ev.payload.phase === 'ended') {
+        store.setMode('adventuring', null);
+      }
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(
           campaignId,
           ev.payload.encounterId as string,
         ),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.campaigns.detail(campaignId),
+      });
+      break;
+    }
+
+    case 'encounter.ended': {
+      store.setMode('adventuring', null);
+      store.setEncounterPhase('ended', null);
+      const rawSummary = ev.payload.summary as Record<string, unknown> | undefined;
+      store.setBattleEndSummary({
+        encounterId: ev.payload.encounterId as string,
+        encounterName: (ev.payload.encounterName as string) ?? 'Encounter',
+        endedAt: (ev.payload.endedAt as string) ?? new Date().toISOString(),
+        rounds: (ev.payload.rounds as number) ?? 0,
+        autoEnded: Boolean(ev.payload.autoEnded),
+        summary: {
+          totalKills: Number((rawSummary?.totalKills as number) ?? 0),
+          totalDamageTaken: Number((rawSummary?.totalDamageTaken as number) ?? 0),
+          totalDamageDealt: Number((rawSummary?.totalDamageDealt as number) ?? 0),
+          totalHealingDone: Number((rawSummary?.totalHealingDone as number) ?? 0),
+          party: ((rawSummary?.party as Array<Record<string, unknown>>) ?? []).map((p) => ({
+            characterName: String(p.characterName ?? ''),
+            damageTaken: Number(p.damageTaken ?? 0),
+            damageDealt: Number(p.damageDealt ?? 0),
+            healingDone: Number(p.healingDone ?? 0),
+            kills: Number(p.kills ?? 0),
+          })),
+          defeatedEnemies: ((rawSummary?.defeatedEnemies as Array<{ name: string }>) ?? []),
+        },
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.campaigns.detail(campaignId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.all(campaignId),
       });
       break;
     }
@@ -394,6 +440,16 @@ function dispatch(ev: AppSyncEvent) {
       queryClient.invalidateQueries({
         queryKey: queryKeys.npcs.all(campaignId),
       });
+      // NPC edits sync onto linked party companions server-side; refresh sheets.
+      const linkedCharacterId = ev.payload.linkedCharacterId as string | null | undefined;
+      if (linkedCharacterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.list(campaignId),
+        });
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.characters.detail(campaignId, linkedCharacterId),
+        });
+      }
       break;
     }
     case 'world.location_updated': {

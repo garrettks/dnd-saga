@@ -92,7 +92,7 @@ export function CombatLogDrawer({ campaignId, encounterId, encounter, isDm = fal
         </button>
 
         {open && (
-          <div className="max-h-[45vh] overflow-y-auto px-4 pb-4 space-y-4 border-t border-zinc-800/80">
+          <div className="max-h-[45dvh] overflow-y-auto px-4 pb-4 space-y-4 border-t border-zinc-800/80">
             {isLoading && (
               <p className="text-xs text-muted-foreground py-3">Loading events…</p>
             )}

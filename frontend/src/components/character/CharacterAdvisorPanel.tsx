@@ -472,7 +472,7 @@ export function CharacterAdvisorPanel({
           const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
           shouldStickToBottomRef.current = distanceFromBottom <= 64;
         }}
-        className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 space-y-3"
+        className="flex-1 overflow-y-auto overscroll-contain touch-scroll px-4 py-4 space-y-3"
       >
         {visibleHistory.length === 0 && !isStreaming && (
           <p className="text-sm text-muted-foreground text-center py-8">

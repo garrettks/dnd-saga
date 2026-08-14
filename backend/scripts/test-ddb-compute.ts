@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { strict as assert } from 'node:assert';
 import { computeDdbSnapshot } from '../src/services/ddbCompute';
+import { extractDdbData, mapDdbToCharacter } from '../src/services/ddb';
 
 function runVorynFixture(): void {
   const raw = JSON.parse(readFileSync(resolve(__dirname, '../voryn.json'), 'utf8')) as { data: Record<string, unknown> };
@@ -80,7 +81,24 @@ function runMonkFixture(): void {
   assert.equal(snapshot.ac, 16);
 }
 
+function runHpFixtures(): void {
+  const cases: Array<{ file: string; hpMax: number; hpCurrent: number }> = [
+    { file: 'malrog.json', hpMax: 24, hpCurrent: 24 },
+    { file: 'slore.json', hpMax: 21, hpCurrent: 21 },
+    { file: 'shivsy.json', hpMax: 32, hpCurrent: 32 },
+    { file: 'voryn.json', hpMax: 20, hpCurrent: 20 },
+  ];
+
+  for (const { file, hpMax, hpCurrent } of cases) {
+    const raw = JSON.parse(readFileSync(resolve(__dirname, `../${file}`), 'utf8')) as unknown;
+    const mapped = mapDdbToCharacter(extractDdbData(raw));
+    assert.equal(mapped.hpMax, hpMax, `${file} hpMax`);
+    assert.equal(mapped.hpCurrent, hpCurrent, `${file} hpCurrent`);
+  }
+}
+
 runVorynFixture();
 runFighterFixture();
 runMonkFixture();
+runHpFixtures();
 console.log('ddbCompute tests passed.');

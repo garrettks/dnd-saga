@@ -1,25 +1,43 @@
 'use client';
 
+import { useEffect, useRef, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import { Check, Dice1 } from 'lucide-react';
+import { encounters } from '@/lib/api';
+import { Input } from '@/components/ui/input';
 import type { EncounterCombatant } from '@/components/combat/CombatView';
+
+interface InitiativeEditContext {
+  campaignId: string;
+  encounterId: string;
+  onSaved: () => void;
+}
 
 interface InitiativeStatusPanelProps {
   combatants: EncounterCombatant[];
-  // Highlight the viewer's own combatant with a "you" pill.
+  // Highlight the viewer's own combatant(s) with a "you" pill.
   myCombatantId?: string | null;
+  myCombatantIds?: string[];
   className?: string;
+  /** When set (DM rolling UI), each row exposes an editable initiative total. */
+  editContext?: InitiativeEditContext;
 }
 
 // Shown to everyone (DM + players) while an encounter is in
 // phase='rolling_initiative'. Per-row state mirrors the server: rolled
 // combatants show their final total and the raw d20 → modifier breakdown;
-// others show "Waiting…". No interactions — the actual entry happens in the
-// DicePromptSheet for players and the EnemyInitiativeDialog for the DM.
+// others show "Waiting…". With editContext, the DM can override any total.
 export function InitiativeStatusPanel({
   combatants,
   myCombatantId,
+  myCombatantIds,
   className,
+  editContext,
 }: InitiativeStatusPanelProps) {
+  const mine = new Set<string>([
+    ...(myCombatantIds ?? []),
+    ...(myCombatantId ? [myCombatantId] : []),
+  ]);
   const sorted = [...combatants].sort((a, b) => {
     const aInit = a.initiative ?? -Infinity;
     const bInit = b.initiative ?? -Infinity;
@@ -44,9 +62,15 @@ export function InitiativeStatusPanel({
         </span>
       </header>
 
+      {editContext && (
+        <p className="text-[11px] text-muted-foreground">
+          Edit any total to override a roll (including player submissions). Press Enter or leave the field to save.
+        </p>
+      )}
+
       <ul className="space-y-2">
         {sorted.map((c) => {
-          const isMe = myCombatantId && c.combatantId === myCombatantId;
+          const isMe = mine.has(c.combatantId);
           const mod = c.initiativeModifier ?? 0;
           const modLabel = mod === 0 ? '+0' : mod > 0 ? `+${mod}` : `${mod}`;
           const hasRolled = c.initiative !== null;
@@ -82,6 +106,11 @@ export function InitiativeStatusPanel({
                     You
                   </span>
                 )}
+                {c.type === 'player_character' && c.characterKind === 'companion' && (
+                  <span className="rounded-full bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-violet-300">
+                    Companion
+                  </span>
+                )}
                 {c.type === 'enemy' && (
                   <span className="rounded-full bg-red-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-red-300">
                     Enemy
@@ -95,18 +124,12 @@ export function InitiativeStatusPanel({
               </div>
 
               <div className="flex items-center gap-2 text-xs">
-                {hasRolled ? (
-                  <>
-                    {d20 !== null && (
-                      <span className="font-mono tabular-nums text-muted-foreground">
-                        d20 {d20} {modLabel}
-                      </span>
-                    )}
-                    <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-200">
-                      {c.initiative}
-                    </span>
-                  </>
-                ) : (
+                {hasRolled && d20 !== null && !editContext && (
+                  <span className="font-mono tabular-nums text-muted-foreground">
+                    d20 {d20} {modLabel}
+                  </span>
+                )}
+                {!hasRolled && !editContext && (
                   <>
                     <span className="font-mono tabular-nums text-muted-foreground">
                       {modLabel}
@@ -114,11 +137,85 @@ export function InitiativeStatusPanel({
                     <span className="text-muted-foreground">Waiting…</span>
                   </>
                 )}
+                {editContext ? (
+                  <>
+                    <span className="font-mono tabular-nums text-muted-foreground">
+                      {modLabel}
+                    </span>
+                    <InitiativeTotalInput
+                      combatant={c}
+                      campaignId={editContext.campaignId}
+                      encounterId={editContext.encounterId}
+                      onSaved={editContext.onSaved}
+                    />
+                  </>
+                ) : hasRolled ? (
+                  <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-200">
+                    {c.initiative}
+                  </span>
+                ) : null}
               </div>
             </li>
           );
         })}
       </ul>
     </section>
+  );
+}
+
+function InitiativeTotalInput({
+  combatant,
+  campaignId,
+  encounterId,
+  onSaved,
+}: {
+  combatant: EncounterCombatant;
+  campaignId: string;
+  encounterId: string;
+  onSaved: () => void;
+}) {
+  const [value, setValue] = useState(
+    combatant.initiative != null ? String(combatant.initiative) : ''
+  );
+  const lastSynced = useRef(combatant.initiative ?? null);
+
+  useEffect(() => {
+    if (combatant.initiative !== lastSynced.current) {
+      lastSynced.current = combatant.initiative ?? null;
+      setValue(combatant.initiative != null ? String(combatant.initiative) : '');
+    }
+  }, [combatant.initiative]);
+
+  const mutation = useMutation({
+    mutationFn: (initiative: number) =>
+      encounters.setInitiative(campaignId, encounterId, combatant.combatantId, { initiative }),
+    onSuccess: onSaved,
+  });
+
+  function commit() {
+    const parsed = parseInt(value, 10);
+    if (Number.isNaN(parsed)) return;
+    if (parsed === combatant.initiative) return;
+    mutation.mutate(parsed);
+  }
+
+  return (
+    <Input
+      type="number"
+      inputMode="numeric"
+      value={value}
+      onChange={(e) => setValue(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          (e.target as HTMLInputElement).blur();
+        }
+      }}
+      disabled={mutation.isPending}
+      aria-label={`Initiative total for ${combatant.name}`}
+      className="h-7 w-16 text-center font-mono text-xs font-semibold tabular-nums"
+      placeholder="—"
+    />
   );
 }

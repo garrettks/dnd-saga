@@ -73,7 +73,7 @@ export function ItemDetailDrawer({
 
   return (
     <Sheet open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
-      <SheetContent side="bottom" className="max-h-[80vh] overflow-y-auto rounded-t-2xl">
+      <SheetContent side="bottom" className="max-h-[80dvh] overflow-y-auto rounded-t-2xl">
         <SheetHeader className="mb-4">
           <div className="flex items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-muted">

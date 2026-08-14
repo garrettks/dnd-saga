@@ -105,7 +105,7 @@ export function StartEncounterDialog({
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) handleClose(); }}>
-      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+      <DialogContent className="max-w-lg max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             {step === 'enemies' && (
@@ -121,7 +121,7 @@ export function StartEncounterDialog({
           <DialogDescription>
             {step === 'setup'
               ? 'Name this combat. Party members are added automatically; next, add enemies.'
-              : 'Add enemies from the SRD or create custom combatants.'}
+              : 'Add enemies from the SRD, your saved roster, NPCs, or create custom combatants.'}
           </DialogDescription>
         </DialogHeader>
 

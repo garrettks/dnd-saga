@@ -16,6 +16,12 @@ export function enemyDataToNpcStatProfile(d: EnemyData): Record<string, unknown>
     damage_immunities: d.damageImmunities,
     damage_vulnerabilities: d.damageVulnerabilities,
     legendary_resistance: d.legendaryResistance ?? 0,
+    str: d.str ?? 10,
+    dex: d.dex ?? 10,
+    con: d.con ?? 10,
+    int: d.int ?? 10,
+    wis: d.wis ?? 10,
+    cha: d.cha ?? 10,
     perception_dc: d.perceptionDc,
     profile: d.profile ?? {},
   };
@@ -47,6 +53,12 @@ export function npcStatProfileToEnemyData(name: string, raw: Record<string, unkn
     damageImmunities: arr('damage_immunities', 'damageImmunities'),
     damageVulnerabilities: arr('damage_vulnerabilities', 'damageVulnerabilities'),
     legendaryResistance: num('legendary_resistance', 'legendaryResistance', 0),
+    str: num('str', 'strength', 10),
+    dex: num('dex', 'dexterity', 10),
+    con: num('con', 'constitution', 10),
+    int: num('int', 'intelligence', 10),
+    wis: num('wis', 'wisdom', 10),
+    cha: num('cha', 'charisma', 10),
     profile:
       typeof p.profile === 'object' && p.profile !== null
         ? (p.profile as Record<string, unknown>)

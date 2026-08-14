@@ -6,10 +6,11 @@ import { EnemyRosterSearch, type EnemyData } from './EnemyRosterSearch';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
-import { npcs } from '@/lib/api';
+import { enemies as savedEnemiesApi, npcs } from '@/lib/api';
+import type { SavedEnemy } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { npcStatProfileToEnemyData } from '@/lib/npcStatBlock';
-import { Plus, X, ChevronDown, ChevronUp, Users } from 'lucide-react';
+import { Plus, X, ChevronDown, ChevronUp, Users, Sword } from 'lucide-react';
 
 const DAMAGE_TYPES = [
   'Acid', 'Bludgeoning', 'Cold', 'Fire', 'Force', 'Lightning',
@@ -38,8 +39,33 @@ export function blankEnemy(): EnemyData {
     damageImmunities: [],
     damageVulnerabilities: [],
     legendaryResistance: 0,
+    str: 10,
+    dex: 10,
+    con: 10,
+    int: 10,
+    wis: 10,
+    cha: 10,
     profile: {},
     perceptionDc: null,
+  };
+}
+
+// Convert a persisted roster entry into the in-encounter enemy shape.
+export function savedEnemyToData(e: SavedEnemy): EnemyData {
+  return {
+    name: e.name,
+    hpMax: e.hpMax,
+    ac: e.ac,
+    initiativeModifier: e.initiativeModifier,
+    speed: e.speed ?? '',
+    creatureType: e.creatureType ?? '',
+    cr: e.cr ?? '',
+    damageResistances: e.damageResistances ?? [],
+    damageImmunities: e.damageImmunities ?? [],
+    damageVulnerabilities: e.damageVulnerabilities ?? [],
+    legendaryResistance: e.legendaryResistance ?? 0,
+    profile: e.profile ?? {},
+    perceptionDc: e.perceptionDc ?? null,
   };
 }
 
@@ -146,6 +172,36 @@ export function EnemyForm({ initial, onConfirm, onCancel }: EnemyFormProps) {
 
       {showAdvanced && (
         <div className="space-y-3 pt-1">
+          <div>
+            <p className="text-xs font-medium text-muted-foreground mb-1.5">Ability Scores</p>
+            <div className="grid grid-cols-6 gap-1.5">
+              {(
+                [
+                  ['str', 'STR'],
+                  ['dex', 'DEX'],
+                  ['con', 'CON'],
+                  ['int', 'INT'],
+                  ['wis', 'WIS'],
+                  ['cha', 'CHA'],
+                ] as const
+              ).map(([key, label]) => (
+                <div key={key}>
+                  <label className="text-[10px] text-muted-foreground block text-center">{label}</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={form[key] ?? 10}
+                    onChange={(e) => {
+                      const val = parseInt(e.target.value, 10);
+                      setField(key, isNaN(val) ? 10 : val);
+                    }}
+                    className="h-8 text-sm mt-1 text-center px-1"
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="text-xs text-muted-foreground">Speed</label>
@@ -242,6 +298,11 @@ export function EnemySetupStep({ campaignId, enemies, onChange }: EnemySetupStep
   });
   const npcsWithStats = npcRoster.filter((n) => n.hasStatBlock);
 
+  const { data: savedEnemies = [] } = useQuery({
+    queryKey: queryKeys.enemies.list(campaignId),
+    queryFn: () => savedEnemiesApi.list(campaignId),
+  });
+
   function addEnemy(enemy: EnemyData) {
     onChange([...enemies, enemy]);
   }
@@ -272,6 +333,37 @@ export function EnemySetupStep({ campaignId, enemies, onChange }: EnemySetupStep
           addEnemy(enemy);
         }}
       />
+
+      {savedEnemies.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide flex items-center gap-1.5">
+            <Sword size={12} className="opacity-70" />
+            Saved enemies
+          </p>
+          {savedEnemies.map((enemy) => (
+            <div
+              key={enemy.enemyId}
+              className="flex items-center gap-2 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2"
+            >
+              <div className="flex-1 min-w-0">
+                <p className="text-sm font-medium text-foreground truncate">{enemy.name}</p>
+                <div className="flex flex-wrap gap-2 text-xs text-muted-foreground mt-0.5">
+                  <span>HP {enemy.hpMax}</span>
+                  <span>AC {enemy.ac}</span>
+                  {enemy.cr && <span>CR {enemy.cr}</span>}
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => addEnemy(savedEnemyToData(enemy))}
+              >
+                Add
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {npcsWithStats.length > 0 && (
         <div className="space-y-2">

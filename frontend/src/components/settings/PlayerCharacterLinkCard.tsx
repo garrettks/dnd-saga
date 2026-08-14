@@ -26,7 +26,7 @@ export function PlayerCharacterLinkCard({ campaignId }: PlayerCharacterLinkCardP
     staleTime: 60_000,
   });
   const importable = importableQuery.data ?? [];
-  const importableWithItems = importable.filter((c) => c.itemCount > 0);
+  const importableWithProgress = importable.filter((c) => c.itemCount > 0 || (c.gp ?? 0) > 0);
 
   const mutation = useMutation({
     mutationFn: async () => {
@@ -74,10 +74,10 @@ export function PlayerCharacterLinkCard({ campaignId }: PlayerCharacterLinkCardP
         disabled={mutation.isPending}
       />
 
-      {importableWithItems.length > 0 && (
+      {importableWithProgress.length > 0 && (
         <div className="mt-3">
           <label className="text-xs font-medium text-muted-foreground" htmlFor="import-source">
-            Import inventory from a previous campaign (optional)
+            Import inventory and gold from a previous campaign (optional)
           </label>
           <select
             id="import-source"
@@ -86,16 +86,18 @@ export function PlayerCharacterLinkCard({ campaignId }: PlayerCharacterLinkCardP
             disabled={mutation.isPending}
             className="mt-1 w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
           >
-            <option value={NO_IMPORT}>Start with empty inventory</option>
-            {importableWithItems.map((c) => (
+            <option value={NO_IMPORT}>Start with D&D Beyond gold, empty inventory</option>
+            {importableWithProgress.map((c) => (
               <option key={c.characterId} value={c.characterId}>
                 {c.name} (Lvl {c.level} {c.class}) — {c.campaignName} · {c.itemCount} item
-                {c.itemCount === 1 ? '' : 's'}
+                {c.itemCount === 1 ? '' : 's'} · {c.gp ?? 0} gp
               </option>
             ))}
           </select>
           <p className="mt-1 text-[11px] text-muted-foreground">
-            Items are copied, not moved — your previous character keeps its inventory.
+            Items and gold are copied, not moved — your previous character keeps both.
+            Even without this picker, gold from your most recent sheet with the same
+            D&D Beyond character is carried over automatically.
           </p>
         </div>
       )}

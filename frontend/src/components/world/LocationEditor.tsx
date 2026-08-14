@@ -105,7 +105,7 @@ export function LocationEditor({ campaignId, open, initial, onOpenChange, onSave
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto">
+      <DialogContent className="max-w-xl max-h-[85dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{initial?.locationId ? 'Edit Location' : 'New Location'}</DialogTitle>
           <DialogDescription>

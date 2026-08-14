@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { npcs, locations, factions } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Badge } from '@/components/ui/badge';
@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { EntityDrawer } from '@/components/timeline/EntityDrawer';
 import { NpcEditor } from '@/components/world/NpcEditor';
+import { PromoteNpcDialog } from '@/components/world/PromoteNpcDialog';
 import { Pencil, Plus, Swords, UserPlus } from 'lucide-react';
 
 interface Props {
@@ -24,10 +25,11 @@ function statusVariant(status: string): 'secondary' | 'outline' | 'destructive' 
 }
 
 export function NpcRoster({ campaignId, isDM }: Props) {
-  const queryClient = useQueryClient();
   const [drawerNpcId, setDrawerNpcId] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingNpcId, setEditingNpcId] = useState<string | null>(null);
+  const [promoteNpcId, setPromoteNpcId] = useState<string | null>(null);
+  const [promoteNpcName, setPromoteNpcName] = useState<string | null>(null);
 
   const { data: editingNpc } = useQuery({
     queryKey: queryKeys.npcs.detail(campaignId, editingNpcId!),
@@ -49,14 +51,6 @@ export function NpcRoster({ campaignId, isDM }: Props) {
     queryKey: queryKeys.factions.list(campaignId),
     queryFn: () => factions.list(campaignId),
   });
-  const promoteMutation = useMutation({
-    mutationFn: (npcId: string) => npcs.promoteToParty(campaignId, npcId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.npcs.list(campaignId) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.characters.list(campaignId) });
-    },
-  });
-
   if (isLoading) {
     return (
       <div className="space-y-3">
@@ -91,6 +85,7 @@ export function NpcRoster({ campaignId, isDM }: Props) {
             null,
           showInWorldRoster: editingNpc.showInWorldRoster ?? false,
           travelsWithParty: editingNpc.travelsWithParty ?? false,
+          linkedCharacterId: editingNpc.linkedCharacterId ?? null,
         }
       : undefined;
 
@@ -190,8 +185,10 @@ export function NpcRoster({ campaignId, isDM }: Props) {
                   variant="ghost"
                   size="sm"
                   className="shrink-0 h-8 px-2"
-                  onClick={() => promoteMutation.mutate(npc.npcId)}
-                  disabled={promoteMutation.isPending}
+                  onClick={() => {
+                    setPromoteNpcId(npc.npcId);
+                    setPromoteNpcName(npc.name);
+                  }}
                   aria-label={`Promote ${npc.name} to party companion`}
                 >
                   <UserPlus className="h-4 w-4" />
@@ -216,6 +213,19 @@ export function NpcRoster({ campaignId, isDM }: Props) {
           );
         })}
       </div>
+
+      <PromoteNpcDialog
+        campaignId={campaignId}
+        npcId={promoteNpcId}
+        npcName={promoteNpcName}
+        open={!!promoteNpcId}
+        onOpenChange={(next) => {
+          if (!next) {
+            setPromoteNpcId(null);
+            setPromoteNpcName(null);
+          }
+        }}
+      />
 
       {drawerNpcId && (
         <EntityDrawer

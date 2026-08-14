@@ -43,6 +43,7 @@ import {
   type ItemConfig,
 } from './dndItemCatalogSearch';
 import { resolveFeature } from './featureResolvers';
+import { syncNpcStatBlockToLinkedCompanion } from './npcCompanionSync';
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -834,6 +835,12 @@ async function applyUpdateNpc(
   p: z.infer<typeof UpdateNpcSchema>,
   ctx: WorldActionContext
 ): Promise<ApplyActionResult> {
+  const { rows: [before] } = await query<{ status: string }>(
+    `SELECT status FROM npcs WHERE id = $1 AND campaign_id = $2`,
+    [p.npcId, ctx.campaignId]
+  );
+  if (!before) throw new AppError(404, 'NPC not found');
+
   const sets: string[] = ['updated_at = NOW()'];
   const values: unknown[] = [];
   let i = 1;
@@ -913,12 +920,25 @@ async function applyUpdateNpc(
   );
   if (!npc) throw new AppError(404, 'NPC not found');
 
+  const shouldSyncCompanion =
+    p.name !== undefined ||
+    p.notes !== undefined ||
+    p.statBlock !== undefined;
+  const linkedCharacterId = shouldSyncCompanion
+    ? await syncNpcStatBlockToLinkedCompanion(ctx.campaignId, npc.npcId)
+    : null;
+
   await reindexNpcFromDatabase(ctx.campaignId, npc.npcId);
 
   const { npcId: _nid, ...patchBody } = p;
-  await publish(ctx.campaignId, 'world.npc_updated', { npcId: npc.npcId, ...patchBody });
+  await publish(ctx.campaignId, 'world.npc_updated', {
+    npcId: npc.npcId,
+    linkedCharacterId,
+    ...patchBody,
+  });
 
-  const isStatusChange = p.status !== undefined;
+  const isStatusChange =
+    p.status !== undefined && p.status !== before.status;
   const event = await emitTimelineEvent({
     campaignId: ctx.campaignId,
     sessionId: ctx.sessionId,

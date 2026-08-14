@@ -28,11 +28,17 @@ export interface EnemyData {
   damageImmunities: string[];
   damageVulnerabilities: string[];
   legendaryResistance?: number;
+  str?: number;
+  dex?: number;
+  con?: number;
+  int?: number;
+  wis?: number;
+  cha?: number;
   profile?: Record<string, unknown>;
   perceptionDc?: number | null;
 }
 
-interface SrdResult {
+export interface SrdResult {
   name?: string;
   slug?: string;
   cr?: string;
@@ -74,6 +80,43 @@ function extractResults(payload: RulesSearchResponse | undefined): SrdResult[] {
   return [];
 }
 
+// Map a raw SRD monster search result into the editable enemy shape. Preserves
+// the rich `profile` (actions, traits, senses, …) so combat and NPC stat blocks
+// keep full fidelity while remaining editable by the DM.
+export function srdResultToEnemyData(result: SrdResult): EnemyData {
+  return {
+    name: result.name ?? 'Unknown',
+    hpMax: typeof result.hit_points === 'number' ? result.hit_points : 10,
+    ac: parseAc(result.armor_class),
+    initiativeModifier: 0,
+    speed: typeof result.speed === 'string' ? result.speed : undefined,
+    creatureType: result.type ?? undefined,
+    cr: result.cr ?? undefined,
+    damageResistances: Array.isArray(result.damage_resistances)
+      ? result.damage_resistances.filter((v): v is string => typeof v === 'string')
+      : [],
+    damageImmunities: Array.isArray(result.damage_immunities)
+      ? result.damage_immunities.filter((v): v is string => typeof v === 'string')
+      : [],
+    damageVulnerabilities: Array.isArray(result.damage_vulnerabilities)
+      ? result.damage_vulnerabilities.filter((v): v is string => typeof v === 'string')
+      : [],
+    str: srdAbility(result, 'strength'),
+    dex: srdAbility(result, 'dexterity'),
+    con: srdAbility(result, 'constitution'),
+    int: srdAbility(result, 'intelligence'),
+    wis: srdAbility(result, 'wisdom'),
+    cha: srdAbility(result, 'charisma'),
+    profile: result.profile && typeof result.profile === 'object' ? result.profile : {},
+    perceptionDc: typeof result.perception_dc === 'number' ? result.perception_dc : null,
+  };
+}
+
+function srdAbility(result: SrdResult, key: string): number {
+  const v = result[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : 10;
+}
+
 interface EnemyRosterSearchProps {
   onAdd: (enemy: EnemyData) => void;
 }
@@ -100,27 +143,7 @@ export function EnemyRosterSearch({ onAdd }: EnemyRosterSearchProps) {
   const results = extractResults(data);
 
   function handleAdd(result: SrdResult) {
-    const enemy: EnemyData = {
-      name: result.name ?? 'Unknown',
-      hpMax: typeof result.hit_points === 'number' ? result.hit_points : 10,
-      ac: parseAc(result.armor_class),
-      initiativeModifier: 0,
-      speed: typeof result.speed === 'string' ? result.speed : undefined,
-      creatureType: result.type ?? undefined,
-      cr: result.cr ?? undefined,
-      damageResistances: Array.isArray(result.damage_resistances)
-        ? result.damage_resistances.filter((v): v is string => typeof v === 'string')
-        : [],
-      damageImmunities: Array.isArray(result.damage_immunities)
-        ? result.damage_immunities.filter((v): v is string => typeof v === 'string')
-        : [],
-      damageVulnerabilities: Array.isArray(result.damage_vulnerabilities)
-        ? result.damage_vulnerabilities.filter((v): v is string => typeof v === 'string')
-        : [],
-      profile: result.profile && typeof result.profile === 'object' ? result.profile : {},
-      perceptionDc: typeof result.perception_dc === 'number' ? result.perception_dc : null,
-    };
-    onAdd(enemy);
+    onAdd(srdResultToEnemyData(result));
   }
 
   return (

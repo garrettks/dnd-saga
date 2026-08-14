@@ -1,77 +1,156 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { BookOpen, Loader2 } from 'lucide-react';
-import { campaigns, playerAi, type NdjsonEvent } from '@/lib/api';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { BookOpen, Check, Loader2, Sparkles, X } from 'lucide-react';
+import { playerAi, type NdjsonEvent, type PlayerChronicleProposal } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { Button } from '@/components/ui/button';
 import { MarkdownMessage } from '@/components/ui/MarkdownMessage';
 import { cn } from '@/lib/utils';
 
+type ProposalStatus =
+  | { kind: 'pending' }
+  | { kind: 'applying' }
+  | { kind: 'applied'; eventId: string }
+  | { kind: 'error'; message: string }
+  | { kind: 'dismissed' };
+
+interface TrackedProposal extends Omit<PlayerChronicleProposal, 'status'> {
+  status: ProposalStatus;
+}
+
 interface ChatTurn {
   role: 'user' | 'assistant';
   content: string;
+  proposals?: TrackedProposal[];
 }
-
-interface TimelineEntry {
-  role: 'timeline';
-  summary: string;
-  category: string;
-  occurredAt: string;
-}
-
-type Turn = ChatTurn | TimelineEntry;
 
 interface Props {
   campaignId: string;
-  defaultCharacterId?: string | null;
   className?: string;
 }
 
-export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }: Props) {
-  const { data: campaign } = useQuery({
-    queryKey: queryKeys.campaigns.detail(campaignId),
-    queryFn: () => campaigns.get(campaignId),
-  });
+function ChronicleProposalCard({
+  proposal,
+  onLog,
+  onDismiss,
+}: {
+  proposal: TrackedProposal;
+  onLog: () => void;
+  onDismiss: () => void;
+}) {
+  const { status } = proposal;
 
-  const characterOptions = (campaign?.members ?? [])
-    .filter((m) => m.characterId && m.characterName)
-    .map((m) => ({ characterId: m.characterId!, characterName: m.characterName! }));
+  const tone =
+    status.kind === 'applied'
+      ? 'border-emerald-500/30 bg-emerald-500/10'
+      : status.kind === 'error'
+        ? 'border-amber-500/30 bg-amber-500/10'
+        : status.kind === 'dismissed'
+          ? 'border-border bg-muted/20 opacity-60'
+          : 'border-emerald-500/40 bg-emerald-500/5';
 
-  const [selectedCharacterId, setSelectedCharacterId] = useState<string>(
-    defaultCharacterId ?? ''
+  return (
+    <div className={cn('rounded-lg border px-3 py-2', tone)}>
+      <div className="flex items-start gap-2">
+        <BookOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400 mt-0.5" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-400 mb-0.5">
+            Chronicle entry
+          </p>
+          <p className="text-xs text-foreground/90 leading-snug">{proposal.summary}</p>
+          <span className="inline-flex mt-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium bg-blue-500/15 text-blue-400">
+            {proposal.category}
+          </span>
+        </div>
+      </div>
+
+      {status.kind === 'pending' && (
+        <div className="flex items-center gap-1.5 mt-2">
+          <Button size="sm" className="h-7 gap-1 px-2 text-xs" onClick={onLog}>
+            <Check className="h-3 w-3" />
+            Log to timeline
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+            onClick={onDismiss}
+          >
+            <X className="h-3 w-3" />
+            Dismiss
+          </Button>
+        </div>
+      )}
+      {status.kind === 'applying' && (
+        <div className="flex items-center gap-1.5 mt-2 text-xs text-muted-foreground">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          Logging…
+        </div>
+      )}
+      {status.kind === 'applied' && (
+        <p className="text-xs text-emerald-400 mt-1.5">✓ Logged to shared timeline</p>
+      )}
+      {status.kind === 'error' && (
+        <p className="text-xs text-amber-400 mt-1.5">Couldn&apos;t log: {status.message}</p>
+      )}
+      {status.kind === 'dismissed' && (
+        <p className="text-xs text-muted-foreground mt-1.5 italic">Dismissed</p>
+      )}
+    </div>
   );
+}
 
-  // Once campaign loads, set a default if nothing is selected yet.
-  useEffect(() => {
-    if (selectedCharacterId) return;
-    const first = defaultCharacterId ?? characterOptions[0]?.characterId ?? '';
-    if (first) setSelectedCharacterId(first);
-  }, [characterOptions, defaultCharacterId, selectedCharacterId]);
-
-  const [history, setHistory] = useState<Turn[]>([]);
+export function PlayerAiChatPanel({ campaignId, className }: Props) {
+  const qc = useQueryClient();
+  const [history, setHistory] = useState<ChatTurn[]>([]);
   const [stream, setStream] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [streamingProposals, setStreamingProposals] = useState<TrackedProposal[]>([]);
   const [input, setInput] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  // Reset history when character changes so context is always consistent.
-  const prevCharRef = useRef(selectedCharacterId);
-  useEffect(() => {
-    if (prevCharRef.current !== selectedCharacterId) {
-      prevCharRef.current = selectedCharacterId;
-      setHistory([]);
-      setStream('');
-      setStatusMsg('');
-    }
-  }, [selectedCharacterId]);
-
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [history, stream, statusMsg]);
+  }, [history, stream, statusMsg, streamingProposals]);
+
+  const updateProposalStatus = (proposalId: string, status: ProposalStatus) => {
+    setStreamingProposals((prev) =>
+      prev.map((p) => (p.id === proposalId ? { ...p, status } : p))
+    );
+    setHistory((prev) =>
+      prev.map((turn) =>
+        turn.proposals?.some((p) => p.id === proposalId)
+          ? {
+              ...turn,
+              proposals: turn.proposals.map((p) =>
+                p.id === proposalId ? { ...p, status } : p
+              ),
+            }
+          : turn
+      )
+    );
+  };
+
+  const logProposal = async (proposal: TrackedProposal) => {
+    updateProposalStatus(proposal.id, { kind: 'applying' });
+    try {
+      const event = await playerAi.logTimelineEntry(campaignId, {
+        summary: proposal.summary,
+        category: proposal.category,
+      });
+      updateProposalStatus(proposal.id, { kind: 'applied', eventId: event.eventId });
+      qc.invalidateQueries({ queryKey: queryKeys.timeline.list(campaignId) });
+    } catch (err) {
+      updateProposalStatus(proposal.id, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to log',
+      });
+    }
+  };
 
   const chatMut = useMutation({
     mutationFn: async () => {
@@ -82,16 +161,15 @@ export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }:
 
       setStream('');
       setStatusMsg('');
+      setStreamingProposals([]);
 
-      const priorTurns: ChatTurn[] = history.flatMap((t) =>
-        t.role === 'timeline' ? [] : [t]
-      );
+      const priorTurns = history.map(({ role, content }) => ({ role, content }));
 
       setHistory((h) => [...h, { role: 'user' as const, content: msg }]);
       setInput('');
 
       let acc = '';
-      const pendingTimelineEvents: TimelineEntry[] = [];
+      const collectedProposals: TrackedProposal[] = [];
 
       await playerAi.chatStream(
         campaignId,
@@ -106,24 +184,27 @@ export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }:
             acc += ev.text;
             setStream(acc);
           }
-          if (ev.type === 'timeline_event') {
-            pendingTimelineEvents.push({
-              role: 'timeline',
-              summary: String(ev.summary ?? ''),
-              category: String(ev.category ?? 'adventuring'),
-              occurredAt: String(ev.occurredAt ?? ''),
-            });
+          if (ev.type === 'proposal' && ev.proposal) {
+            setStatusMsg('');
+            const p = ev.proposal as PlayerChronicleProposal;
+            const tracked: TrackedProposal = { ...p, status: { kind: 'pending' } };
+            collectedProposals.push(tracked);
+            setStreamingProposals([...collectedProposals]);
           }
         },
-        { signal: abortRef.current.signal, characterId: selectedCharacterId || null }
+        { signal: abortRef.current.signal }
       );
 
       setStream('');
       setStatusMsg('');
+      setStreamingProposals([]);
       setHistory((h) => [
         ...h,
-        { role: 'assistant' as const, content: acc },
-        ...pendingTimelineEvents,
+        {
+          role: 'assistant' as const,
+          content: acc,
+          proposals: collectedProposals.length > 0 ? collectedProposals : undefined,
+        },
       ]);
     },
   });
@@ -137,66 +218,22 @@ export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }:
     }
   }
 
-  const selectedName =
-    characterOptions.find((c) => c.characterId === selectedCharacterId)?.characterName ?? null;
-
   return (
     <div className={cn('flex flex-col h-full', className)}>
-      {/* Character picker */}
-      {characterOptions.length > 1 && (
-        <div className="shrink-0 border-b border-border px-3 py-2">
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-muted-foreground shrink-0">Narrating for</span>
-            <select
-              value={selectedCharacterId}
-              onChange={(e) => setSelectedCharacterId(e.target.value)}
-              disabled={busy}
-              className="flex-1 min-w-0 rounded-md border border-input bg-background px-2 py-1 text-sm"
-            >
-              {characterOptions.map((c) => (
-                <option key={c.characterId} value={c.characterId}>
-                  {c.characterName}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-      )}
-
-      {/* Scrollable chat */}
       <div
         ref={scrollRef}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-3 p-3 text-sm"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-scroll space-y-3 p-3 text-sm"
       >
         {history.length === 0 && !busy && (
           <p className="text-xs text-muted-foreground italic text-center pt-6 px-4">
-            {selectedName
-              ? `Describe what ${selectedName} does — I'll narrate it and log meaningful actions to the shared timeline.`
-              : 'Select a character above, then describe what they do.'}
+            Describe what happened — name characters, say &ldquo;the party&rdquo; for everyone. I&apos;ll
+            propose timeline entries for you to review and log.
           </p>
         )}
 
-        {history.map((turn, i) => {
-          if (turn.role === 'timeline') {
-            return (
-              <div
-                key={i}
-                className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2"
-              >
-                <BookOpen className="h-3.5 w-3.5 shrink-0 text-emerald-400 mt-0.5" />
-                <div className="min-w-0">
-                  <p className="text-[10px] font-semibold uppercase tracking-wide text-emerald-400 mb-0.5">
-                    Logged to timeline
-                  </p>
-                  <p className="text-xs text-foreground/90">{turn.summary}</p>
-                </div>
-              </div>
-            );
-          }
-
-          return (
+        {history.map((turn, i) => (
+          <div key={i} className="space-y-2">
             <div
-              key={i}
               className={cn(
                 'rounded-lg px-3 py-2',
                 turn.role === 'user'
@@ -210,18 +247,42 @@ export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }:
                 <p className="whitespace-pre-wrap">{turn.content}</p>
               )}
             </div>
-          );
-        })}
+            {turn.proposals?.map((proposal) => (
+              <ChronicleProposalCard
+                key={proposal.id}
+                proposal={proposal}
+                onLog={() => logProposal(proposal)}
+                onDismiss={() => updateProposalStatus(proposal.id, { kind: 'dismissed' })}
+              />
+            ))}
+          </div>
+        ))}
 
-        {busy && statusMsg && !stream ? (
+        {busy && statusMsg && !stream && streamingProposals.length === 0 ? (
           <p className="text-xs text-muted-foreground italic animate-pulse px-1">{statusMsg}</p>
         ) : null}
 
-        {stream !== '' || busy ? (
+        {(stream !== '' || (busy && streamingProposals.length === 0)) && (
           <div className="rounded-lg px-3 py-2 bg-background mr-4 border border-border">
-            <MarkdownMessage content={stream} streaming={busy} />
+            {stream ? (
+              <MarkdownMessage content={stream} streaming={busy} />
+            ) : (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Sparkles className="h-3.5 w-3.5" />
+                {statusMsg || 'Analyzing…'}
+              </div>
+            )}
           </div>
-        ) : null}
+        )}
+
+        {streamingProposals.map((proposal) => (
+          <ChronicleProposalCard
+            key={proposal.id}
+            proposal={proposal}
+            onLog={() => logProposal(proposal)}
+            onDismiss={() => updateProposalStatus(proposal.id, { kind: 'dismissed' })}
+          />
+        ))}
 
         {chatMut.isError && (
           <p className="text-xs text-destructive px-1">
@@ -230,28 +291,25 @@ export function PlayerAiChatPanel({ campaignId, defaultCharacterId, className }:
         )}
       </div>
 
-      {/* Input */}
       <div className="shrink-0 border-t border-border p-3 space-y-2">
         <textarea
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={
-            selectedName ? `What does ${selectedName} do?` : 'What does the character do?'
-          }
+          placeholder="What happened at the table?"
           className="w-full min-h-[72px] rounded-md border border-input bg-background px-3 py-2 text-base resize-none"
           disabled={busy}
         />
         <Button
           type="button"
           className="w-full"
-          disabled={busy || !input.trim() || !selectedCharacterId}
+          disabled={busy || !input.trim()}
           onClick={() => chatMut.mutate()}
         >
           {busy ? (
             <>
               <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-              Streaming…
+              Analyzing…
             </>
           ) : (
             'Send'

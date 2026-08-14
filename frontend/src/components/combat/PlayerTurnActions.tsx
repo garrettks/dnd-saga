@@ -36,6 +36,7 @@ export function PlayerTurnActions({
   const [attackSlot, setAttackSlot] = useState<'action' | 'bonus_action' | 'reaction'>('action');
   const [useItemOpen, setUseItemOpen] = useState(false);
   const [castSpellOpen, setCastSpellOpen] = useState(false);
+  const [castSpellSlot, setCastSpellSlot] = useState<'action' | 'bonus_action'>('action');
   const nextTurnMutation = useMutation({
     mutationFn: () => encounters.nextTurn(campaignId, encounterId),
     onSuccess: (data) => {
@@ -65,7 +66,10 @@ export function PlayerTurnActions({
           setAttackOpen(true);
         }}
         onUseItem={() => setUseItemOpen(true)}
-        onCastSpell={() => setCastSpellOpen(true)}
+        onCastSpell={(slot = 'action') => {
+          setCastSpellSlot(slot);
+          setCastSpellOpen(true);
+        }}
       />
       <CharacterAttackDialog
         campaignId={campaignId}
@@ -90,6 +94,7 @@ export function PlayerTurnActions({
         combatant={combatant}
         combatants={combatants}
         open={castSpellOpen}
+        initialActionSlot={castSpellSlot}
         onOpenChange={setCastSpellOpen}
       />
     </>

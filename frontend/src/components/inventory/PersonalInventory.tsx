@@ -198,7 +198,7 @@ function ItemFormSheet({ open, onClose, campaignId, characterId, editItem }: Ite
 
   return (
     <Sheet open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
-      <SheetContent side="bottom" className="rounded-t-2xl max-h-[92vh] overflow-y-auto">
+      <SheetContent side="bottom" className="rounded-t-2xl max-h-[92dvh] overflow-y-auto">
         <SheetHeader className="mb-4">
           <SheetTitle>
             {isEdit ? 'Edit Item' : phase === 'search' ? 'Add Item' : 'New Item'}
@@ -272,7 +272,7 @@ function SearchPhase({ input, onInputChange, results, isLoading, isError, onPick
         </div>
       </div>
 
-      <div className="space-y-2 max-h-[50vh] overflow-y-auto -mx-2 px-2">
+      <div className="space-y-2 max-h-[50dvh] overflow-y-auto -mx-2 px-2">
         {input.trim().length < 2 && (
           <p className="text-xs text-muted-foreground py-6 text-center">
             Type at least two characters to search.

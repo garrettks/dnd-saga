@@ -1,14 +1,16 @@
 'use client';
 
 import { useParams } from 'next/navigation';
+import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
-import { campaigns } from '@/lib/api';
-import type { CampaignDetail } from '@/lib/api';
+import { campaigns, characters } from '@/lib/api';
+import type { CampaignDetail, Character } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
 import { useDndStore } from '@/store';
 import { Skeleton } from '@/components/ui/skeleton';
 import { CharacterSheet } from '@/components/character/CharacterSheet';
 import { PlayerCharacterLinkCard } from '@/components/settings/PlayerCharacterLinkCard';
+import { ChevronRight, Users } from 'lucide-react';
 
 export default function CharacterPage() {
   const params = useParams();
@@ -20,6 +22,12 @@ export default function CharacterPage() {
     queryKey: queryKeys.campaigns.detail(campaignId),
     queryFn: () => campaigns.get(campaignId),
     enabled: !!campaignId,
+  });
+
+  const { data: partyCharacters } = useQuery<Character[]>({
+    queryKey: queryKeys.characters.list(campaignId),
+    queryFn: () => characters.list(campaignId),
+    enabled: !!campaignId && !!currentUser,
   });
 
   if (!currentUser) {
@@ -50,6 +58,9 @@ export default function CharacterPage() {
 
   const member = campaign.members.find((m) => m.userId === currentUser.userId);
   const characterId = member?.characterId ?? null;
+  const assignedCompanions = (partyCharacters ?? []).filter(
+    (c) => c.kind === 'companion' && c.assignedUserId === currentUser.userId
+  );
 
   if (!characterId) {
     const isDm = member?.role === 'dm';
@@ -64,13 +75,60 @@ export default function CharacterPage() {
             : 'Ask your DM to link a character to your account.'}
         </p>
         {!isDm && <PlayerCharacterLinkCard campaignId={campaignId} />}
+        {!isDm && assignedCompanions.length > 0 && (
+          <AssignedCompanionsList
+            campaignId={campaignId}
+            companions={assignedCompanions}
+          />
+        )}
       </main>
     );
   }
 
   return (
     <main className="flex-1 flex flex-col pb-20">
+      {assignedCompanions.length > 0 && (
+        <AssignedCompanionsList
+          campaignId={campaignId}
+          companions={assignedCompanions}
+        />
+      )}
       <CharacterSheet campaignId={campaignId} characterId={characterId} />
     </main>
+  );
+}
+
+function AssignedCompanionsList({
+  campaignId,
+  companions,
+}: {
+  campaignId: string;
+  companions: Character[];
+}) {
+  return (
+    <section className="mx-4 mt-4 mb-2 rounded-lg border border-border bg-card/60 p-3">
+      <div className="mb-2 flex items-center gap-2">
+        <Users size={14} className="text-muted-foreground" />
+        <h2 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          Also controlling
+        </h2>
+      </div>
+      <ul className="space-y-1">
+        {companions.map((companion) => (
+          <li key={companion.characterId}>
+            <Link
+              href={`/campaigns/${campaignId}/party/${companion.characterId}`}
+              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-sm text-foreground hover:bg-muted/60"
+            >
+              <span className="truncate font-medium">{companion.name}</span>
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                Companion
+                <ChevronRight size={14} />
+              </span>
+            </Link>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }

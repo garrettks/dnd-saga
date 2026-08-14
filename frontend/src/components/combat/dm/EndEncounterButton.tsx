@@ -4,7 +4,6 @@ import { useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
-import { useDndStore } from '@/store';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -23,7 +22,6 @@ interface EndEncounterButtonProps {
 
 export function EndEncounterButton({ campaignId, encounterId }: EndEncounterButtonProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
-  const setMode = useDndStore((s) => s.setMode);
 
   const endMutation = useMutation({
     mutationFn: () => encounters.end(campaignId, encounterId),
@@ -34,7 +32,6 @@ export function EndEncounterButton({ campaignId, encounterId }: EndEncounterButt
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
-      setMode('adventuring', null);
       setConfirmOpen(false);
     },
   });

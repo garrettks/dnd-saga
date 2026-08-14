@@ -403,9 +403,12 @@ export function mapDdbToCharacter(d: DdbCharacterData) {
   const cha = computed.abilities.cha;
 
   // If the user set an override, DDB uses it verbatim and ignores base/bonus/modifiers.
-  // Otherwise, sum base HP + user bonus HP + modifier-granted HP (Tough, Dwarven Toughness, etc.).
+  // Otherwise: baseHitPoints is rolled/fixed hit dice only; DDB applies CON mod per level
+  // separately. bonusHitPoints is the Manage HP "Max HP Modifier"; feat/racial HP (Tough,
+  // Dwarven Toughness, etc.) live in modifiers.
+  const conMod = Math.floor((con - 10) / 2);
   const hpMax = d.overrideHitPoints
-    ?? (d.baseHitPoints + (d.bonusHitPoints ?? 0) + computeHpFromModifiers(d.modifiers, level));
+    ?? (d.baseHitPoints + (d.bonusHitPoints ?? 0) + level * conMod + computeHpFromModifiers(d.modifiers, level));
   const hpCurrent = Math.max(0, hpMax - (d.removedHitPoints ?? 0));
   const hpTemp = d.temporaryHitPoints ?? 0;
   const ac = computed.ac;

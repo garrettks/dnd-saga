@@ -4,10 +4,16 @@ import { useState, useMemo, useRef, useEffect } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
 import { queryClient, queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { DieIcon } from '@/components/ui/DieIcon';
 import { Dices } from 'lucide-react';
+import {
+  initiativeTypeLabel,
+  isManualInitiativeCombatant,
+  isPlayerRolledInitiative,
+} from '@/components/combat/initiativeGrouping';
 import type { EncounterDetail, EncounterCombatant } from '@/components/combat/CombatView';
 
 interface Props {
@@ -22,17 +28,17 @@ export function InitiativePromptLauncher({
   encounter,
 }: Props) {
   const [lastSent, setLastSent] = useState<number | null>(null);
+  const dmUserId = useDndStore((s) => s.currentUser?.userId ?? null);
 
   const { playerCombatants, enemyCombatants } = useMemo(() => {
     const players: EncounterCombatant[] = [];
     const enemies: EncounterCombatant[] = [];
     for (const c of encounter.combatants) {
-      if (c.isDefeated) continue;
-      if (c.type === 'player_character') players.push(c);
-      else if (c.type === 'enemy' || c.type === 'npc') enemies.push(c);
+      if (isPlayerRolledInitiative(c, dmUserId)) players.push(c);
+      else if (isManualInitiativeCombatant(c, dmUserId)) enemies.push(c);
     }
     return { playerCombatants: players, enemyCombatants: enemies };
-  }, [encounter.combatants]);
+  }, [encounter.combatants, dmUserId]);
 
   const missingPlayers = playerCombatants.filter(
     (c) => c.initiative === null || c.initiative === undefined
@@ -104,11 +110,11 @@ export function InitiativePromptLauncher({
         </div>
       )}
 
-      {/* Enemies / NPCs — DM enters each roll manually */}
+      {/* Enemies / NPCs / unassigned companions — DM enters each roll manually */}
       {enemyCombatants.length > 0 && (
         <div className="space-y-1.5">
           <p className="text-[11px] font-medium text-amber-100/70 uppercase tracking-wide">
-            Enemy &amp; NPC Initiative
+            Enemy &amp; Manual Initiative
           </p>
           <div className="space-y-1.5 rounded-md border border-amber-800/50 bg-zinc-950/40 p-2">
             {enemyCombatants.map((c) => (
@@ -178,7 +184,7 @@ function ManualInitiativeRow({
       <div className="flex-1 min-w-0">
         <p className="text-xs text-amber-50 truncate">{combatant.name}</p>
         <p className="text-[10px] text-amber-100/60">
-          {combatant.type === 'npc' ? 'NPC' : 'Enemy'} · mod {modifierLabel}
+          {initiativeTypeLabel(combatant)} · mod {modifierLabel}
         </p>
       </div>
       <Input

@@ -92,4 +92,13 @@
       min-width: 44px;
     }
   }
+
+  /*
+   * Reliable momentum scrolling inside modals/sheets on iOS.
+   * Apply to the element that should scroll (not a transformed parent).
+   */
+  .touch-scroll {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+  }
 }

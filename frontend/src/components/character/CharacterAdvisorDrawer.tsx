@@ -26,7 +26,7 @@ export function CharacterAdvisorDrawer({
 }: CharacterAdvisorDrawerProps) {
   return (
     <Sheet open={open} onOpenChange={(v) => !v && onClose()}>
-      <SheetContent side="right" className="flex flex-col p-0 w-[420px] sm:max-w-[420px]">
+      <SheetContent side="right" className="flex flex-col overflow-hidden p-0 w-[420px] sm:max-w-[420px]">
         <SheetHeader className="shrink-0 px-6 pt-6 pb-4 border-b border-border">
           <SheetTitle>Assistant — {characterName}</SheetTitle>
           <SheetDescription>

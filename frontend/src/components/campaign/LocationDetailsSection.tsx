@@ -262,7 +262,7 @@ export function LocationDetailsSection({ campaignId, locationId, sessionId, isDM
 
       {isDM && (
         <Dialog open={authorOpen} onOpenChange={setAuthorOpen}>
-          <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
+          <DialogContent className="sm:max-w-lg max-h-[90dvh] overflow-y-auto">
             <DialogHeader>
               <DialogTitle>Author location detail</DialogTitle>
             </DialogHeader>

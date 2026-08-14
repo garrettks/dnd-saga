@@ -31,6 +31,7 @@ export function DmEnemyActionPanel({
 }: Props) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [attackOpen, setAttackOpen] = useState(false);
+  const [attackSlot, setAttackSlot] = useState<'action' | 'bonus_action' | 'reaction'>('action');
 
   const label =
     combatant.type === 'npc' ? 'NPC' : combatant.type === 'enemy' ? 'Enemy' : 'Active';
@@ -62,7 +63,10 @@ export function DmEnemyActionPanel({
       <div className="grid grid-cols-3 gap-2">
         <Button
           className="bg-red-700 text-white hover:bg-red-600 disabled:bg-zinc-800 disabled:text-zinc-500"
-          onClick={() => setAttackOpen(true)}
+          onClick={() => {
+            setAttackSlot('action');
+            setAttackOpen(true);
+          }}
           disabled={actionUsed}
           title={actionUsed ? 'Action already used this turn' : undefined}
         >
@@ -97,8 +101,9 @@ export function DmEnemyActionPanel({
           onEndTurn();
         }}
         endingTurn={endingTurn}
-        onAttack={() => {
+        onAttack={(slot = 'action') => {
           setSheetOpen(false);
+          setAttackSlot(slot);
           setAttackOpen(true);
         }}
       />
@@ -109,6 +114,7 @@ export function DmEnemyActionPanel({
         attacker={combatant}
         combatants={combatants}
         open={attackOpen}
+        actionSlot={attackSlot}
         onOpenChange={setAttackOpen}
       />
     </section>

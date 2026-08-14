@@ -2,10 +2,10 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
-import { useQuery, useMutation } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
 import { useDndStore } from '@/store';
-import { queryClient, queryKeys } from '@/lib/queryClient';
+import { queryKeys } from '@/lib/queryClient';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 import { TurnOrderList } from './TurnOrderList';
@@ -20,6 +20,7 @@ export interface EncounterCombatant {
   name: string;
   type: 'player' | 'enemy' | 'player_character' | 'npc';
   characterId: string | null;
+  characterKind?: 'pc' | 'companion' | null;
   userId: string | null;
   initiative: number | null;
   hpCurrent: number | null;
@@ -78,6 +79,25 @@ export interface EncounterDetail {
   currentTurnCombatantId: string | null;
   currentRound: number;
   combatants: EncounterCombatant[];
+}
+
+function buildInitiativePrompt(
+  combatant: EncounterCombatant,
+  encounterId: string,
+  targetUserId: string | undefined
+) {
+  const mod = combatant.initiativeModifier ?? 0;
+  const dice = mod === 0 ? '1d20' : `1d20${mod > 0 ? '+' : ''}${mod}`;
+  return {
+    type: 'initiative' as const,
+    label: `${combatant.name} — Roll for Initiative`,
+    dice,
+    advantage: 'none' as const,
+    encounterId,
+    combatantId: combatant.combatantId,
+    targetUserId,
+    meta: { kind: 'initiative' as const, initiativeModifier: mod },
+  };
 }
 
 export function CombatView() {
@@ -153,40 +173,44 @@ export function CombatView() {
     if (turnKey) setActionSheetOpen(true);
   }, [turnKey]);
 
-  // Auto-open the initiative prompt for the viewer when their own combatant
-  // still needs to roll. This ensures players who weren't connected when the
-  // DM clicked "Prompt all players" (or who reloaded) still get the sheet,
-  // instead of just seeing the waiting status panel.
-  const phaseForEffect = encounter?.phase ?? 'active';
-  const myCombatantForEffect = currentUser?.userId
-    ? encounter?.combatants.find(
-        (c) => c.type === 'player_character' && c.userId === currentUser.userId
-      )
-    : undefined;
-  const needsMyInitiativeForEffect =
-    phaseForEffect === 'rolling_initiative' &&
-    !!myCombatantForEffect &&
-    myCombatantForEffect.initiative === null;
-  const initiativeAutoOpenKey = needsMyInitiativeForEffect
-    ? `${activeEncounterId ?? ''}:${myCombatantForEffect?.combatantId ?? ''}`
+  // All combatants this viewer controls (PC + assigned companions).
+  const myCombatants =
+    currentUser?.userId && encounter?.combatants
+      ? encounter.combatants.filter(
+          (c) =>
+            c.type === 'player_character' &&
+            !c.isDefeated &&
+            c.userId === currentUser.userId
+        )
+      : [];
+  const myCombatantIds = myCombatants.map((c) => c.combatantId);
+
+  // Next controlled combatant that still needs initiative (sequential queue).
+  const nextPendingInitiative =
+    (encounter?.phase ?? 'active') === 'rolling_initiative'
+      ? myCombatants.find((c) => c.initiative === null)
+      : undefined;
+
+  // Auto-open the initiative prompt for the next pending controlled combatant.
+  // Supports PC + assigned companion: after one roll submits and the encounter
+  // refetches, the key changes to the next combatant and this opens again.
+  // Depend only on the key — including activeDicePrompt would re-open the same
+  // roll when the sheet clears after submit, before initiative is refreshed.
+  const initiativeAutoOpenKey = nextPendingInitiative
+    ? `${activeEncounterId ?? ''}:${nextPendingInitiative.combatantId}`
     : '';
   useEffect(() => {
     if (!initiativeAutoOpenKey) return;
-    if (!myCombatantForEffect || !activeEncounterId) return;
+    if (!nextPendingInitiative || !activeEncounterId) return;
     // Don't clobber an already-open prompt (e.g. one the server pushed).
-    if (activeDicePrompt) return;
-    const mod = myCombatantForEffect.initiativeModifier ?? 0;
-    const dice = mod === 0 ? '1d20' : `1d20${mod > 0 ? '+' : ''}${mod}`;
-    setDicePrompt({
-      type: 'initiative',
-      label: `${myCombatantForEffect.name} — Roll for Initiative`,
-      dice,
-      advantage: 'none',
-      encounterId: activeEncounterId,
-      combatantId: myCombatantForEffect.combatantId,
-      targetUserId: currentUser?.userId,
-      meta: { kind: 'initiative', initiativeModifier: mod },
-    });
+    if (useDndStore.getState().activeDicePrompt) return;
+    setDicePrompt(
+      buildInitiativePrompt(
+        nextPendingInitiative,
+        activeEncounterId,
+        currentUser?.userId
+      )
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initiativeAutoOpenKey]);
 
@@ -226,31 +250,20 @@ export function CombatView() {
     !!currentUser?.userId &&
     activeCombatant.userId === currentUser.userId;
 
-  const myCombatant = currentUser?.userId
-    ? encounter.combatants.find(
-        (c) => c.type === 'player_character' && c.userId === currentUser.userId
-      )
-    : undefined;
-
-  const needsMyInitiative =
-    isRolling && !!myCombatant && myCombatant.initiative === null;
+  const pendingInitiativeCount = myCombatants.filter((c) => c.initiative === null).length;
+  const needsMyInitiative = isRolling && !!nextPendingInitiative;
+  const initiativeButtonVisible = needsMyInitiative && !activeDicePrompt;
 
   function openInitiativePrompt() {
-    if (!myCombatant || !activeEncounterId) return;
-    const mod = myCombatant.initiativeModifier ?? 0;
-    const dice = mod === 0 ? '1d20' : `1d20${mod > 0 ? '+' : ''}${mod}`;
-    setDicePrompt({
-      type: 'initiative',
-      label: `${myCombatant.name} — Roll for Initiative`,
-      dice,
-      advantage: 'none',
-      encounterId: activeEncounterId,
-      combatantId: myCombatant.combatantId,
-      targetUserId: currentUser?.userId,
-      meta: { kind: 'initiative', initiativeModifier: mod },
-    });
+    if (!nextPendingInitiative || !activeEncounterId) return;
+    setDicePrompt(
+      buildInitiativePrompt(
+        nextPendingInitiative,
+        activeEncounterId,
+        currentUser?.userId
+      )
+    );
   }
-  const initiativeButtonVisible = needsMyInitiative && !activeDicePrompt;
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden min-h-0">
@@ -286,14 +299,16 @@ export function CombatView() {
             className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
           >
             <Dices size={14} className="mr-1.5" />
-            Roll Initiative
+            {pendingInitiativeCount > 1
+              ? `Roll Initiative (${nextPendingInitiative!.name})`
+              : 'Roll Initiative'}
           </Button>
         )}
 
         {isRolling && (
           <InitiativeStatusPanel
             combatants={encounter.combatants}
-            myCombatantId={myCombatant?.combatantId}
+            myCombatantIds={myCombatantIds}
           />
         )}
 

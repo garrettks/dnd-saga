@@ -37,7 +37,6 @@ export function TurnOrderList({
 
   // Find the current player's combatant (by userId)
   const myUserId = currentUser?.userId;
-  const myCombatantId = combatants.find((c) => c.userId === myUserId)?.combatantId;
 
   // Sort: non-defeated by initiative desc, then defeated at bottom
   const active = [...combatants]
@@ -52,16 +51,16 @@ export function TurnOrderList({
     <div className="space-y-2">
       {sorted.map((combatant) => {
         const isActive = combatant.combatantId === currentTurnCombatantId;
-        const isCurrentPlayer = combatant.combatantId === myCombatantId;
+        const isOwnedByMe = !!myUserId && combatant.userId === myUserId;
 
         return (
           <CombatantCard
             key={combatant.combatantId}
             combatant={combatant}
             isActive={isActive}
-            isCurrentPlayer={isCurrentPlayer}
+            isCurrentPlayer={isOwnedByMe}
             onEndTurn={
-              isActive && isCurrentPlayer
+              isActive && isOwnedByMe
                 ? () => nextTurnMutation.mutate()
                 : undefined
             }

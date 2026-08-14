@@ -1,13 +1,12 @@
+import { randomUUID } from 'crypto';
 import { Router, Response } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth';
-import { AppError } from '../middleware/error';
 import { AuthRequest } from '../types';
-import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { createChatProvider } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
-import { clampHistory } from '../services/chatContext';
+import { clampHistory, PLAYER_ENEMY_HEALTH_RULE } from '../services/chatContext';
 import { emitTimelineEvent } from '../services/timeline';
 
 const router = Router({ mergeParams: true });
@@ -23,16 +22,19 @@ const ChatSchema = z.object({
     )
     .max(20)
     .optional(),
-  // Which character to narrate for. Defaults to the caller's linked character.
-  // Any campaign member can act as scribe for any character.
-  characterId: z.string().uuid().optional(),
+});
+
+const LogSchema = z.object({
+  summary: z.string().min(1).max(200),
+  category: z.enum(['combat', 'adventuring', 'interaction']),
 });
 
 const LOG_ACTION_TOOL = {
   name: 'log_player_action',
   description:
-    'Commit a short public timeline entry describing what the player character did. ' +
-    'Call this once per turn when the player describes a meaningful in-world action worth recording. ' +
+    'Propose a short public timeline entry for what happened at the table. ' +
+    'Call once per distinct meaningful event the player described. ' +
+    'Infer involved party members and NPCs from the player text and CAMPAIGN CONTEXT. ' +
     'Do NOT call it for questions, rules lookups, or out-of-character chat.',
   parameters: {
     type: 'object',
@@ -40,7 +42,8 @@ const LOG_ACTION_TOOL = {
       summary: {
         type: 'string',
         description:
-          'One or two sentences in past tense, third person. Use the character name. Max 200 characters.',
+          'One or two sentences, past tense, third person. Name every involved party member ' +
+          '(or "the party" when the whole group acted). Max 200 characters.',
         maxLength: 200,
       },
       category: {
@@ -55,6 +58,30 @@ const LOG_ACTION_TOOL = {
 
 const VALID_CATEGORIES = new Set(['combat', 'adventuring', 'interaction']);
 
+function buildPlayerChronicleSystemPrompt(contextText: string): string {
+  return [
+    'You are a D&D 5e chronicle scribe. The player described what happened at the table.',
+    'Your ONLY job is to call log_player_action for each meaningful in-world event worth recording.',
+    'Do NOT write narrative prose, XML tags, or markdown — use the tool only.',
+    '',
+    'PARTICIPANTS:',
+    '- Match party member names exactly as listed under "Party members" in CAMPAIGN CONTEXT.',
+    '- Phrases like "the party", "whole party", "all of us", or "everyone" mean the full party.',
+    '- When the player names specific characters, include only those (plus any NPCs they mention).',
+    '- Do not add characters the player did not imply.',
+    '',
+    'RULES:',
+    '- Call log_player_action once per distinct event. Skip questions, rules lookups, or OOC chat.',
+    '- Timeline summaries must reflect whoever the player indicated.',
+    '- Do not invent facts beyond what the player described and CAMPAIGN CONTEXT.',
+    '- All entries are public — never record anything the DM has not revealed to players.',
+    `- ${PLAYER_ENEMY_HEALTH_RULE}`,
+    '',
+    'CAMPAIGN CONTEXT:',
+    contextText,
+  ].join('\n');
+}
+
 // POST /v1/campaigns/:campaignId/player-ai/chat
 router.post('/chat', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId } = req.params;
@@ -62,34 +89,6 @@ router.post('/chat', requireAuth, async (req: AuthRequest, res: Response) => {
   await assertRole(userId, campaignId, 'any');
 
   const body = ChatSchema.parse(req.body ?? {});
-
-  // Resolve target character: use the requested characterId if provided,
-  // otherwise fall back to the caller's linked character.
-  let characterId: string | null = null;
-  let characterName = 'the character';
-
-  if (body.characterId) {
-    // Validate the requested character belongs to this campaign.
-    const { rows: [charRow] } = await query<{ id: string; name: string }>(
-      `SELECT id, name FROM characters WHERE id = $1 AND campaign_id = $2`,
-      [body.characterId, campaignId]
-    );
-    if (!charRow) throw new AppError(404, 'Character not found in this campaign');
-    characterId = charRow.id;
-    characterName = charRow.name;
-  } else {
-    // Fall back to caller's linked character.
-    const { rows: [memberRow] } = await query<{ characterId: string | null; name: string | null }>(
-      `SELECT cm.character_id AS "characterId", c.name
-         FROM campaign_members cm
-         LEFT JOIN characters c ON c.id = cm.character_id
-        WHERE cm.campaign_id = $1 AND cm.user_id = $2`,
-      [campaignId, userId]
-    );
-    if (!memberRow) throw new AppError(403, 'Not a member of this campaign');
-    characterId = memberRow.characterId;
-    if (memberRow.name) characterName = memberRow.name;
-  }
 
   res.status(200);
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -102,58 +101,31 @@ router.post('/chat', requireAuth, async (req: AuthRequest, res: Response) => {
   };
 
   try {
+    writeEvent({ type: 'status', message: 'Building campaign context…' });
+
     const ctx = await buildCampaignContext(campaignId, {
       includeDm: false,
-      viewerCharacterId: characterId ?? undefined,
       question: body.message,
       tokenBudget: 3000,
     });
 
-    const systemPrompt = [
-      `You are a chronicle assistant for ${characterName} in a D&D 5e campaign.`,
-      `Help the player narrate their character's actions in vivid, in-world terms and record meaningful moments to the shared campaign timeline.`,
-      ``,
-      `RULES:`,
-      `- Only record actions ${characterName} is actually taking. Do not assert facts about the world, NPCs, or other characters that the DM hasn't established.`,
-      `- Timeline entries must be concise (1–2 sentences, past tense, third person, use the character's name).`,
-      `- Call log_player_action when the player describes a meaningful in-world action. Skip it for questions, rules lookups, or out-of-character conversation.`,
-      `- All entries are public — never record anything the DM hasn't revealed to players.`,
-      `- If the player's message is a question or casual chat rather than an action, just respond helpfully without calling the tool.`,
-      ``,
-      `CAMPAIGN CONTEXT:`,
-      ctx.text,
-    ].join('\n');
-
+    const systemPrompt = buildPlayerChronicleSystemPrompt(ctx.text);
     const history = clampHistory(body.conversationHistory ?? [], { maxTurns: 16, maxChars: 8000 });
     const provider = createChatProvider();
 
-    // Phase 1: stream the narrative response the player reads.
-    let assistantText = '';
-    await provider.chat(
-      [
-        { role: 'system', content: systemPrompt },
-        ...history,
-        { role: 'user', content: body.message },
-      ],
-      (chunk) => {
-        assistantText += chunk;
-        writeEvent({ type: 'chunk', text: chunk });
-      },
-      { label: 'player-ai-chat', maxOutputTokens: 512 }
-    );
+    writeEvent({ type: 'status', message: 'Analyzing events…' });
 
-    // Phase 2: non-streaming tool extraction to decide whether to log.
     const { toolCalls } = await provider.extractWithTools(
       [
         { role: 'system', content: systemPrompt },
         ...history,
         { role: 'user', content: body.message },
-        { role: 'assistant', content: assistantText },
       ],
       [LOG_ACTION_TOOL],
-      { label: 'player-ai-log', maxOutputTokens: 256 }
+      { label: 'player-ai-chronicle', maxOutputTokens: 512 }
     );
 
+    let proposalCount = 0;
     for (const call of toolCalls) {
       if (call.name !== 'log_player_action') continue;
 
@@ -165,31 +137,27 @@ router.post('/chat', requireAuth, async (req: AuthRequest, res: Response) => {
 
       if (!summary) continue;
 
-      writeEvent({ type: 'status', message: 'Recording to timeline…' });
-
-      const event = await emitTimelineEvent({
-        campaignId,
-        category,
-        eventType: 'player.action_logged',
-        actor: {
-          userId,
-          ...(characterId ? { characterId } : {}),
-        },
-        visibility: 'public',
-        originatedVia: 'player_action',
-        summary,
-      });
-
+      proposalCount += 1;
       writeEvent({
-        type: 'timeline_event',
-        eventId: event.eventId,
-        summary: event.summary,
-        category: event.category,
-        occurredAt: event.occurredAt,
+        type: 'proposal',
+        proposal: {
+          id: randomUUID(),
+          kind: 'log_event',
+          summary,
+          category,
+          payload: { summary, category },
+          status: 'pending',
+        },
       });
     }
 
-    writeEvent({ type: 'done' });
+    const assistantText =
+      proposalCount > 0
+        ? `Found ${proposalCount} chronicle ${proposalCount === 1 ? 'entry' : 'entries'} to review — tap **Log** to add ${proposalCount === 1 ? 'it' : 'them'} to the shared timeline.`
+        : '*(No timeline entries extracted — try describing a specific in-world event, or ask a rules question in Advisor.)*';
+
+    writeEvent({ type: 'chunk', text: assistantText });
+    writeEvent({ type: 'done', proposalCount });
   } catch (err) {
     writeEvent({
       type: 'error',
@@ -198,6 +166,32 @@ router.post('/chat', requireAuth, async (req: AuthRequest, res: Response) => {
   } finally {
     res.end();
   }
+});
+
+// POST /v1/campaigns/:campaignId/player-ai/log — confirm a proposed chronicle entry
+router.post('/log', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId } = req.params;
+  const userId = req.user!.userId;
+  await assertRole(userId, campaignId, 'any');
+
+  const body = LogSchema.parse(req.body ?? {});
+
+  const event = await emitTimelineEvent({
+    campaignId,
+    category: body.category,
+    eventType: 'player_note',
+    actor: { userId },
+    visibility: 'public',
+    originatedVia: 'player_action',
+    summary: body.summary,
+  });
+
+  res.json({
+    eventId: event.eventId,
+    summary: event.summary,
+    category: event.category,
+    occurredAt: event.occurredAt,
+  });
 });
 
 export default router;

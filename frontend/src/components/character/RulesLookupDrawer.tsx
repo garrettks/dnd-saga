@@ -178,7 +178,7 @@ function SpellDetailView({ slug, characterSpells }: { slug: string; characterSpe
   const school = data.school?.name ?? '';
 
   return (
-    <div className="space-y-4 overflow-y-auto max-h-[70vh] pr-1">
+    <div className="space-y-4 pr-1">
       <div>
         <h2 className="text-xl font-[family-name:var(--font-display)] text-foreground">
           {data.name ?? slug}
@@ -271,7 +271,7 @@ function ConditionDetailView({ slug }: { slug: string }) {
   }
 
   return (
-    <div className="space-y-4 overflow-y-auto max-h-[70vh] pr-1">
+    <div className="space-y-4 pr-1">
       <h2 className="text-xl font-[family-name:var(--font-display)] text-foreground">
         {data.name ?? slug}
       </h2>
@@ -311,7 +311,7 @@ function FeatDetailView({ slug }: { slug: string }) {
   }
 
   return (
-    <div className="space-y-4 overflow-y-auto max-h-[70vh] pr-1">
+    <div className="space-y-4 pr-1">
       <h2 className="text-xl font-[family-name:var(--font-display)] text-foreground">
         {data.name ?? slug}
       </h2>
@@ -358,7 +358,7 @@ export function RulesLookupDrawer({ slug, type = 'spell', open, onClose, charact
 
   return (
     <Sheet open={open} onOpenChange={handleOpenChange}>
-      <SheetContent side="bottom" className="h-[80vh] flex flex-col gap-0 pb-safe">
+      <SheetContent side="bottom" className="h-[80dvh] flex flex-col gap-0 overflow-hidden pb-safe">
         <SheetHeader className="pb-4 border-b border-border">
           <div className="flex items-center justify-between">
             <SheetTitle className="font-[family-name:var(--font-display)]">
@@ -376,7 +376,7 @@ export function RulesLookupDrawer({ slug, type = 'spell', open, onClose, charact
           </div>
         </SheetHeader>
 
-        <div className="flex-1 overflow-y-auto pt-4">
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-scroll pt-4">
           {showSearch ? (
             <SearchMode onSelect={handleSelect} />
           ) : (

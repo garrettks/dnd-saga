@@ -12,6 +12,7 @@ import { MemberManagement } from '@/components/settings/MemberManagement';
 import { InviteCodePanel } from '@/components/settings/InviteCodePanel';
 import { NpcRoster } from '@/components/world/NpcRoster';
 import { LocationsList } from '@/components/world/LocationsList';
+import { SavedEnemyRoster } from '@/components/settings/SavedEnemyRoster';
 import { ProfileDdbSettings } from '@/components/settings/ProfileDdbSettings';
 import { ImportInventoryDialog } from '@/components/inventory/ImportInventoryDialog';
 import { ShieldOff, Flag, LogOut, ArrowRightLeft } from 'lucide-react';
@@ -177,7 +178,7 @@ export default function SettingsPage() {
           <p className="text-sm text-muted-foreground -mt-2 mb-2">
             NPCs and locations start hidden from players until you show them in World &amp; Timeline or mark
             an NPC as traveling with the party. Add combat stats on an NPC to reuse them when building
-            encounters—no separate enemy list.
+            encounters, or keep a dedicated bestiary in the Saved Enemy Roster below.
           </p>
           <div className="rounded-xl border border-border p-4 space-y-4">
             <NpcRoster campaignId={campaignId} isDM />
@@ -185,6 +186,7 @@ export default function SettingsPage() {
           <div className="rounded-xl border border-border p-4 space-y-4">
             <LocationsList campaignId={campaignId} isDM />
           </div>
+          <SavedEnemyRoster campaignId={campaignId} />
         </section>
       )}
 

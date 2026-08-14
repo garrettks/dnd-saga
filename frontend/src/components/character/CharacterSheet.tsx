@@ -34,6 +34,8 @@ import { NotesEditor } from './NotesEditor';
 import { AvatarUploader } from './AvatarUploader';
 import { FeatureChargeCounter } from './FeatureChargeCounter';
 import { SpellSlotPips } from './SpellSlotPips';
+import { CompanionEditDialog } from './CompanionEditDialog';
+import { CompanionTraitsEditor } from './CompanionTraitsEditor';
 
 // ---------- Local types ----------
 
@@ -477,7 +479,7 @@ function CustomAttackDialog({ open, onClose, campaignId, characterId, initial }:
 
   return (
     <Dialog open={open} onOpenChange={(v) => { if (!v) onClose(); }}>
-      <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+      <DialogContent className="max-w-lg max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{isEdit ? 'Edit' : 'Add'} Custom Attack</DialogTitle>
         </DialogHeader>
@@ -1160,14 +1162,18 @@ interface OverviewTabProps {
   campaignId: string;
   characterId: string;
   onOpenDrawer: (slug: string, type: 'spell' | 'condition' | 'feat') => void;
+  isDm?: boolean;
 }
 
 function OverviewTab({
   character,
   campaignId,
   characterId,
+  isDm = false,
 }: OverviewTabProps) {
   const queryClient = useQueryClient();
+  const canEditSheet = isDm && character.kind === 'companion';
+  const [companionEditOpen, setCompanionEditOpen] = useState(false);
   const [attackDialog, setAttackDialog] = useState<{
     open: boolean;
     initial?: CustomAttackPayload & { id?: string };
@@ -1338,7 +1344,7 @@ function OverviewTab({
           </div>
         </div>
 
-        {character.kind !== 'companion' && (
+        {character.kind !== 'companion' ? (
           <div className="flex flex-col items-end gap-2">
             <DdbSyncButton
               campaignId={campaignId}
@@ -1347,8 +1353,29 @@ function OverviewTab({
               ddbCharacterId={character.ddbCharacterId}
             />
           </div>
-        )}
+        ) : canEditSheet ? (
+          <div className="flex flex-col items-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-8"
+              onClick={() => setCompanionEditOpen(true)}
+            >
+              <Pencil className="h-3.5 w-3.5 mr-1.5" />
+              Edit Sheet
+            </Button>
+          </div>
+        ) : null}
       </div>
+
+      {canEditSheet && (
+        <CompanionEditDialog
+          campaignId={campaignId}
+          character={character}
+          open={companionEditOpen}
+          onOpenChange={setCompanionEditOpen}
+        />
+      )}
 
       {/* HP */}
       <HpSection character={character} campaignId={campaignId} characterId={characterId} />
@@ -1728,6 +1755,7 @@ interface FeaturesTabProps {
   campaignId: string;
   characterId: string;
   onOpenDrawer: (slug: string, type: 'spell' | 'condition' | 'feat') => void;
+  isDm?: boolean;
 }
 
 function TraitRow({ trait, onLookup }: { trait: CharacterTrait; onLookup?: () => void }) {
@@ -1778,8 +1806,9 @@ function TraitRow({ trait, onLookup }: { trait: CharacterTrait; onLookup?: () =>
   );
 }
 
-function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: FeaturesTabProps) {
+function FeaturesTab({ character, campaignId, characterId, onOpenDrawer, isDm = false }: FeaturesTabProps) {
   const queryClient = useQueryClient();
+  const canEditSheet = isDm && character.kind === 'companion';
   const traits = (character.traits ?? []) as CharacterTrait[];
 
   // Build a name-keyed map from character.features for charge tracking
@@ -1822,11 +1851,20 @@ function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: Featu
 
   if (traits.length === 0) {
     return (
-      <div className="p-8 text-center">
-        <p className="text-sm text-muted-foreground">
-          No features recorded. Sync from D&amp;D Beyond to populate class,
-          subclass, racial, and background features.
-        </p>
+      <div className="p-4 space-y-4">
+        {canEditSheet && (
+          <CompanionTraitsEditor
+            campaignId={campaignId}
+            character={character}
+          />
+        )}
+        <div className="p-8 text-center">
+          <p className="text-sm text-muted-foreground">
+            {canEditSheet
+              ? 'No features recorded yet. Add class features, traits, and feats above.'
+              : 'No features recorded. Sync from D&\u0044 Beyond to populate class, subclass, racial, and background features.'}
+          </p>
+        </div>
       </div>
     );
   }
@@ -1840,6 +1878,9 @@ function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: Featu
 
   return (
     <div className="p-4 space-y-6">
+      {canEditSheet && (
+        <CompanionTraitsEditor campaignId={campaignId} character={character} />
+      )}
       {TRAIT_GROUP_ORDER.map((source) => {
         const items = grouped.get(source);
         if (!items || items.length === 0) return null;
@@ -1895,9 +1936,11 @@ function FeaturesTab({ character, campaignId, characterId, onOpenDrawer }: Featu
 interface CharacterSheetProps {
   campaignId: string;
   characterId: string;
+  /** When true, unlocks full companion sheet authoring (DM viewing a companion). */
+  isDm?: boolean;
 }
 
-export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps) {
+export function CharacterSheet({ campaignId, characterId, isDm = false }: CharacterSheetProps) {
   const [drawer, setDrawer] = useState<DrawerState>({ open: false });
 
   const {
@@ -1951,6 +1994,7 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
             campaignId={campaignId}
             characterId={characterId}
             onOpenDrawer={openDrawer}
+            isDm={isDm}
           />
         </TabsContent>
 
@@ -1960,6 +2004,7 @@ export function CharacterSheet({ campaignId, characterId }: CharacterSheetProps)
             campaignId={campaignId}
             characterId={characterId}
             onOpenDrawer={openDrawer}
+            isDm={isDm}
           />
         </TabsContent>
 

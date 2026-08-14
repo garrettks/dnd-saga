@@ -11,7 +11,12 @@ import { mapDdbToCharacter, syncDdbCombatConfig, type DdbCharacterData } from '.
 import { saveCharacterAvatar, deleteCharacterAvatar } from '../services/avatarStorage';
 import { createChatProvider, type ChatMessage } from '../services/chat';
 import { buildCampaignContext } from '../services/campaignContext';
-import { buildRetrievalQuery, clampHistory } from '../services/chatContext';
+import {
+  buildRetrievalQuery,
+  clampHistory,
+  PLAYER_ENEMY_HEALTH_RULE,
+  redactEnemyHealthFromSrdContent,
+} from '../services/chatContext';
 import { createEmbeddingProvider } from '../services/embedding';
 import {
   ACTION_SYSTEM_PROMPT,
@@ -33,6 +38,7 @@ import {
   canViewFullCharacter,
 } from '../services/characterAccess';
 import { partyCharacterPredicate } from '../services/partyRoster';
+import { syncCompanionToLinkedNpc } from '../services/npcCompanionSync';
 import { loadCharacterAttackOptions } from '../services/combatRulesEngine';
 
 async function fetchOpen5eSubclassTraits(subclassName: string): Promise<object[]> {
@@ -61,6 +67,10 @@ async function fetchOpen5eSubclassTraits(subclassName: string): Promise<object[]
   } catch {
     return [];
   }
+}
+
+function isMissingColumnError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === '42703';
 }
 
 // Budget for the CHARACTER PROFILE section in the advisor system prompt.
@@ -499,7 +509,21 @@ router.get('/:characterId/conditions', requireAuth, async (req: AuthRequest, res
   res.json(rows);
 });
 
+// Ability score / skill / save entry shapes mirror what GET returns and the
+// sheet reads (mod-based), so manual companion authoring stays render-compatible.
+const SavingThrowEntrySchema = z.object({
+  mod: z.number().int(),
+  proficient: z.boolean(),
+});
+const SkillEntrySchema = z.object({
+  mod: z.number().int(),
+  proficient: z.boolean(),
+  expertise: z.boolean(),
+  ability: z.string(),
+});
+
 const CharacterPatchSchema = z.object({
+  // Runtime fields editable by owner / assigned companion controller / DM.
   name:      z.string().min(1).max(100).optional(),
   level:     z.number().int().min(1).max(20).optional(),
   hpCurrent: z.number().int().optional(),
@@ -507,7 +531,51 @@ const CharacterPatchSchema = z.object({
   hpMax:     z.number().int().min(1).optional(),
   ac:        z.number().int().optional(),
   subclass:  z.string().max(100).nullable().optional(),
+
+  // Full sheet-authoring fields — DM-only, companions only (see gate below).
+  class:                z.string().min(1).max(50).optional(),
+  race:                 z.string().max(100).nullable().optional(),
+  background:           z.string().max(100).nullable().optional(),
+  speed:                z.number().int().min(0).max(1000).optional(),
+  initiativeModifier:   z.number().int().min(-20).max(20).optional(),
+  proficiencyBonus:     z.number().int().min(0).max(20).optional(),
+  str: z.number().int().min(1).max(30).optional(),
+  dex: z.number().int().min(1).max(30).optional(),
+  con: z.number().int().min(1).max(30).optional(),
+  int: z.number().int().min(1).max(30).optional(),
+  wis: z.number().int().min(1).max(30).optional(),
+  cha: z.number().int().min(1).max(30).optional(),
+  damageResistances:    z.array(z.string()).optional(),
+  damageImmunities:     z.array(z.string()).optional(),
+  damageVulnerabilities: z.array(z.string()).optional(),
+  conditionImmunities:  z.array(z.string()).optional(),
+  savingThrows:         z.record(z.string(), SavingThrowEntrySchema).optional(),
+  skills:               z.record(z.string(), SkillEntrySchema).optional(),
+  senses:               z.record(z.string(), z.number()).optional(),
+  proficiencies:        z.record(z.string(), z.array(z.string())).optional(),
+  spellSlotsMax:        z.record(z.string(), z.number().int().min(0)).optional(),
+  spellcasting:         z.array(z.record(z.string(), z.unknown())).optional(),
+  spells:               z.array(z.record(z.string(), z.unknown())).optional(),
+  traits:               z.array(z.record(z.string(), z.unknown())).optional(),
+  features:             z.array(z.record(z.string(), z.unknown())).optional(),
+  hitDice:              z.array(z.record(z.string(), z.unknown())).optional(),
+  passivePerception:    z.number().int().nullable().optional(),
+  passiveInsight:       z.number().int().nullable().optional(),
+  passiveInvestigation: z.number().int().nullable().optional(),
+  inspiration:          z.boolean().optional(),
+  backstory:            z.string().nullable().optional(),
 });
+
+// Fields that only the DM may author, and only on companions. Editing any of
+// these on a PC (DDB-managed) or by a non-DM is rejected.
+const AUTHORING_FIELDS = [
+  'class', 'race', 'background', 'speed', 'initiativeModifier', 'proficiencyBonus',
+  'str', 'dex', 'con', 'int', 'wis', 'cha',
+  'damageResistances', 'damageImmunities', 'damageVulnerabilities', 'conditionImmunities',
+  'savingThrows', 'skills', 'senses', 'proficiencies', 'spellSlotsMax', 'spellcasting',
+  'spells', 'traits', 'features', 'hitDice', 'passivePerception', 'passiveInsight',
+  'passiveInvestigation', 'inspiration', 'backstory',
+] as const;
 
 // PATCH /v1/campaigns/:campaignId/characters/:characterId
 router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -515,26 +583,67 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   const { userId } = req.user!;
   const role = await assertRole(userId, campaignId, 'any');
 
-  await assertCanEditCharacter(campaignId, characterId, userId, role);
+  const access = await assertCanEditCharacter(campaignId, characterId, userId, role);
 
   const body = CharacterPatchSchema.parse(req.body);
+
+  const usesAuthoring = AUTHORING_FIELDS.some(
+    (f) => (body as Record<string, unknown>)[f] !== undefined,
+  );
+  if (usesAuthoring && !(role === 'dm' && access.kind === 'companion')) {
+    throw new AppError(403, 'Full stat editing is DM-only and limited to party companions');
+  }
+
   const sets: string[] = ['updated_at = NOW()'];
   const values: unknown[] = [];
   let i = 1;
+  const setPlain = (col: string, val: unknown) => { sets.push(`${col} = $${i++}`); values.push(val); };
+  const setJsonb = (col: string, val: unknown) => { sets.push(`${col} = $${i++}::jsonb`); values.push(JSON.stringify(val)); };
+  const setTextArr = (col: string, val: string[]) => { sets.push(`${col} = $${i++}::text[]`); values.push(val); };
 
-  if (body.name      !== undefined) { sets.push(`name = $${i++}`);       values.push(body.name); }
-  if (body.level     !== undefined) { sets.push(`level = $${i++}`);      values.push(body.level); }
-  if (body.hpCurrent !== undefined) { sets.push(`hp_current = $${i++}`); values.push(body.hpCurrent); }
-  if (body.hpTemp    !== undefined) { sets.push(`hp_temp = $${i++}`);    values.push(body.hpTemp); }
-  if (body.hpMax     !== undefined) { sets.push(`hp_max = $${i++}`);     values.push(body.hpMax); }
-  if (body.ac        !== undefined) { sets.push(`ac = $${i++}`);         values.push(body.ac); }
+  if (body.name      !== undefined) setPlain('name', body.name);
+  if (body.level     !== undefined) setPlain('level', body.level);
+  if (body.hpCurrent !== undefined) setPlain('hp_current', body.hpCurrent);
+  if (body.hpTemp    !== undefined) setPlain('hp_temp', body.hpTemp);
+  if (body.hpMax     !== undefined) setPlain('hp_max', body.hpMax);
+  if (body.ac        !== undefined) setPlain('ac', body.ac);
   if (body.subclass  !== undefined) {
-    sets.push(`subclass = $${i++}`);
-    values.push(body.subclass);
+    setPlain('subclass', body.subclass);
     const openTraits = body.subclass ? await fetchOpen5eSubclassTraits(body.subclass) : [];
-    sets.push(`custom_subclass_traits = $${i++}`);
-    values.push(JSON.stringify(openTraits));
+    setJsonb('custom_subclass_traits', openTraits);
   }
+
+  if (body.class              !== undefined) setPlain('class', body.class);
+  if (body.race               !== undefined) setPlain('race', body.race);
+  if (body.background         !== undefined) setPlain('background', body.background);
+  if (body.speed              !== undefined) setPlain('speed', body.speed);
+  if (body.initiativeModifier !== undefined) setPlain('initiative_modifier', body.initiativeModifier);
+  if (body.proficiencyBonus   !== undefined) setPlain('proficiency_bonus', body.proficiencyBonus);
+  if (body.str !== undefined) setPlain('str', body.str);
+  if (body.dex !== undefined) setPlain('dex', body.dex);
+  if (body.con !== undefined) setPlain('con', body.con);
+  if (body.int !== undefined) setPlain('int', body.int);
+  if (body.wis !== undefined) setPlain('wis', body.wis);
+  if (body.cha !== undefined) setPlain('cha', body.cha);
+  if (body.damageResistances     !== undefined) setTextArr('damage_resistances', body.damageResistances);
+  if (body.damageImmunities      !== undefined) setTextArr('damage_immunities', body.damageImmunities);
+  if (body.damageVulnerabilities !== undefined) setTextArr('damage_vulnerabilities', body.damageVulnerabilities);
+  if (body.conditionImmunities   !== undefined) setTextArr('condition_immunities', body.conditionImmunities);
+  if (body.savingThrows      !== undefined) setJsonb('saving_throws', body.savingThrows);
+  if (body.skills            !== undefined) setJsonb('skills', body.skills);
+  if (body.senses            !== undefined) setJsonb('senses', body.senses);
+  if (body.proficiencies     !== undefined) setJsonb('proficiencies', body.proficiencies);
+  if (body.spellSlotsMax     !== undefined) setJsonb('spell_slots_max', body.spellSlotsMax);
+  if (body.spellcasting      !== undefined) setJsonb('spellcasting', body.spellcasting);
+  if (body.spells            !== undefined) setJsonb('spells', body.spells);
+  if (body.traits            !== undefined) setJsonb('traits', body.traits);
+  if (body.features          !== undefined) setJsonb('features', body.features);
+  if (body.hitDice           !== undefined) setJsonb('hit_dice', body.hitDice);
+  if (body.passivePerception    !== undefined) setPlain('passive_perception', body.passivePerception);
+  if (body.passiveInsight       !== undefined) setPlain('passive_insight', body.passiveInsight);
+  if (body.passiveInvestigation !== undefined) setPlain('passive_investigation', body.passiveInvestigation);
+  if (body.inspiration       !== undefined) setPlain('inspiration', body.inspiration);
+  if (body.backstory         !== undefined) setPlain('backstory', body.backstory);
 
   if (sets.length === 1) throw new AppError(400, 'No fields to update');
 
@@ -557,6 +666,19 @@ router.patch('/:characterId', requireAuth, async (req: AuthRequest, res: Respons
   });
 
   await reindexCharacter(campaignId, characterId);
+
+  // Mirror overlapping combat stats back onto the linked NPC so the world roster
+  // and NPC editor stay in sync with DM edits made on the party sheet.
+  if (access.kind === 'companion') {
+    const npcId = await syncCompanionToLinkedNpc(campaignId, characterId);
+    if (npcId) {
+      await publish(campaignId, 'world.npc_updated', {
+        campaignId,
+        npcId,
+        linkedCharacterId: characterId,
+      });
+    }
+  }
 
   res.json(updated);
 });
@@ -855,7 +977,10 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
 
   const srdSection = srdHits.length
     ? srdHits
-        .map((r) => `[${r.entity_type.toUpperCase()}] ${r.name}\n${r.content}`)
+        .map(
+          (r) =>
+            `[${r.entity_type.toUpperCase()}] ${r.name}\n${redactEnemyHealthFromSrdContent(r.content)}`
+        )
         .join('\n\n---\n\n')
     : '(none)';
 
@@ -876,6 +1001,7 @@ router.post('/:characterId/advisor', requireAuth, async (req: AuthRequest, res: 
     "Questions about the player's own character (subclass, features, feats, proficiencies, racial traits, spells, inventory) should be answered from CHARACTER PROFILE below and the semantic hits in CAMPAIGN CONTEXT — that's the authoritative record.",
     'When asked for class/subclass/level identity, ALWAYS use the CANONICAL CHARACTER FACTS block below. Never infer subclass names from trait labels.',
     'Only share private details (spells, inventory, currency) for the viewer\'s own character, never other party members. Never reveal DM secrets.',
+    PLAYER_ENEMY_HEALTH_RULE,
     'Do not invent facts. If the context lacks an answer, say so briefly. Do not write or imply shared campaign canon beyond this character\'s sheet.',
     'Format in GitHub-flavored Markdown: **bold** key terms, bullet lists for options, short headings only when they aid scanning. No walls of text.',
     '',
@@ -1073,11 +1199,10 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
 
   const mapped = mapDdbToCharacter(ddbRaw);
 
-  // NOTE: `inventory` is intentionally omitted. DNDBeyond inventory is never
-  // written to characters.inventory — that column is the app's source of truth
-  // and is managed exclusively by player adds/edits via characterPersonal.ts.
-  // We still pull the raw payload (raw_ddb_json) so AC/equipped items can be
-  // recomputed from it in services/ddbCompute.ts.
+  // NOTE: `inventory` and `currency` are intentionally omitted. Both are the
+  // app's source of truth (characterPersonal.ts / worldActions awards) and
+  // DDB starting gold/gear must never wipe in-campaign earnings. We still
+  // store raw_ddb_json so AC/equipped items can be recomputed from it.
   const { rows: [updated] } = await query(
     `UPDATE characters SET
        name = $1, class = $2, subclass = COALESCE(NULLIF($3, ''), subclass), level = $4,
@@ -1093,11 +1218,11 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
        spellcasting = $34::jsonb, attacks = $35::jsonb,
        spell_slots = $36::jsonb, spell_slots_max = $37::jsonb,
        spells = $38::jsonb,
-       saving_throws = $39::jsonb, skills = $40::jsonb, currency = $41::jsonb,
-       traits = $42::jsonb, proficiencies = $43::jsonb,
-       multiclass = $44::jsonb, personality = $45::jsonb,
-       backstory = $46, raw_ddb_json = $47::jsonb, last_synced_at = NOW(), updated_at = NOW()
-     WHERE id = $48 AND campaign_id = $49
+       saving_throws = $39::jsonb, skills = $40::jsonb,
+       traits = $41::jsonb, proficiencies = $42::jsonb,
+       multiclass = $43::jsonb, personality = $44::jsonb,
+       backstory = $45, raw_ddb_json = $46::jsonb, last_synced_at = NOW(), updated_at = NOW()
+     WHERE id = $47 AND campaign_id = $48
      RETURNING id AS "characterId", name, class, level, hp_current AS "hpCurrent",
                hp_max AS "hpMax", ac, last_synced_at AS "lastSyncedAt"`,
     [
@@ -1113,7 +1238,7 @@ router.post('/:characterId/sync', requireAuth, async (req: AuthRequest, res: Res
       mapped.condition_immunities, mapped.active_conditions, mapped.inspiration,
       mapped.spellcasting, mapped.attacks,
       mapped.spell_slots, mapped.spell_slots_max,
-      mapped.spells, mapped.saving_throws, mapped.skills, mapped.currency,
+      mapped.spells, mapped.saving_throws, mapped.skills,
       mapped.traits, mapped.proficiencies, mapped.multiclass, mapped.personality,
       mapped.backstory,
       JSON.stringify(ddbRaw),
@@ -1412,56 +1537,110 @@ router.get('/:characterId/combat-config', requireAuth, async (req: AuthRequest, 
   const role = await assertRole(userId, campaignId, 'any');
   await assertCanEditCharacter(campaignId, characterId, userId, role);
 
+  async function loadWeapons() {
+    try {
+      const { rows } = await query(
+        `SELECT id, name, category, damage, damage_type AS "damageType",
+                range_normal AS "rangeNormal", range_long AS "rangeLong",
+                properties, notes, source, source_ref AS "sourceRef",
+                is_customized AS "isCustomized",
+                display_order AS "displayOrder"
+           FROM character_weapons
+          WHERE character_id = $1 AND campaign_id = $2
+          ORDER BY display_order, created_at`,
+        [characterId, campaignId],
+      );
+      return rows;
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      const { rows } = await query(
+        `SELECT id, name, category, damage, damage_type AS "damageType",
+                range_normal AS "rangeNormal", range_long AS "rangeLong",
+                properties, notes, display_order AS "displayOrder"
+           FROM character_weapons
+          WHERE character_id = $1 AND campaign_id = $2
+          ORDER BY display_order, created_at`,
+        [characterId, campaignId],
+      );
+      return rows.map((row) => ({ ...row, source: 'manual', sourceRef: null, isCustomized: true }));
+    }
+  }
+
+  async function loadProfiles() {
+    try {
+      const { rows } = await query(
+        `SELECT id, weapon_id AS "weaponId", name,
+                ability_modifier AS "abilityModifier",
+                proficient,
+                attack_bonus_override AS "attackBonusOverride",
+                damage,
+                damage_type AS "damageType",
+                secondary_damage AS "secondaryDamage",
+                secondary_damage_type AS "secondaryDamageType",
+                is_melee AS "isMelee",
+                range_normal AS "rangeNormal",
+                range_long AS "rangeLong",
+                aoe_type AS "aoeType",
+                aoe_size AS "aoeSize",
+                properties,
+                is_spell AS "isSpell",
+                save_ability AS "saveAbility",
+                save_dc_override AS "saveDcOverride",
+                notes,
+                source,
+                source_ref AS "sourceRef",
+                is_customized AS "isCustomized",
+                display_order AS "displayOrder"
+           FROM character_attack_profiles
+          WHERE character_id = $1 AND campaign_id = $2
+          ORDER BY display_order, created_at`,
+        [characterId, campaignId],
+      );
+      return rows;
+    } catch (err) {
+      if (!isMissingColumnError(err)) throw err;
+      const { rows } = await query(
+        `SELECT id, weapon_id AS "weaponId", name,
+                ability_modifier AS "abilityModifier",
+                proficient,
+                attack_bonus_override AS "attackBonusOverride",
+                damage,
+                damage_type AS "damageType",
+                secondary_damage AS "secondaryDamage",
+                secondary_damage_type AS "secondaryDamageType",
+                is_melee AS "isMelee",
+                range_normal AS "rangeNormal",
+                range_long AS "rangeLong",
+                aoe_type AS "aoeType",
+                aoe_size AS "aoeSize",
+                properties,
+                is_spell AS "isSpell",
+                save_ability AS "saveAbility",
+                save_dc_override AS "saveDcOverride",
+                notes,
+                display_order AS "displayOrder"
+           FROM character_attack_profiles
+          WHERE character_id = $1 AND campaign_id = $2
+          ORDER BY display_order, created_at`,
+        [characterId, campaignId],
+      );
+      return rows.map((row) => ({ ...row, source: 'manual', sourceRef: null, isCustomized: true }));
+    }
+  }
+
   const [weapons, profiles, rules] = await Promise.all([
-    query(
-      `SELECT id, name, category, damage, damage_type AS "damageType",
-              range_normal AS "rangeNormal", range_long AS "rangeLong",
-              properties, notes, source, source_ref AS "sourceRef",
-              is_customized AS "isCustomized",
-              display_order AS "displayOrder"
-         FROM character_weapons
-        WHERE character_id = $1 AND campaign_id = $2
-        ORDER BY display_order, created_at`,
-      [characterId, campaignId],
-    ),
-    query(
-      `SELECT id, weapon_id AS "weaponId", name,
-              ability_modifier AS "abilityModifier",
-              proficient,
-              attack_bonus_override AS "attackBonusOverride",
-              damage,
-              damage_type AS "damageType",
-              secondary_damage AS "secondaryDamage",
-              secondary_damage_type AS "secondaryDamageType",
-              is_melee AS "isMelee",
-              range_normal AS "rangeNormal",
-              range_long AS "rangeLong",
-              aoe_type AS "aoeType",
-              aoe_size AS "aoeSize",
-              properties,
-              is_spell AS "isSpell",
-              save_ability AS "saveAbility",
-              save_dc_override AS "saveDcOverride",
-              notes,
-              source,
-              source_ref AS "sourceRef",
-              is_customized AS "isCustomized",
-              display_order AS "displayOrder"
-         FROM character_attack_profiles
-        WHERE character_id = $1 AND campaign_id = $2
-        ORDER BY display_order, created_at`,
-      [characterId, campaignId],
-    ),
+    loadWeapons(),
+    loadProfiles(),
     query(
       `SELECT id, name, trigger, predicate, effect, priority, active, notes
          FROM character_combat_rules
         WHERE character_id = $1 AND campaign_id = $2
         ORDER BY active DESC, priority DESC, created_at`,
       [characterId, campaignId],
-    ),
+    ).then((result) => result.rows),
   ]);
 
-  res.json({ weapons: weapons.rows, attackProfiles: profiles.rows, rules: rules.rows });
+  res.json({ weapons, attackProfiles: profiles, rules });
 });
 
 router.post('/:characterId/weapons', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -1470,19 +1649,38 @@ router.post('/:characterId/weapons', requireAuth, async (req: AuthRequest, res: 
   await assertCharacterOwnerOrDm(userId, campaignId, characterId);
   const body = CustomWeaponSchema.parse(req.body);
 
-  const { rows: [weapon] } = await query<{ id: string }>(
-    `INSERT INTO character_weapons (
-       character_id, campaign_id, name, category, damage, damage_type,
-       range_normal, range_long, properties, notes, display_order,
-       source, is_customized
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'manual', TRUE)
-     RETURNING id`,
-    [
-      characterId, campaignId, body.name, body.category ?? null, body.damage ?? null,
-      body.damageType ?? null, body.rangeNormal ?? null, body.rangeLong ?? null,
-      body.properties, body.notes ?? null, body.displayOrder,
-    ],
-  );
+  let weapon: { id: string };
+  try {
+    const result = await query<{ id: string }>(
+      `INSERT INTO character_weapons (
+         character_id, campaign_id, name, category, damage, damage_type,
+         range_normal, range_long, properties, notes, display_order,
+         source, is_customized
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'manual', TRUE)
+       RETURNING id`,
+      [
+        characterId, campaignId, body.name, body.category ?? null, body.damage ?? null,
+        body.damageType ?? null, body.rangeNormal ?? null, body.rangeLong ?? null,
+        body.properties, body.notes ?? null, body.displayOrder,
+      ],
+    );
+    weapon = result.rows[0];
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+    const result = await query<{ id: string }>(
+      `INSERT INTO character_weapons (
+         character_id, campaign_id, name, category, damage, damage_type,
+         range_normal, range_long, properties, notes, display_order
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       RETURNING id`,
+      [
+        characterId, campaignId, body.name, body.category ?? null, body.damage ?? null,
+        body.damageType ?? null, body.rangeNormal ?? null, body.rangeLong ?? null,
+        body.properties, body.notes ?? null, body.displayOrder,
+      ],
+    );
+    weapon = result.rows[0];
+  }
   res.status(201).json({ id: weapon.id });
 });
 
@@ -1492,18 +1690,37 @@ router.put('/:characterId/weapons/:weaponId', requireAuth, async (req: AuthReque
   await assertCharacterOwnerOrDm(userId, campaignId, characterId);
   const body = CustomWeaponSchema.parse(req.body);
 
-  const { rowCount } = await query(
-    `UPDATE character_weapons SET
-       name = $1, category = $2, damage = $3, damage_type = $4,
-       range_normal = $5, range_long = $6, properties = $7, notes = $8,
-       display_order = $9, is_customized = TRUE, updated_at = NOW()
-     WHERE id = $10 AND character_id = $11 AND campaign_id = $12`,
-    [
-      body.name, body.category ?? null, body.damage ?? null, body.damageType ?? null,
-      body.rangeNormal ?? null, body.rangeLong ?? null, body.properties, body.notes ?? null,
-      body.displayOrder, weaponId, characterId, campaignId,
-    ],
-  );
+  let rowCount: number | null;
+  try {
+    const result = await query(
+      `UPDATE character_weapons SET
+         name = $1, category = $2, damage = $3, damage_type = $4,
+         range_normal = $5, range_long = $6, properties = $7, notes = $8,
+         display_order = $9, is_customized = TRUE, updated_at = NOW()
+       WHERE id = $10 AND character_id = $11 AND campaign_id = $12`,
+      [
+        body.name, body.category ?? null, body.damage ?? null, body.damageType ?? null,
+        body.rangeNormal ?? null, body.rangeLong ?? null, body.properties, body.notes ?? null,
+        body.displayOrder, weaponId, characterId, campaignId,
+      ],
+    );
+    rowCount = result.rowCount;
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+    const result = await query(
+      `UPDATE character_weapons SET
+         name = $1, category = $2, damage = $3, damage_type = $4,
+         range_normal = $5, range_long = $6, properties = $7, notes = $8,
+         display_order = $9, updated_at = NOW()
+       WHERE id = $10 AND character_id = $11 AND campaign_id = $12`,
+      [
+        body.name, body.category ?? null, body.damage ?? null, body.damageType ?? null,
+        body.rangeNormal ?? null, body.rangeLong ?? null, body.properties, body.notes ?? null,
+        body.displayOrder, weaponId, characterId, campaignId,
+      ],
+    );
+    rowCount = result.rowCount;
+  }
   if (!rowCount) throw new AppError(404, 'Custom weapon not found');
   res.status(204).end();
 });
@@ -1526,31 +1743,61 @@ router.post('/:characterId/attack-profiles', requireAuth, async (req: AuthReques
   await assertCharacterOwnerOrDm(userId, campaignId, characterId);
   const body = AttackProfileSchema.parse(req.body);
 
-  const { rows: [profile] } = await query<{ id: string }>(
-    `INSERT INTO character_attack_profiles (
-       character_id, campaign_id, weapon_id, name,
-       ability_modifier, proficient, attack_bonus_override,
-       damage, damage_type, secondary_damage, secondary_damage_type,
-       is_melee, range_normal, range_long,
-       aoe_type, aoe_size, properties, is_spell,
-       save_ability, save_dc_override, notes, display_order,
-       source, is_customized
-     ) VALUES (
-       $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-       $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-       'manual', TRUE
-     )
-     RETURNING id`,
-    [
-      characterId, campaignId, body.weaponId ?? null, body.name,
-      body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
-      body.damage ?? null, body.damageType ?? null, body.secondaryDamage ?? null,
-      body.secondaryDamageType ?? null, body.isMelee, body.rangeNormal ?? null,
-      body.rangeLong ?? null, body.aoeType ?? null, body.aoeSize ?? null,
-      body.properties, body.isSpell, body.saveAbility ?? null,
-      body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
-    ],
-  );
+  let profile: { id: string };
+  try {
+    const result = await query<{ id: string }>(
+      `INSERT INTO character_attack_profiles (
+         character_id, campaign_id, weapon_id, name,
+         ability_modifier, proficient, attack_bonus_override,
+         damage, damage_type, secondary_damage, secondary_damage_type,
+         is_melee, range_normal, range_long,
+         aoe_type, aoe_size, properties, is_spell,
+         save_ability, save_dc_override, notes, display_order,
+         source, is_customized
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+         'manual', TRUE
+       )
+       RETURNING id`,
+      [
+        characterId, campaignId, body.weaponId ?? null, body.name,
+        body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
+        body.damage ?? null, body.damageType ?? null, body.secondaryDamage ?? null,
+        body.secondaryDamageType ?? null, body.isMelee, body.rangeNormal ?? null,
+        body.rangeLong ?? null, body.aoeType ?? null, body.aoeSize ?? null,
+        body.properties, body.isSpell, body.saveAbility ?? null,
+        body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+      ],
+    );
+    profile = result.rows[0];
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+    const result = await query<{ id: string }>(
+      `INSERT INTO character_attack_profiles (
+         character_id, campaign_id, weapon_id, name,
+         ability_modifier, proficient, attack_bonus_override,
+         damage, damage_type, secondary_damage, secondary_damage_type,
+         is_melee, range_normal, range_long,
+         aoe_type, aoe_size, properties, is_spell,
+         save_ability, save_dc_override, notes, display_order
+       ) VALUES (
+         $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+         $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22
+       )
+       RETURNING id`,
+      [
+        characterId, campaignId, body.weaponId ?? null, body.name,
+        body.abilityModifier, body.proficient, body.attackBonusOverride ?? null,
+        body.damage ?? null, body.damageType ?? null, body.secondaryDamage ?? null,
+        body.secondaryDamageType ?? null, body.isMelee, body.rangeNormal ?? null,
+        body.rangeLong ?? null, body.aoeType ?? null, body.aoeSize ?? null,
+        body.properties, body.isSpell, body.saveAbility ?? null,
+        body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+      ],
+    );
+    profile = result.rows[0];
+  }
   res.status(201).json({ id: profile.id });
 });
 
@@ -1560,26 +1807,53 @@ router.put('/:characterId/attack-profiles/:profileId', requireAuth, async (req: 
   await assertCharacterOwnerOrDm(userId, campaignId, characterId);
   const body = AttackProfileSchema.parse(req.body);
 
-  const { rowCount } = await query(
-    `UPDATE character_attack_profiles SET
-       weapon_id = $1, name = $2, ability_modifier = $3, proficient = $4,
-       attack_bonus_override = $5, damage = $6, damage_type = $7,
-       secondary_damage = $8, secondary_damage_type = $9, is_melee = $10,
-       range_normal = $11, range_long = $12, aoe_type = $13, aoe_size = $14,
-       properties = $15, is_spell = $16, save_ability = $17,
-       save_dc_override = $18, notes = $19, display_order = $20,
-       is_customized = TRUE, updated_at = NOW()
-     WHERE id = $21 AND character_id = $22 AND campaign_id = $23`,
-    [
-      body.weaponId ?? null, body.name, body.abilityModifier, body.proficient,
-      body.attackBonusOverride ?? null, body.damage ?? null, body.damageType ?? null,
-      body.secondaryDamage ?? null, body.secondaryDamageType ?? null, body.isMelee,
-      body.rangeNormal ?? null, body.rangeLong ?? null, body.aoeType ?? null,
-      body.aoeSize ?? null, body.properties, body.isSpell, body.saveAbility ?? null,
-      body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
-      profileId, characterId, campaignId,
-    ],
-  );
+  let rowCount: number | null;
+  try {
+    const result = await query(
+      `UPDATE character_attack_profiles SET
+         weapon_id = $1, name = $2, ability_modifier = $3, proficient = $4,
+         attack_bonus_override = $5, damage = $6, damage_type = $7,
+         secondary_damage = $8, secondary_damage_type = $9, is_melee = $10,
+         range_normal = $11, range_long = $12, aoe_type = $13, aoe_size = $14,
+         properties = $15, is_spell = $16, save_ability = $17,
+         save_dc_override = $18, notes = $19, display_order = $20,
+         is_customized = TRUE, updated_at = NOW()
+       WHERE id = $21 AND character_id = $22 AND campaign_id = $23`,
+      [
+        body.weaponId ?? null, body.name, body.abilityModifier, body.proficient,
+        body.attackBonusOverride ?? null, body.damage ?? null, body.damageType ?? null,
+        body.secondaryDamage ?? null, body.secondaryDamageType ?? null, body.isMelee,
+        body.rangeNormal ?? null, body.rangeLong ?? null, body.aoeType ?? null,
+        body.aoeSize ?? null, body.properties, body.isSpell, body.saveAbility ?? null,
+        body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+        profileId, characterId, campaignId,
+      ],
+    );
+    rowCount = result.rowCount;
+  } catch (err) {
+    if (!isMissingColumnError(err)) throw err;
+    const result = await query(
+      `UPDATE character_attack_profiles SET
+         weapon_id = $1, name = $2, ability_modifier = $3, proficient = $4,
+         attack_bonus_override = $5, damage = $6, damage_type = $7,
+         secondary_damage = $8, secondary_damage_type = $9, is_melee = $10,
+         range_normal = $11, range_long = $12, aoe_type = $13, aoe_size = $14,
+         properties = $15, is_spell = $16, save_ability = $17,
+         save_dc_override = $18, notes = $19, display_order = $20,
+         updated_at = NOW()
+       WHERE id = $21 AND character_id = $22 AND campaign_id = $23`,
+      [
+        body.weaponId ?? null, body.name, body.abilityModifier, body.proficient,
+        body.attackBonusOverride ?? null, body.damage ?? null, body.damageType ?? null,
+        body.secondaryDamage ?? null, body.secondaryDamageType ?? null, body.isMelee,
+        body.rangeNormal ?? null, body.rangeLong ?? null, body.aoeType ?? null,
+        body.aoeSize ?? null, body.properties, body.isSpell, body.saveAbility ?? null,
+        body.saveDcOverride ?? null, body.notes ?? null, body.displayOrder,
+        profileId, characterId, campaignId,
+      ],
+    );
+    rowCount = result.rowCount;
+  }
   if (!rowCount) throw new AppError(404, 'Attack profile not found');
   res.status(204).end();
 });

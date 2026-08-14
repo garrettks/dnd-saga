@@ -68,6 +68,24 @@ function attackRollDiceDelta(results: AttackRollDiceResult[]): number {
   return results.reduce((sum, die) => sum + (die.mode === 'subtract' ? -die.value : die.value), 0);
 }
 
+/** Death saves reset when HP crosses the 0 boundary (downed ↔ conscious). */
+function shouldResetDeathSaves(
+  previousHp: number | null | undefined,
+  nextHp: number | null | undefined,
+): boolean {
+  const prev = previousHp ?? 0;
+  const next = nextHp ?? 0;
+  return (prev > 0 && next === 0) || (prev === 0 && next > 0);
+}
+
+function deathSaveResetCase(paramRef: string): string {
+  return `
+    death_save_successes = CASE WHEN ${paramRef}::boolean THEN 0 ELSE death_save_successes END,
+    death_save_failures = CASE WHEN ${paramRef}::boolean THEN 0 ELSE death_save_failures END,
+    is_stable = CASE WHEN ${paramRef}::boolean THEN FALSE ELSE is_stable END,
+    is_dead = CASE WHEN ${paramRef}::boolean THEN FALSE ELSE is_dead END`;
+}
+
 /** Constitution saving throw modifier (ability mod + proficiency if CON saves are proficient). */
 function conSaveModifierFromSheet(row: {
   con: number | null;
@@ -194,6 +212,216 @@ async function maybeAutoAdvanceToActive(
   });
 
   return { phaseChanged: true, currentTurnCombatantId: first.id };
+}
+
+type EncounterEndSummary = {
+  totalKills: number;
+  totalDamageTaken: number;
+  totalDamageDealt: number;
+  totalHealingDone: number;
+  rounds: number;
+  party: Array<{
+    characterName: string;
+    damageTaken: number;
+    damageDealt: number;
+    healingDone: number;
+    kills: number;
+  }>;
+  defeatedEnemies: Array<{ name: string }>;
+};
+
+async function endEncounterInTransaction(
+  client: PoolClient,
+  campaignId: string,
+  encounterId: string,
+): Promise<{
+  encounterId: string;
+  endedAt: string;
+  encounterName: string;
+  currentRound: number;
+  summary: EncounterEndSummary;
+}> {
+  const { rows: [encounter] } = await client.query<{
+    encounterId: string;
+    endedAt: string;
+    name: string;
+    currentRound: number;
+  }>(
+    `UPDATE encounters SET status = 'ended', phase = 'ended', ended_at = NOW()
+     WHERE id = $1 AND campaign_id = $2 AND status = 'active'
+     RETURNING id AS "encounterId", ended_at AS "endedAt", name, current_round AS "currentRound"`,
+    [encounterId, campaignId]
+  );
+  if (!encounter) throw new AppError(404, 'Active encounter not found');
+
+  await client.query(
+    `UPDATE concentration_tracking SET is_active = false WHERE encounter_id = $1 AND is_active = true`,
+    [encounterId]
+  );
+
+  await client.query(
+    `UPDATE campaigns SET active_encounter_id = NULL, current_mode = 'adventuring' WHERE id = $1`,
+    [campaignId]
+  );
+
+  await client.query(
+    `UPDATE characters c
+        SET hp_current = ec.hp_current,
+            hp_temp    = ec.hp_temp,
+            updated_at = NOW()
+       FROM encounter_combatants ec
+      WHERE ec.encounter_id = $1
+        AND ec.character_id = c.id
+        AND ec.character_id IS NOT NULL`,
+    [encounterId]
+  );
+
+  const { rows: combatants } = await client.query<{
+    id: string;
+    characterId: string | null;
+    type: string;
+    name: string;
+    hpMax: number | null;
+    hpCurrent: number | null;
+    isDefeated: boolean;
+  }>(
+    `SELECT id, character_id AS "characterId", type, name,
+            hp_max AS "hpMax", hp_current AS "hpCurrent", is_defeated AS "isDefeated"
+       FROM encounter_combatants WHERE encounter_id = $1`,
+    [encounterId]
+  );
+
+  const enemies = combatants.filter((c) => c.type === 'enemy');
+  const defeatedEnemies = enemies
+    .filter((e) => e.isDefeated)
+    .map((e) => ({ name: e.name }));
+  const totalKills = defeatedEnemies.length;
+  const party = combatants
+    .filter((c) => c.type !== 'enemy')
+    .map((c) => ({
+      characterName: c.name,
+      damageDealt: 0,
+      damageTaken: Math.max(0, (c.hpMax ?? 0) - (c.hpCurrent ?? 0)),
+      healingDone: 0,
+      kills: 0,
+    }));
+  const totalDamageTaken = party.reduce((sum, c) => sum + c.damageTaken, 0);
+  const summary: EncounterEndSummary = {
+    totalKills,
+    totalDamageTaken,
+    totalDamageDealt: 0,
+    totalHealingDone: 0,
+    rounds: encounter.currentRound,
+    party,
+    defeatedEnemies,
+  };
+
+  await client.query(
+    `INSERT INTO encounter_stats_summary (encounter_id, per_combatant_stats, totals, is_shared, computed_at)
+     VALUES ($1, $2::jsonb, $3::jsonb, TRUE, NOW())
+     ON CONFLICT (encounter_id) DO UPDATE
+       SET per_combatant_stats = $2::jsonb,
+           totals = $3::jsonb,
+           is_shared = TRUE,
+           computed_at = NOW()`,
+    [
+      encounterId,
+      JSON.stringify(party),
+      JSON.stringify({
+        totalDamageDealt: 0,
+        totalDamageTaken,
+        totalHealingDone: 0,
+        totalKills,
+      }),
+    ]
+  );
+
+  return {
+    encounterId: encounter.encounterId,
+    endedAt: encounter.endedAt,
+    encounterName: encounter.name,
+    currentRound: encounter.currentRound,
+    summary,
+  };
+}
+
+async function publishEncounterEnded(
+  campaignId: string,
+  encounterId: string,
+  result: Awaited<ReturnType<typeof endEncounterInTransaction>>,
+  opts: { autoEnded: boolean; actorUserId?: string | null },
+) {
+  await publish(campaignId, 'encounter.ended', {
+    campaignId,
+    encounterId,
+    endedAt: result.endedAt,
+    encounterName: result.encounterName,
+    rounds: result.currentRound,
+    autoEnded: opts.autoEnded,
+    summary: result.summary,
+  });
+  await publish(campaignId, 'encounter.phase_changed', {
+    campaignId,
+    encounterId,
+    phase: 'ended',
+    currentTurnCombatantId: null,
+  });
+  await publish(campaignId, 'campaign.mode_changed', {
+    campaignId,
+    mode: 'adventuring',
+    encounterId: null,
+    activeEncounterId: null,
+  });
+
+  await emitTimelineEvent({
+    campaignId,
+    category: 'combat',
+    eventType: 'combat_ended',
+    actor: opts.actorUserId ? { userId: opts.actorUserId } : undefined,
+    visibility: 'public',
+    originatedVia: opts.autoEnded ? 'system' : 'dm_direct',
+    summary: opts.autoEnded ? 'All enemies defeated — combat ended.' : 'Combat ended.',
+    data: { encounterId, autoEnded: opts.autoEnded, summary: result.summary },
+  });
+}
+
+async function maybeAutoEndIfAllEnemiesDefeated(
+  campaignId: string,
+  encounterId: string,
+): Promise<void> {
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+    const { rows: [enc] } = await client.query<{ status: string; phase: string }>(
+      `SELECT status, phase FROM encounters WHERE id = $1 AND campaign_id = $2 FOR UPDATE`,
+      [encounterId, campaignId]
+    );
+    if (!enc || enc.status !== 'active' || enc.phase !== 'active') {
+      await client.query('ROLLBACK');
+      return;
+    }
+
+    const { rows: [counts] } = await client.query<{ total: number; remaining: number }>(
+      `SELECT COUNT(*) FILTER (WHERE type = 'enemy')::int AS total,
+              COUNT(*) FILTER (WHERE type = 'enemy' AND is_defeated = FALSE)::int AS remaining
+         FROM encounter_combatants
+        WHERE encounter_id = $1`,
+      [encounterId]
+    );
+    if (!counts || counts.total === 0 || counts.remaining > 0) {
+      await client.query('ROLLBACK');
+      return;
+    }
+
+    const result = await endEncounterInTransaction(client, campaignId, encounterId);
+    await client.query('COMMIT');
+    await publishEncounterEnded(campaignId, encounterId, result, { autoEnded: true });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('[encounter] auto-end failed:', err);
+  } finally {
+    client.release();
+  }
 }
 
 async function assertEncounterActive(encounterId: string) {
@@ -425,12 +653,21 @@ export async function activateFeatureForCombatant(opts: {
   } else if (fx.instantHeal && healingDice && healingDice.length > 0) {
     const level = charRow.level ?? 1;
     const healed = fx.instantHeal(level, healingDice);
+    const { rows: [beforeHeal] } = await client.query<{ hpCurrent: number | null; hpMax: number | null }>(
+      `SELECT hp_current AS "hpCurrent", hp_max AS "hpMax" FROM encounter_combatants WHERE id = $1`,
+      [combatantId],
+    );
+    const prevHp = beforeHeal?.hpCurrent ?? 0;
+    const hpMax = beforeHeal?.hpMax ?? 0;
+    const nextHp = hpMax > 0 ? Math.min(hpMax, prevHp + healed) : prevHp + healed;
+    const resetDeathSaves = shouldResetDeathSaves(prevHp, nextHp);
     const { rows: [hpRow] } = await client.query<{ hpCurrent: number; hpMax: number }>(
       `UPDATE encounter_combatants
-          SET hp_current = LEAST(hp_max, COALESCE(hp_current, 0) + $1)
+          SET hp_current = $1,
+              ${deathSaveResetCase('$3')}
         WHERE id = $2
         RETURNING hp_current AS "hpCurrent", hp_max AS "hpMax"`,
-      [healed, combatantId],
+      [nextHp, combatantId, resetDeathSaves],
     );
     hpCurrent = hpRow?.hpCurrent;
   }
@@ -667,6 +904,7 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
   const { rows: combatants } = await query<{
     combatantId: string;
     characterId: string | null;
+    characterKind: 'pc' | 'companion' | null;
     type: string;
     name: string;
     hpCurrent: number | null;
@@ -696,7 +934,9 @@ router.get('/:encounterId', requireAuth, async (req: AuthRequest, res: Response)
     userId: string | null;
     inspiration: boolean | null;
   }>(
-    `SELECT ec.id AS "combatantId", ec.character_id AS "characterId", ec.type, ec.name,
+    `SELECT ec.id AS "combatantId", ec.character_id AS "characterId",
+            COALESCE(ch.kind, 'pc') AS "characterKind",
+            ec.type, ec.name,
             ec.hp_current AS "hpCurrent", ec.hp_max AS "hpMax", ec.hp_temp AS "hpTemp",
             ec.ac, ec.ac_visible AS "acVisible",
             ec.initiative, ec.initiative_d20 AS "initiativeD20",
@@ -1000,100 +1240,13 @@ router.post('/:encounterId/end', requireAuth, async (req: AuthRequest, res: Resp
   const client = await getClient();
   try {
     await client.query('BEGIN');
-    const { rows: [encounter] } = await client.query(
-      `UPDATE encounters SET status = 'ended', phase = 'ended', ended_at = NOW()
-       WHERE id = $1 AND campaign_id = $2 AND status = 'active'
-       RETURNING id AS "encounterId", ended_at AS "endedAt"`,
-      [encounterId, campaignId]
-    );
-    if (!encounter) throw new AppError(404, 'Active encounter not found');
-
-    // Drop all concentration
-    await client.query(
-      `UPDATE concentration_tracking SET is_active = false WHERE encounter_id = $1 AND is_active = true`,
-      [encounterId]
-    );
-
-    // Clear active encounter from campaign
-    await client.query(
-      `UPDATE campaigns SET active_encounter_id = NULL, current_mode = 'adventuring' WHERE id = $1`,
-      [campaignId]
-    );
-
-    // Sync final combat HP back to character sheets so post-combat health
-    // reflects actual damage taken.
-    await client.query(
-      `UPDATE characters c
-          SET hp_current = ec.hp_current,
-              hp_temp    = ec.hp_temp,
-              updated_at = NOW()
-         FROM encounter_combatants ec
-        WHERE ec.encounter_id = $1
-          AND ec.character_id = c.id
-          AND ec.character_id IS NOT NULL`,
-      [encounterId]
-    );
-
-    // Compute encounter stats from combatant HP deltas and defeated enemies
-    const { rows: combatants } = await client.query<{
-      id: string; characterId: string | null; type: string;
-      name: string; hpMax: number | null; hpCurrent: number | null; isDefeated: boolean;
-    }>(
-      `SELECT id, character_id AS "characterId", type, name,
-              hp_max AS "hpMax", hp_current AS "hpCurrent", is_defeated AS "isDefeated"
-       FROM encounter_combatants WHERE encounter_id = $1`,
-      [encounterId]
-    );
-    const enemies = combatants.filter((c) => c.type === 'enemy');
-    const totalKills = enemies.filter((e) => e.isDefeated).length;
-    const perCombatant = combatants
-      .filter((c) => c.type !== 'enemy')
-      .map((c) => ({
-        characterId: c.characterId ?? c.id,
-        characterName: c.name,
-        damageDealt: 0,
-        damageTaken: Math.max(0, (c.hpMax ?? 0) - (c.hpCurrent ?? 0)),
-        healingDone: 0,
-        kills: 0,
-      }));
-    const totalDamageTaken = perCombatant.reduce((sum, c) => sum + c.damageTaken, 0);
-    await client.query(
-      `INSERT INTO encounter_stats_summary (encounter_id, per_combatant_stats, totals, computed_at)
-       VALUES ($1, $2::jsonb, $3::jsonb, NOW())
-       ON CONFLICT (encounter_id) DO UPDATE
-         SET per_combatant_stats = $2::jsonb, totals = $3::jsonb, computed_at = NOW()`,
-      [
-        encounterId,
-        JSON.stringify(perCombatant),
-        JSON.stringify({ totalDamageDealt: 0, totalDamageTaken, totalHealingDone: 0, totalKills }),
-      ]
-    );
-
+    const result = await endEncounterInTransaction(client, campaignId, encounterId);
     await client.query('COMMIT');
-    await publish(campaignId, 'encounter.ended', {
-      campaignId,
-      encounterId,
-      endedAt: encounter.endedAt,
+    await publishEncounterEnded(campaignId, encounterId, result, {
+      autoEnded: false,
+      actorUserId: req.user!.userId,
     });
-    await publish(campaignId, 'encounter.phase_changed', {
-      campaignId,
-      encounterId,
-      phase: 'ended',
-      currentTurnCombatantId: null,
-    });
-
-    await emitTimelineEvent({
-      campaignId,
-      category: 'combat',
-      eventType: 'combat_ended',
-      actor: { userId: req.user!.userId },
-      visibility: 'public',
-      originatedVia: 'dm_direct',
-      summary: 'Combat ended.',
-      data: { encounterId },
-    });
-
-    res.json({ ...encounter, status: 'ended', phase: 'ended' });
+    res.json({ ...result, status: 'ended', phase: 'ended' });
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
@@ -1260,7 +1413,7 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
   const body = z.union([
     z.object({
       d20: z.number().int().min(1).max(20),
-      modifier: z.number().int().min(-20).max(20).optional(),
+      modifier: z.number().int().min(-999).max(999).optional(),
     }),
     z.object({ initiative: z.number().int() }),
   ]).parse(req.body);
@@ -1370,9 +1523,9 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
 
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/initiative/prompt-all
 // DM-only. Sends a "Roll for Initiative" dice.prompt (type=initiative) to every
-// player-character combatant in the encounter. Enemies and NPCs are skipped —
-// the DM enters their rolls manually. Each prompt carries combatantId so the
-// InitiativeEntry UI knows which slot to fill.
+// player-controlled combatant: PCs and companions with an assigned player.
+// Unassigned companions stay with enemies/NPCs for the DM's manual roll UI.
+// Each prompt carries combatantId so the InitiativeEntry UI knows which slot to fill.
 router.post('/:encounterId/initiative/prompt-all', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, encounterId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
@@ -1395,6 +1548,10 @@ router.post('/:encounterId/initiative/prompt-all', requireAuth, async (req: Auth
        LEFT JOIN characters ch ON ch.id = ec.character_id
       WHERE ec.encounter_id = $1
         AND ec.type = 'player_character'
+        AND (
+          COALESCE(ch.kind, 'pc') <> 'companion'
+          OR ch.assigned_user_id IS NOT NULL
+        )
         AND COALESCE(ch.assigned_user_id, ch.owner_user_id) IS NOT NULL`,
     [encounterId]
   );
@@ -1659,9 +1816,9 @@ router.post('/:encounterId/combatants/:combatantId/perception-prompt', requireAu
             cm.character_id AS "characterId",
             ch.skills,
             ch.inspiration
-     FROM campaign_members
+     FROM campaign_members cm
      LEFT JOIN characters ch ON ch.id = cm.character_id
-     WHERE campaign_id = $1 AND role = 'player'`,
+     WHERE cm.campaign_id = $1 AND cm.role = 'player'`,
     [campaignId]
   );
   const allowedUserIds = new Set(players.map((player) => player.userId));
@@ -1714,14 +1871,20 @@ router.post('/:encounterId/combatants/:combatantId/perception-check', requireAut
   if (combatant.type !== 'enemy') throw new AppError(400, 'Perception reveal is only valid for enemies');
 
   const dc = combatant.perceptionDc ?? 12;
-  const { rows: [character] } = await query<{ characterId: string }>(
-    `SELECT id AS "characterId"
+  const { rows: [character] } = await query<{
+    characterId: string;
+    skills: Record<string, { mod?: number }> | null;
+  }>(
+    `SELECT id AS "characterId", skills
        FROM characters
       WHERE campaign_id = $1
         AND COALESCE(assigned_user_id, owner_user_id) = $2
       LIMIT 1`,
     [campaignId, req.user!.userId]
   );
+  const perceptionMod = character?.skills && typeof character.skills === 'object'
+    ? Number((character.skills.perception as { mod?: number } | undefined)?.mod ?? 0)
+    : 0;
   const resolvedRoll = await resolveD20WithInspiration({
     campaignId,
     characterId: character?.characterId,
@@ -1733,7 +1896,8 @@ router.post('/:encounterId/combatants/:combatantId/perception-check', requireAut
       originatedVia: 'player_action',
     },
   });
-  const success = resolvedRoll.d20 >= dc;
+  const total = resolvedRoll.d20 + perceptionMod;
+  const success = total >= dc;
 
   if (success) {
     await query(
@@ -1757,7 +1921,7 @@ router.post('/:encounterId/combatants/:combatantId/perception-check', requireAut
   res.json({
     success,
     dc,
-    total: resolvedRoll.d20,
+    total,
     inspirationUsed: resolvedRoll.inspirationUsed,
     inspirationD20: resolvedRoll.inspirationD20,
   });
@@ -2324,7 +2488,7 @@ router.patch('/:encounterId/combatants/:combatantId/stats', requireAuth, async (
   const body = z.object({
     ac: z.number().int().min(0).max(40).optional(),
     hpMax: z.number().int().min(1).max(9999).optional(),
-    initiativeModifier: z.number().int().min(-20).max(20).optional(),
+    initiativeModifier: z.number().int().min(-999).max(999).optional(),
     perceptionDc: z.number().int().min(1).max(40).optional(),
     damageResistances: z.array(z.string()).optional(),
     damageImmunities: z.array(z.string()).optional(),
@@ -2425,16 +2589,18 @@ router.patch('/:encounterId/combatants/:combatantId/hp', requireAuth, async (req
     : combatant.hp_current;
 
   const shouldDefeat = hpCurrent === 0 && combatant.type === 'enemy';
+  const resetDeathSaves = shouldResetDeathSaves(combatant.hp_current, hpCurrent);
 
   const { rows: [updated] } = await query(
     `UPDATE encounter_combatants
      SET hp_current = $1,
          hp_temp = COALESCE($2, hp_temp),
          hp_max = $3,
-         is_defeated = CASE WHEN $5::boolean THEN TRUE ELSE is_defeated END
+         is_defeated = CASE WHEN $5::boolean THEN TRUE ELSE is_defeated END,
+         ${deathSaveResetCase('$6')}
      WHERE id = $4
      RETURNING hp_current AS "hpCurrent", hp_max AS "hpMax", hp_temp AS "hpTemp", is_defeated AS "isDefeated"`,
-    [hpCurrent, body.hpTemp ?? null, hpMax, combatantId, shouldDefeat]
+    [hpCurrent, body.hpTemp ?? null, hpMax, combatantId, shouldDefeat, resetDeathSaves]
   );
 
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(combatantId);
@@ -2457,6 +2623,7 @@ router.patch('/:encounterId/combatants/:combatantId/hp', requireAuth, async (req
   }
   if (shouldDefeat) {
     await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId });
+    void maybeAutoEndIfAllEnemiesDefeated(campaignId, encounterId);
   }
 
   const hpDelta = (combatant.hp_current ?? 0) - hpCurrent;
@@ -2816,11 +2983,13 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     targetId:      z.string().uuid(),
     d20FaceValue:  z.number().int().min(1).max(20),
     d20FaceValue2: z.number().int().min(1).max(20).optional(), // second roll for adv/disadv
-    damageDice:    z.array(z.number().int().min(1)),           // individual die face values
+    damageDice:    z.array(z.number().int().min(1)).optional().default([]),
+    damageTotal:   z.number().int().min(0).optional(),           // manual total (skips dice math)
     damageBonus:   z.number().int().default(0),
     damageType:    z.string().optional(),
     attackBonus:   z.number().int().default(0),
     advantage:     z.enum(['none', 'advantage', 'disadvantage']).default('none'),
+    skipFeatureBonuses: z.boolean().optional().default(false),
   }).parse(req.body);
 
   const { rows: [attacker] } = await query<{ characterId: string | null }>(
@@ -2901,17 +3070,43 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     });
   }
 
-  // Compute raw damage
-  const diceFaces = isCritical
-    ? [...body.damageDice, ...body.damageDice]  // double dice on crit
-    : body.damageDice;
-  let damage = diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus;
+  const awaitingDamage =
+    body.damageTotal === undefined && body.damageDice.length === 0 && body.damageBonus === 0;
+  if (awaitingDamage) {
+    return res.json({
+      hit: true,
+      critical: isCritical,
+      d20,
+      attackTotal,
+      targetAc,
+      awaitingDamage: true,
+      inspirationUsed: roll.inspirationUsed,
+      inspirationD20: roll.inspirationD20,
+    });
+  }
 
-  // Class feature damage bonuses (Rage +2/3/4, etc.)
+  // Compute raw damage
+  let rawDamage: number;
+  let damage: number;
+  if (body.damageTotal !== undefined) {
+    rawDamage = body.damageTotal;
+    damage = body.damageTotal;
+  } else {
+    const diceFaces = isCritical
+      ? [...body.damageDice, ...body.damageDice]  // double dice on crit
+      : body.damageDice;
+    rawDamage = diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus;
+    damage = rawDamage;
+  }
+
+  // Class feature damage bonuses (Rage +2/3/4, etc.) — skipped for manual totals
+  const skipBonuses = body.skipFeatureBonuses || body.damageTotal !== undefined;
   const { activeFeatures: attackerFeatures, characterLevel: attackerLevel } =
     await loadAttackerActiveFeatures(body.attackerId, encounterId);
   const dtype = (body.damageType ?? '').toLowerCase();
-  damage += computeFeatureDamageBonus(attackerFeatures, dtype, attackerLevel, body.targetId);
+  if (!skipBonuses) {
+    damage += computeFeatureDamageBonus(attackerFeatures, dtype, attackerLevel, body.targetId);
+  }
 
   // Damage modifiers: combine static resistances with feature-granted ones (e.g. Rage)
   const resistances:     string[] = [
@@ -2938,14 +3133,16 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
   hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
 
   const shouldDefeat = hpCurrent === 0 && target.type === 'enemy';
+  const resetDeathSaves = shouldResetDeathSaves(target.hpCurrent, hpCurrent);
 
   await query(
     `UPDATE encounter_combatants
        SET hp_current = $1,
            hp_temp = $2,
-           is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END
+           is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END,
+           ${deathSaveResetCase('$5')}
      WHERE id = $3`,
-    [hpCurrent, hpTemp, body.targetId, shouldDefeat]
+    [hpCurrent, hpTemp, body.targetId, shouldDefeat, resetDeathSaves]
   );
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
@@ -2953,7 +3150,7 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
   // error due to a failure in downstream event emission.
   res.json({
     hit: true, critical: isCritical, d20, attackTotal, targetAc,
-    rawDamage: diceFaces.reduce((s, v) => s + v, 0) + body.damageBonus,
+    rawDamage,
     finalDamage: damage, damageType: body.damageType ?? null,
     hpCurrent, hpTemp,
     inspirationUsed: roll.inspirationUsed,
@@ -2983,6 +3180,7 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
     }
     if (shouldDefeat) {
       await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: body.targetId });
+      void maybeAutoEndIfAllEnemiesDefeated(campaignId, encounterId);
     }
 
     if (damage > 0) {
@@ -3322,14 +3520,16 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
   hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
 
   const shouldDefeat = hpCurrent === 0 && target.type === 'enemy';
+  const resetDeathSaves = shouldResetDeathSaves(target.hpCurrent, hpCurrent);
 
   await query(
     `UPDATE encounter_combatants
        SET hp_current = $1,
            hp_temp = $2,
-           is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END
+           is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END,
+           ${deathSaveResetCase('$5')}
      WHERE id = $3`,
-    [hpCurrent, hpTemp, body.targetId, shouldDefeat]
+    [hpCurrent, hpTemp, body.targetId, shouldDefeat, resetDeathSaves]
   );
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
@@ -3357,6 +3557,7 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
     await publish(campaignId, 'combatant.defeated', {
       campaignId, encounterId, combatantId: body.targetId,
     });
+    void maybeAutoEndIfAllEnemiesDefeated(campaignId, encounterId);
   }
 
   if (damage > 0) {
@@ -3588,10 +3789,14 @@ router.post('/:encounterId/combatants/:combatantId/use-item', requireAuth, async
       const hpCurrent = targetRow.hpCurrent ?? 0;
       const newHp = hpMax > 0 ? Math.min(hpMax, hpCurrent + healRoll) : hpCurrent + healRoll;
       healedAmount = newHp - hpCurrent;
+      const resetDeathSaves = shouldResetDeathSaves(hpCurrent, newHp);
 
       await client.query(
-        `UPDATE encounter_combatants SET hp_current = $1 WHERE id = $2`,
-        [newHp, healTargetId]
+        `UPDATE encounter_combatants
+            SET hp_current = $1,
+                ${deathSaveResetCase('$3')}
+          WHERE id = $2`,
+        [newHp, healTargetId, resetDeathSaves]
       );
 
       hpAfter = { hpCurrent: newHp, hpMax, hpTemp: targetRow.hpTemp };
@@ -3695,6 +3900,9 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       damageType:     z.string().min(1),
       savedTargetIds: z.array(z.string().uuid()).optional(),
     }).optional(),
+    manualHeal: z.object({
+      total: z.number().int().min(0),
+    }).optional(),
   }).parse(req.body);
 
   const { rows: [combatant] } = await query<{
@@ -3779,6 +3987,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       inspirationD20?: number | null;
     };
     const outcomes: TargetOutcome[] = [];
+    let enemyDefeatedThisCast = false;
 
     async function applyDamage(targetId: string, amount: number, damageType: string) {
       const { rows: [tgt] } = await client.query<{
@@ -3812,12 +4021,14 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       hpTemp -= absorbed;
       hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
       const shouldDefeat = hpCurrent === 0 && tgt.type === 'enemy';
+      const resetDeathSaves = shouldResetDeathSaves(tgt.hpCurrent, hpCurrent);
       await client.query(
         `UPDATE encounter_combatants
             SET hp_current = $1, hp_temp = $2,
-                is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END
+                is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END,
+                ${deathSaveResetCase('$5')}
           WHERE id = $3`,
-        [hpCurrent, hpTemp, targetId, shouldDefeat]
+        [hpCurrent, hpTemp, targetId, shouldDefeat, resetDeathSaves]
       );
       await publish(campaignId, 'combatant.hp_updated', {
         campaignId, encounterId, combatantId: targetId,
@@ -3828,6 +4039,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
         await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: targetId });
       }
       if (shouldDefeat) {
+        enemyDefeatedThisCast = true;
         await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: targetId });
       }
       if (damage > 0) {
@@ -3849,9 +4061,13 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       const hpCurrent = tgt.hpCurrent ?? 0;
       const newHp = hpMax > 0 ? Math.min(hpMax, hpCurrent + amount) : hpCurrent + amount;
       const delta = newHp - hpCurrent;
+      const resetDeathSaves = shouldResetDeathSaves(hpCurrent, newHp);
       await client.query(
-        `UPDATE encounter_combatants SET hp_current = $1 WHERE id = $2`,
-        [newHp, targetId]
+        `UPDATE encounter_combatants
+            SET hp_current = $1,
+                ${deathSaveResetCase('$3')}
+          WHERE id = $2`,
+        [newHp, targetId, resetDeathSaves]
       );
       await publish(campaignId, 'combatant.hp_updated', {
         campaignId, encounterId, combatantId: targetId,
@@ -3998,6 +4214,11 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
         const applied = await applyDamage(targetId, amount, damageType);
         outcomes.push({ targetId, damage: applied });
       }
+    } else if (body.manualHeal && body.targetIds && body.targetIds.length > 0) {
+      for (const targetId of body.targetIds) {
+        const delta = await applyHeal(targetId, body.manualHeal.total);
+        outcomes.push({ targetId, healed: delta });
+      }
     }
 
 
@@ -4015,6 +4236,10 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     }
 
     await client.query('COMMIT');
+
+    if (enemyDefeatedThisCast) {
+      void maybeAutoEndIfAllEnemiesDefeated(campaignId, encounterId);
+    }
 
     // Notify all clients that this character's resources changed so the
     // character sheet refreshes its spell slot pips in real time.
