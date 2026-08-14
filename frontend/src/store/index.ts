@@ -88,7 +88,7 @@ interface DndStore {
     sessionId?: string | null;
   }) => void;
   setMode: (mode: CampaignMode | null, encounterId?: string | null) => void;
-  advanceTurn: (combatantId: string, round: number) => void;
+  advanceTurn: (combatantId: string | null, round: number) => void;
   setEncounterPhase: (phase: EncounterPhase | null, currentTurnCombatantId?: string | null) => void;
   battleEndSummary: BattleEndSummary | null;
   setBattleEndSummary: (summary: BattleEndSummary | null) => void;

@@ -11,9 +11,12 @@ import { EndEncounterButton } from './EndEncounterButton';
 import { RollInitiativePanel } from './RollInitiativePanel';
 import { DmEnemyActionPanel } from './DmEnemyActionPanel';
 import { PlayerTurnActions } from '@/components/combat/PlayerTurnActions';
+import { AddCombatantsDialog } from './AddCombatantsDialog';
+import { EnemyInitiativeDialog } from './EnemyInitiativeDialog';
+import { isManualInitiativeCombatant } from '@/components/combat/initiativeGrouping';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
-import { Swords, SkipForward, PlayCircle, ChevronDown, ChevronUp, MessageCircle } from 'lucide-react';
+import { Swords, SkipForward, PlayCircle, ChevronDown, ChevronUp, MessageCircle, UserPlus } from 'lucide-react';
 import type { EncounterDetail } from '@/components/combat/CombatView';
 
 interface DmCombatPanelProps {
@@ -28,6 +31,10 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
   const setDmAssistTab = useDndStore((s) => s.setDmAssistTab);
   const [pcActionSheetOpen, setPcActionSheetOpen] = useState(false);
   const [scenePanelOpen, setScenePanelOpen] = useState(false);
+  const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [enemyInitOpen, setEnemyInitOpen] = useState(false);
+  /** After a mid-battle add, open enemy initiative once the roster refetch lands. */
+  const [pendingEnemyInit, setPendingEnemyInit] = useState(false);
 
   // Load encounter data
   const { data: encounter, isLoading, isError } = useQuery<EncounterDetail>({
@@ -52,14 +59,29 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
   const storeRound = useDndStore((s) => s.currentRound);
 
   useEffect(() => {
-    if (
-      serverTurnId &&
-      serverRound !== undefined &&
-      (serverTurnId !== storeTurnId || serverRound !== storeRound)
-    ) {
-      advanceTurn(serverTurnId, serverRound);
+    if (serverRound === undefined) return;
+    if (serverTurnId !== storeTurnId || serverRound !== storeRound) {
+      advanceTurn(serverTurnId ?? null, serverRound);
     }
   }, [serverTurnId, serverRound, storeTurnId, storeRound, advanceTurn]);
+
+  // After mid-battle adds, once encounter data refreshes with pending manual
+  // initiative rows, open the enemy initiative dialog.
+  useEffect(() => {
+    if (!pendingEnemyInit || !encounter) return;
+    const pendingManual = encounter.combatants.some(
+      (c) => isManualInitiativeCombatant(c, currentUserId) && c.initiative === null
+    );
+    if (pendingManual) {
+      setEnemyInitOpen(true);
+      setPendingEnemyInit(false);
+    } else {
+      // Refetch may not have landed yet; keep waiting briefly via next render.
+      // If nothing is pending after data is present, clear the flag.
+      const stillLoading = encounter.combatants.length === 0;
+      if (!stillLoading) setPendingEnemyInit(false);
+    }
+  }, [pendingEnemyInit, encounter, currentUserId]);
 
   // Next turn mutation
   const nextTurnMutation = useMutation({
@@ -84,6 +106,26 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
       });
     },
   });
+
+  async function handleCombatantsAdded(result: {
+    addedParty: boolean;
+    addedEnemies: boolean;
+  }) {
+    // Prompt player-controlled combatants (existing + new) that still need a roll.
+    if (result.addedParty) {
+      try {
+        await encounters.promptInitiativeAll(campaignId, encounterId);
+      } catch {
+        // Non-fatal — DM can re-prompt from the initiative panel.
+      }
+    }
+    if (result.addedEnemies) {
+      setPendingEnemyInit(true);
+    }
+    await queryClient.invalidateQueries({
+      queryKey: queryKeys.encounters.detail(campaignId, encounterId),
+    });
+  }
 
   if (isLoading) {
     return (
@@ -286,12 +328,25 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
         <p className="text-xs text-red-400 text-center">Failed to advance turn.</p>
       )}
 
-      {/* DM combatant controls — hidden during rolling phase */}
-      {!isRolling && combatantRows.length > 0 && (
-        <section>
-          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide mb-2">
+      {/* DM combatant controls — available during rolling so the DM can
+          drop someone before the first turn, and mid-battle for removals. */}
+      <section className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
             Combatant Controls
           </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 text-xs"
+            onClick={() => setAddDialogOpen(true)}
+          >
+            <UserPlus size={12} />
+            Add to battle
+          </Button>
+        </div>
+        {combatantRows.length > 0 ? (
           <div className="space-y-2">
             {combatantRows.map((combatant) => (
               <DmCombatantRow
@@ -310,8 +365,34 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
               />
             ))}
           </div>
-        </section>
-      )}
+        ) : (
+          <p className="text-xs text-muted-foreground">No combatants yet.</p>
+        )}
+      </section>
+
+      <AddCombatantsDialog
+        open={addDialogOpen}
+        onOpenChange={setAddDialogOpen}
+        campaignId={campaignId}
+        encounterId={encounterId}
+        combatants={encounter.combatants}
+        onAdded={handleCombatantsAdded}
+      />
+
+      <EnemyInitiativeDialog
+        campaignId={campaignId}
+        encounterId={encounterId}
+        combatants={
+          // Mid-battle adds: only prompt combatants still missing a roll.
+          // (Start-of-combat flow uses RollInitiativePanel's own dialog.)
+          encounter.combatants.filter(
+            (c) => isManualInitiativeCombatant(c, currentUserId) && c.initiative === null
+          )
+        }
+        dmUserId={currentUserId}
+        open={enemyInitOpen}
+        onOpenChange={setEnemyInitOpen}
+      />
 
       {/* End encounter */}
       <EndEncounterButton campaignId={campaignId} encounterId={encounterId} />

@@ -109,6 +109,19 @@ function conSaveModifierFromSheet(row: {
   return conMod;
 }
 
+/** Recompute turn_order for every combatant in the encounter by initiative DESC. */
+async function recomputeTurnOrder(runner: Runnable, encounterId: string): Promise<void> {
+  await runner.query(
+    `UPDATE encounter_combatants ec SET turn_order = sub.rn
+       FROM (
+         SELECT id, ROW_NUMBER() OVER (ORDER BY initiative DESC NULLS LAST, id) AS rn
+           FROM encounter_combatants WHERE encounter_id = $1
+       ) sub
+      WHERE ec.id = sub.id`,
+    [encounterId]
+  );
+}
+
 // If every non-defeated combatant has an initiative, flip the encounter phase
 // from 'rolling_initiative' to 'active', seed current_turn_combatant_id to the
 // highest-initiative row, and publish phase_changed + turn_advanced.
@@ -140,15 +153,7 @@ async function maybeAutoAdvanceToActive(
 
   // Recompute turn_order by initiative DESC so the top of the list is the
   // first active combatant.
-  await runner.query(
-    `UPDATE encounter_combatants ec SET turn_order = sub.rn
-       FROM (
-         SELECT id, ROW_NUMBER() OVER (ORDER BY initiative DESC NULLS LAST, id) AS rn
-           FROM encounter_combatants WHERE encounter_id = $1 AND is_defeated = FALSE
-       ) sub
-      WHERE ec.id = sub.id`,
-    [encounterId]
-  );
+  await recomputeTurnOrder(runner, encounterId);
 
   const { rows: [first] } = await runner.query<{ id: string }>(
     `SELECT id FROM encounter_combatants
@@ -1266,6 +1271,8 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
     npcId:                  z.string().uuid().optional(),
     name:                   z.string().max(100).optional(),
     hpMax:                  z.number().int().min(1).optional(),
+    hpCurrent:              z.number().int().min(0).optional(),
+    hpTemp:                 z.number().int().min(0).optional(),
     ac:                     z.number().int().optional(),
     initiativeModifier:     z.number().int().optional(),
     damageResistances:      z.array(z.string()).optional(),
@@ -1277,8 +1284,28 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
 
   if (role !== 'dm' && body.type !== 'player_character') throw new AppError(403, 'Players can only add themselves');
 
+  const { rows: [enc] } = await query<{ status: string; phase: string }>(
+    `SELECT status, phase FROM encounters WHERE id = $1 AND campaign_id = $2`,
+    [encounterId, campaignId]
+  );
+  if (!enc) throw new AppError(404, 'Encounter not found');
+  if (enc.status !== 'active' || enc.phase === 'ended') {
+    throw new AppError(409, 'Cannot add combatants to an ended encounter');
+  }
+
+  if (body.characterId) {
+    const { rows: [dup] } = await query<{ id: string }>(
+      `SELECT id FROM encounter_combatants
+        WHERE encounter_id = $1 AND character_id = $2`,
+      [encounterId, body.characterId]
+    );
+    if (dup) throw new AppError(409, 'Character is already in this encounter');
+  }
+
   let name = body.name;
   let hpMax = body.hpMax;
+  let hpCurrent = body.hpCurrent;
+  let hpTemp = body.hpTemp ?? 0;
   let ac = body.ac;
   let initiativeModifier = body.initiativeModifier ?? 0;
   let damageResistances = body.damageResistances ?? [];
@@ -1286,10 +1313,12 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
   let damageVulnerabilities = body.damageVulnerabilities ?? [];
   let perceptionDc = body.perceptionDc ?? null;
   let profile = body.profile ?? {};
-  if (body.characterId && !name) {
+  if (body.characterId) {
     const { rows: [ch] } = await query<{
       name: string;
+      hp_current: number | null;
       hp_max: number | null;
+      hp_temp: number | null;
       ac: number | null;
       initiative_modifier: number | null;
       damage_resistances: string[] | null;
@@ -1302,14 +1331,22 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
       speeds: Record<string, unknown> | null;
       spellcasting: unknown;
     }>(
-      `SELECT name, hp_max, ac, initiative_modifier, damage_resistances, damage_immunities, damage_vulnerabilities,
+      `SELECT name, hp_current, hp_max, hp_temp, ac, initiative_modifier,
+              damage_resistances, damage_immunities, damage_vulnerabilities,
               passive_perception, passive_insight, passive_investigation, senses, speeds, spellcasting
        FROM characters WHERE id = $1`,
       [body.characterId]
     );
     if (ch) {
-      name = ch.name;
+      name = name ?? ch.name;
       hpMax = hpMax ?? ch.hp_max ?? undefined;
+      // Late joiners keep their current sheet HP — do not heal to max.
+      if (hpCurrent === undefined) {
+        hpCurrent = ch.hp_current ?? ch.hp_max ?? undefined;
+      }
+      if (body.hpTemp === undefined) {
+        hpTemp = ch.hp_temp ?? 0;
+      }
       ac = ac ?? ch.ac ?? undefined;
       initiativeModifier = body.initiativeModifier ?? ch.initiative_modifier ?? 0;
       damageResistances = body.damageResistances ?? ch.damage_resistances ?? [];
@@ -1363,35 +1400,207 @@ router.post('/:encounterId/combatants', requireAuth, async (req: AuthRequest, re
 
   if (!name) throw new AppError(400, 'name required');
 
-  const { rows: [combatant] } = await query(
-    `INSERT INTO encounter_combatants
-       (encounter_id, character_id, type, name, hp_current, hp_max, ac, initiative_modifier,
-        damage_resistances, damage_immunities, damage_vulnerabilities, ac_visible, profile, perception_dc)
-     VALUES ($1,$2,$3,$4,$5,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-     RETURNING id AS "combatantId", name, type, hp_current AS "hpCurrent", hp_max AS "hpMax", ac, ac_visible AS "acVisible", profile, perception_dc AS "perceptionDc"`,
-    [
-      encounterId, body.characterId ?? null, body.type, name, hpMax ?? null,
-      ac ?? null, initiativeModifier,
-      damageResistances,
-      damageImmunities,
-      damageVulnerabilities,
-      body.type !== 'enemy',
-      profile,
-      perceptionDc,
-    ]
-  );
+  // Enemies/NPCs without an explicit current HP start at max.
+  const resolvedHpMax = hpMax ?? null;
+  const resolvedHpCurrent = hpCurrent ?? resolvedHpMax;
 
-  await publish(campaignId, 'encounter.combatant_added', { campaignId, encounterId, combatant });
-  res.status(201).json(combatant);
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const { rows: [combatant] } = await client.query(
+      `INSERT INTO encounter_combatants
+         (encounter_id, character_id, type, name, hp_current, hp_max, hp_temp, ac, initiative_modifier,
+          damage_resistances, damage_immunities, damage_vulnerabilities, ac_visible, profile, perception_dc)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       RETURNING id AS "combatantId", name, type, hp_current AS "hpCurrent", hp_max AS "hpMax",
+                 hp_temp AS "hpTemp", ac, ac_visible AS "acVisible", profile, perception_dc AS "perceptionDc"`,
+      [
+        encounterId, body.characterId ?? null, body.type, name,
+        resolvedHpCurrent, resolvedHpMax, hpTemp,
+        ac ?? null, initiativeModifier,
+        damageResistances,
+        damageImmunities,
+        damageVulnerabilities,
+        body.type !== 'enemy',
+        profile,
+        perceptionDc,
+      ]
+    );
+
+    await recomputeTurnOrder(client, encounterId);
+    // Do not steal the current turn. If still rolling, removing the last
+    // pending roll elsewhere (or this add completing the roster) can advance.
+    if (enc.phase === 'rolling_initiative') {
+      await maybeAutoAdvanceToActive(client, campaignId, encounterId);
+    }
+
+    await client.query('COMMIT');
+
+    await publish(campaignId, 'encounter.combatant_added', { campaignId, encounterId, combatant });
+    res.status(201).json(combatant);
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 // DELETE /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId
 router.delete('/:encounterId/combatants/:combatantId', requireAuth, async (req: AuthRequest, res: Response) => {
   const { campaignId, encounterId, combatantId } = req.params;
   await assertRole(req.user!.userId, campaignId, 'dm');
-  await query(`DELETE FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`, [combatantId, encounterId]);
-  await publish(campaignId, 'encounter.combatant_removed', { campaignId, encounterId, combatantId });
-  res.status(204).send();
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const { rows: [enc] } = await client.query<{
+      status: string;
+      phase: string;
+      currentId: string | null;
+      round: number;
+    }>(
+      `SELECT status, phase,
+              current_turn_combatant_id AS "currentId",
+              current_round AS "round"
+         FROM encounters WHERE id = $1 AND campaign_id = $2`,
+      [encounterId, campaignId]
+    );
+    if (!enc) throw new AppError(404, 'Encounter not found');
+
+    const { rows: [existing] } = await client.query<{ id: string; name: string }>(
+      `SELECT id, name FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
+      [combatantId, encounterId]
+    );
+    if (!existing) throw new AppError(404, 'Combatant not found');
+
+    const removingCurrent = enc.currentId === combatantId;
+    let nextCombatantId: string | null = null;
+    let nextName: string | null = null;
+    let newRound = enc.round;
+
+    if (removingCurrent && enc.phase === 'active') {
+      // Same wrap/round rules as turn/next, excluding the combatant being removed
+      // and anyone still waiting on initiative.
+      const { rows: combatants } = await client.query<{ id: string; name: string }>(
+        `SELECT id, name FROM encounter_combatants
+          WHERE encounter_id = $1
+            AND is_defeated = FALSE
+            AND initiative IS NOT NULL
+            AND id <> $2
+          ORDER BY turn_order NULLS LAST`,
+        [encounterId, combatantId]
+      );
+      if (combatants.length > 0) {
+        // Prefer the combatant that would have been next after the removed one
+        // in the pre-delete order (including the removed row for indexing).
+        const { rows: fullOrder } = await client.query<{ id: string }>(
+          `SELECT id FROM encounter_combatants
+            WHERE encounter_id = $1 AND is_defeated = FALSE AND initiative IS NOT NULL
+            ORDER BY turn_order NULLS LAST`,
+          [encounterId]
+        );
+        const currentIdx = fullOrder.findIndex((c) => c.id === combatantId);
+        const remaining = fullOrder.filter((c) => c.id !== combatantId);
+        if (remaining.length > 0) {
+          const nextIdx = currentIdx === -1
+            ? 0
+            : currentIdx % remaining.length; // after removal, old currentIdx points at former next
+          nextCombatantId = remaining[nextIdx].id;
+          nextName = combatants.find((c) => c.id === nextCombatantId)?.name
+            ?? remaining[nextIdx].id;
+          // Round increments when wrapping past the end of the list.
+          if (currentIdx !== -1 && currentIdx === fullOrder.length - 1) {
+            newRound = enc.round + 1;
+          }
+        }
+      }
+    }
+
+    await client.query(
+      `DELETE FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
+      [combatantId, encounterId]
+    );
+
+    await recomputeTurnOrder(client, encounterId);
+
+    if (removingCurrent) {
+      await client.query(
+        `UPDATE encounters
+            SET current_turn_combatant_id = $1,
+                current_round = $2
+          WHERE id = $3`,
+        [nextCombatantId, newRound, encounterId]
+      );
+      if (nextCombatantId) {
+        await client.query(
+          `UPDATE encounter_combatants
+              SET action_used = FALSE,
+                  bonus_action_used = FALSE,
+                  reaction_used = FALSE,
+                  movement_used_ft = 0
+            WHERE id = $1`,
+          [nextCombatantId]
+        );
+      }
+    }
+
+    if (enc.phase === 'rolling_initiative') {
+      await maybeAutoAdvanceToActive(client, campaignId, encounterId);
+    }
+
+    await client.query('COMMIT');
+
+    await publish(campaignId, 'encounter.combatant_removed', { campaignId, encounterId, combatantId });
+    if (removingCurrent && enc.phase === 'active' && nextCombatantId) {
+      await publish(campaignId, 'encounter.turn_advanced', {
+        campaignId,
+        encounterId,
+        round: newRound,
+        currentRound: newRound,
+        combatantId: nextCombatantId,
+        currentTurnCombatantId: nextCombatantId,
+      });
+      await emitTimelineEvent({
+        campaignId,
+        category: 'combat',
+        eventType: 'turn_advanced',
+        actor: { userId: req.user!.userId, combatantId: nextCombatantId },
+        visibility: 'public',
+        originatedVia: 'dm_direct',
+        summary: `Turn advanced to ${nextName ?? 'next combatant'} after removal.`,
+        data: {
+          encounterId,
+          round: newRound,
+          currentTurnCombatantId: nextCombatantId,
+          removedCombatantId: combatantId,
+        },
+        refs: [
+          { entityType: 'encounter', entityId: encounterId, label: 'encounter' },
+          { entityType: 'combatant', entityId: nextCombatantId, label: 'active combatant' },
+        ],
+      });
+    } else if (removingCurrent && enc.phase === 'active' && !nextCombatantId) {
+      // Cleared the turn pointer; clients will refresh via combatant_removed.
+      await publish(campaignId, 'encounter.turn_advanced', {
+        campaignId,
+        encounterId,
+        round: newRound,
+        currentRound: newRound,
+        combatantId: null,
+        currentTurnCombatantId: null,
+      });
+    }
+
+    res.status(204).send();
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
 });
 
 // PATCH /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/initiative
@@ -1480,13 +1689,7 @@ router.patch('/:encounterId/combatants/:combatantId/initiative', requireAuth, as
       [initiative, d20, modifier, combatantId, encounterId]
     );
 
-    await client.query(
-      `UPDATE encounter_combatants ec SET turn_order = sub.rn
-         FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY initiative DESC NULLS LAST, id) AS rn
-                 FROM encounter_combatants WHERE encounter_id = $1) sub
-        WHERE ec.id = sub.id`,
-      [encounterId]
-    );
+    await recomputeTurnOrder(client, encounterId);
 
     const advance = await maybeAutoAdvanceToActive(client, campaignId, encounterId);
 
@@ -1698,13 +1901,7 @@ router.post('/:encounterId/initiative/bulk', requireAuth, async (req: AuthReques
       applied.push({ combatantId: roll.combatantId, initiative, d20, modifier });
     }
 
-    await client.query(
-      `UPDATE encounter_combatants ec SET turn_order = sub.rn
-         FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY initiative DESC NULLS LAST, id) AS rn
-                 FROM encounter_combatants WHERE encounter_id = $1) sub
-        WHERE ec.id = sub.id`,
-      [encounterId]
-    );
+    await recomputeTurnOrder(client, encounterId);
 
     const advance = await maybeAutoAdvanceToActive(client, campaignId, encounterId);
 
@@ -1952,10 +2149,12 @@ router.post('/:encounterId/turn/next', requireAuth, async (req: AuthRequest, res
     if (!c) throw new AppError(403, 'Not your turn');
   }
 
-  // Find next combatant in turn order
+  // Find next combatant in turn order. Late joiners with null initiative stay
+  // out of the cycle until they roll.
   const { rows: combatants } = await query(
     `SELECT id, name, turn_order FROM encounter_combatants
-     WHERE encounter_id = $1 AND is_defeated = false ORDER BY turn_order NULLS LAST`,
+     WHERE encounter_id = $1 AND is_defeated = false AND initiative IS NOT NULL
+     ORDER BY turn_order NULLS LAST`,
     [encounterId]
   );
 

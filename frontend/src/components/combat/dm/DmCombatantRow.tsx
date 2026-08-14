@@ -106,6 +106,16 @@ export function DmCombatantRow({
     },
   });
 
+  function handleRemoveClick() {
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(`Remove ${combatant.name} from this battle?`)
+    ) {
+      return;
+    }
+    removeCombatantMutation.mutate();
+  }
+
   const perceptionPromptMutation = useMutation({
     mutationFn: (args: { userIds: string[]; dc?: number }) =>
       encounters.perceptionPrompt(campaignId, encounterId, combatant.combatantId, args),
@@ -294,7 +304,7 @@ export function DmCombatantRow({
           {/* Remove button */}
           <button
             title="Remove combatant"
-            onClick={() => removeCombatantMutation.mutate()}
+            onClick={handleRemoveClick}
             disabled={removeCombatantMutation.isPending}
             className="p-0.5 rounded hover:bg-red-900/50 text-zinc-500 hover:text-red-400 transition-colors disabled:opacity-50"
           >

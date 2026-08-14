@@ -43,10 +43,24 @@ function dispatch(ev: AppSyncEvent) {
 
     // Turn advanced in encounter
     case 'encounter.turn_advanced': {
-      store.advanceTurn(
-        ((ev.payload.combatantId as string) ?? (ev.payload.currentTurnCombatantId as string)),
-        ((ev.payload.round as number) ?? (ev.payload.currentRound as number)),
-      );
+      const nextId =
+        (ev.payload.currentTurnCombatantId as string | null | undefined) ??
+        (ev.payload.combatantId as string | null | undefined) ??
+        null;
+      const nextRound =
+        (ev.payload.currentRound as number | undefined) ??
+        (ev.payload.round as number | undefined);
+      if (typeof nextRound === 'number') {
+        store.advanceTurn(nextId, nextRound);
+      }
+      if (ev.payload.encounterId) {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.encounters.detail(
+            campaignId,
+            ev.payload.encounterId as string,
+          ),
+        });
+      }
       break;
     }
 
@@ -120,6 +134,17 @@ function dispatch(ev: AppSyncEvent) {
     }
 
     case 'encounter.initiative_set': {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.encounters.detail(
+          campaignId,
+          ev.payload.encounterId as string,
+        ),
+      });
+      break;
+    }
+
+    case 'encounter.combatant_added':
+    case 'encounter.combatant_removed': {
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(
           campaignId,
