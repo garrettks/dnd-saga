@@ -398,7 +398,7 @@ function CustomActionDialog({ open, onClose, campaignId, characterId, character,
               />
             </div>
             <div>
-              <label className={labelClass}>Uses</label>
+              <label className={labelClass}>Costs</label>
               <select
                 className={selectClass}
                 value={form.actionSlot}
