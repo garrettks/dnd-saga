@@ -1,7 +1,7 @@
 'use client';
 
 import { motion } from 'framer-motion';
-import { Shield, Focus } from 'lucide-react';
+import { Shield, Focus, UserMinus } from 'lucide-react';
 import { HpBar } from './HpBar';
 import { DeathSaveTracker } from './DeathSaveTracker';
 import { ConditionIcons } from './ConditionIcons';
@@ -57,6 +57,9 @@ interface CombatantCardProps {
   isActive: boolean;
   isCurrentPlayer: boolean;
   onEndTurn?: () => void;
+  /** DM-only: drop this combatant from the encounter. */
+  onRemove?: () => void;
+  removing?: boolean;
 }
 
 export function CombatantCard({
@@ -64,6 +67,8 @@ export function CombatantCard({
   isActive,
   isCurrentPlayer,
   onEndTurn,
+  onRemove,
+  removing,
 }: CombatantCardProps) {
   const isEnemy = combatant.type === 'enemy';
   const isPlayer = combatant.type === 'player' || combatant.type === 'player_character';
@@ -135,6 +140,18 @@ export function CombatantCard({
             <Badge className="bg-amber-900 text-amber-300 border-amber-700 text-xs px-1.5 py-0">
               Active
             </Badge>
+          )}
+
+          {onRemove && (
+            <button
+              type="button"
+              title={`Remove ${combatant.name} from battle`}
+              onClick={onRemove}
+              disabled={removing}
+              className="p-0.5 rounded hover:bg-red-900/50 text-zinc-500 hover:text-red-400 transition-colors disabled:opacity-50"
+            >
+              <UserMinus size={14} />
+            </button>
           )}
         </div>
       </div>
@@ -216,7 +233,7 @@ export function CombatantCard({
           onClick={onEndTurn}
           className="mt-1 w-full rounded-lg bg-amber-600 hover:bg-amber-500 active:bg-amber-700 text-white text-sm font-semibold py-1.5 transition-colors"
         >
-          End Turn
+          End {combatant.name}&apos;s turn
         </button>
       )}
     </motion.div>

@@ -11,8 +11,12 @@ import { EditCombatantStatsDialog } from './EditCombatantStatsDialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Shield, Eye, EyeOff, X, Plus, Zap, Sliders, Star } from 'lucide-react';
+import { Shield, Eye, EyeOff, UserMinus, Plus, Zap, Sliders, Star } from 'lucide-react';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
+import {
+  confirmRemoveFromBattle,
+  useRemoveFromBattle,
+} from './useRemoveFromBattle';
 
 interface DmCombatantRowProps {
   combatant: EncounterCombatant;
@@ -96,24 +100,11 @@ export function DmCombatantRow({
     },
   });
 
-  const removeCombatantMutation = useMutation({
-    mutationFn: () =>
-      encounters.removeCombatant(campaignId, encounterId, combatant.combatantId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.encounters.detail(campaignId, encounterId),
-      });
-    },
-  });
+  const removeCombatantMutation = useRemoveFromBattle(campaignId, encounterId);
 
   function handleRemoveClick() {
-    if (
-      typeof window !== 'undefined' &&
-      !window.confirm(`Remove ${combatant.name} from this battle?`)
-    ) {
-      return;
-    }
-    removeCombatantMutation.mutate();
+    if (!confirmRemoveFromBattle(combatant.name)) return;
+    removeCombatantMutation.mutate(combatant.combatantId);
   }
 
   const perceptionPromptMutation = useMutation({
@@ -301,14 +292,14 @@ export function DmCombatantRow({
             <Sliders size={14} />
           </button>
 
-          {/* Remove button */}
+          {/* Remove from battle */}
           <button
-            title="Remove combatant"
+            title="Remove from battle"
             onClick={handleRemoveClick}
             disabled={removeCombatantMutation.isPending}
             className="p-0.5 rounded hover:bg-red-900/50 text-zinc-500 hover:text-red-400 transition-colors disabled:opacity-50"
           >
-            <X size={14} />
+            <UserMinus size={14} />
           </button>
         </div>
       </div>
@@ -564,7 +555,7 @@ export function DmCombatantRow({
       </details>
 
       {removeCombatantMutation.isError && (
-        <p className="text-xs text-red-400">Failed to remove combatant.</p>
+        <p className="text-xs text-red-400">Failed to remove from battle.</p>
       )}
 
       <ConditionPicker

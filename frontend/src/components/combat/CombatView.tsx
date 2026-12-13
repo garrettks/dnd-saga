@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
 import { encounters } from '@/lib/api';
@@ -100,12 +100,29 @@ function buildInitiativePrompt(
   };
 }
 
+interface TurnHandoff {
+  endedId: string;
+  endedName: string;
+  nextId: string;
+  nextName: string;
+  nextKind: 'pc' | 'companion' | null;
+  round: number;
+}
+
 export function CombatView() {
   const { campaignMode, activeEncounterId, activeCampaignId, advanceTurn, currentUser } =
     useDndStore();
   const activeDicePrompt = useDndStore((s) => s.activeDicePrompt);
   const setDicePrompt = useDndStore((s) => s.setDicePrompt);
   const [actionSheetOpen, setActionSheetOpen] = useState(false);
+  const [handoff, setHandoff] = useState<TurnHandoff | null>(null);
+  const [startedAfter, setStartedAfter] = useState<{
+    combatantId: string;
+    endedName: string;
+  } | null>(null);
+  // Set synchronously when a same-player handoff begins so the auto-open
+  // effect does not immediately pop the next action sheet.
+  const handoffGuardRef = useRef(false);
 
   const enabled =
     campaignMode === 'combat' &&
@@ -170,8 +187,30 @@ export function CombatView() {
     ? `${encounter?.currentRound ?? 0}:${encounter?.currentTurnCombatantId ?? ''}`
     : '';
   useEffect(() => {
-    if (turnKey) setActionSheetOpen(true);
+    if (!turnKey || handoffGuardRef.current) return;
+    setActionSheetOpen(true);
   }, [turnKey]);
+
+  useEffect(() => {
+    if (!handoff || !currentTurnFromServer) return;
+    if (
+      currentTurnFromServer !== handoff.nextId &&
+      currentTurnFromServer !== handoff.endedId
+    ) {
+      handoffGuardRef.current = false;
+      setHandoff(null);
+    }
+  }, [currentTurnFromServer, handoff]);
+
+  useEffect(() => {
+    if (!startedAfter) return;
+    if (
+      currentTurnFromServer &&
+      currentTurnFromServer !== startedAfter.combatantId
+    ) {
+      setStartedAfter(null);
+    }
+  }, [currentTurnFromServer, startedAfter]);
 
   // All combatants this viewer controls (PC + assigned companions).
   const myCombatants =
@@ -265,6 +304,74 @@ export function CombatView() {
     );
   }
 
+  function isControlledByMe(combatant: EncounterCombatant | undefined): boolean {
+    return (
+      !!combatant &&
+      combatant.type === 'player_character' &&
+      !!currentUser?.userId &&
+      combatant.userId === currentUser.userId &&
+      !combatant.isDefeated
+    );
+  }
+
+  function handleTurnAdvanced(info: {
+    endedCombatantId: string;
+    endedName: string;
+    nextCombatantId: string;
+    round: number;
+  }) {
+    if (!encounter) return;
+    const ended = encounter.combatants.find(
+      (c) => c.combatantId === info.endedCombatantId
+    );
+    const next = encounter.combatants.find(
+      (c) => c.combatantId === info.nextCombatantId
+    );
+    if (
+      !isControlledByMe(ended) ||
+      !isControlledByMe(next) ||
+      ended!.combatantId === next!.combatantId
+    ) {
+      handoffGuardRef.current = false;
+      setHandoff(null);
+      return;
+    }
+    handoffGuardRef.current = true;
+    setActionSheetOpen(false);
+    setStartedAfter(null);
+    setHandoff({
+      endedId: ended!.combatantId,
+      endedName: info.endedName,
+      nextId: next!.combatantId,
+      nextName: next!.name,
+      nextKind: next!.characterKind ?? null,
+      round: info.round,
+    });
+  }
+
+  function beginHandoffTurn() {
+    if (!handoff) return;
+    setStartedAfter({
+      combatantId: handoff.nextId,
+      endedName: handoff.endedName,
+    });
+    handoffGuardRef.current = false;
+    setHandoff(null);
+    setActionSheetOpen(true);
+  }
+
+  const actingCombatant = startedAfter
+    ? encounter.combatants.find((c) => c.combatantId === startedAfter.combatantId) ??
+      activeCombatant
+    : activeCombatant;
+  const showHandoff = !!handoff;
+  const turnNote =
+    startedAfter &&
+    actingCombatant &&
+    actingCombatant.combatantId === startedAfter.combatantId
+      ? `${startedAfter.endedName}'s turn has ended. ${actingCombatant.name} is starting a new turn with a fresh action, bonus action, and movement.`
+      : undefined;
+
   return (
     <div className="flex-1 flex flex-col overflow-hidden min-h-0">
       {/* Round counter header */}
@@ -312,17 +419,21 @@ export function CombatView() {
           />
         )}
 
-        {!isRolling && isMyTurn && activeCombatant && (
+        {showHandoff && handoff && (
+          <TurnHandoffNotice handoff={handoff} onBegin={beginHandoffTurn} />
+        )}
+
+        {!isRolling && !showHandoff && isMyTurn && activeCombatant && (
           <Button
             onClick={() => setActionSheetOpen(true)}
             className="w-full bg-amber-600 hover:bg-amber-500 text-white font-semibold"
           >
             <PlayCircle size={14} className="mr-1.5" />
-            Take Turn
+            Take {activeCombatant.name}&apos;s turn
           </Button>
         )}
 
-        {!isRolling && !isMyTurn && activeCombatant && (
+        {!isRolling && !showHandoff && !isMyTurn && activeCombatant && (
           <div className="flex items-center gap-3 rounded-lg border border-border/60 bg-muted/20 px-3 py-2.5">
             <Hourglass size={16} className="text-sky-300" />
             <div className="min-w-0 flex-1">
@@ -343,18 +454,25 @@ export function CombatView() {
             campaignId={activeCampaignId!}
             encounterId={activeEncounterId!}
             combatants={encounter.combatants}
+            suppressEndTurn={showHandoff}
+            onTurnAdvanced={handleTurnAdvanced}
           />
         )}
       </div>
 
-      {isMyTurn && activeCombatant && (
+      {!showHandoff &&
+        actingCombatant &&
+        (isMyTurn || startedAfter?.combatantId === actingCombatant.combatantId) && (
         <PlayerTurnActions
+          key={actingCombatant.combatantId}
           campaignId={activeCampaignId!}
           encounterId={activeEncounterId!}
-          combatant={activeCombatant}
+          combatant={actingCombatant}
           combatants={encounter.combatants}
           open={actionSheetOpen}
           onOpenChange={setActionSheetOpen}
+          turnNote={turnNote}
+          onTurnAdvanced={handleTurnAdvanced}
         />
       )}
 
@@ -364,5 +482,41 @@ export function CombatView() {
         encounter={encounter}
       />
     </div>
+  );
+}
+
+function TurnHandoffNotice({
+  handoff,
+  onBegin,
+}: {
+  handoff: TurnHandoff;
+  onBegin: () => void;
+}) {
+  const role = handoff.nextKind === 'companion' ? 'Companion' : 'Character';
+  return (
+    <section className="rounded-xl border border-emerald-700/70 bg-emerald-950/40 p-4 space-y-3">
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-zinc-400">
+          Turn ended
+        </p>
+        <p className="text-sm text-zinc-200">{handoff.endedName}&apos;s turn is over.</p>
+      </div>
+      <div>
+        <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-300">
+          New turn
+        </p>
+        <p className="text-lg font-semibold text-foreground">{handoff.nextName}</p>
+        <p className="text-xs text-emerald-100/80">
+          {role} you control. This turn has a fresh action, bonus action, and movement.
+        </p>
+      </div>
+      <Button
+        className="w-full bg-emerald-600 text-white hover:bg-emerald-500"
+        onClick={onBegin}
+      >
+        <PlayCircle size={14} className="mr-1.5" />
+        Begin {handoff.nextName}&apos;s turn
+      </Button>
+    </section>
   );
 }

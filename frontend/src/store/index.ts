@@ -41,6 +41,7 @@ export interface OpportunityAttackOffer {
 }
 
 export interface BattleEndPartyStat {
+  combatantId: string | null;
   characterName: string;
   damageTaken: number;
   damageDealt: number;

@@ -10,7 +10,7 @@ import { Input } from '@/components/ui/input';
 import { DieIcon } from '@/components/ui/DieIcon';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
 
-const DAMAGE_TYPES = [
+export const DAMAGE_TYPES = [
   'acid', 'bludgeoning', 'cold', 'fire', 'force', 'lightning', 'necrotic',
   'piercing', 'poison', 'psychic', 'radiant', 'slashing', 'thunder',
 ] as const;
@@ -31,9 +31,11 @@ interface Props {
   targetOptions: EncounterCombatant[];
   defaultAttackBonus: number;
   defaultDamageType?: string;
+  /** Damage roll shown as a hint in the damage step, e.g. "1d8+3". */
+  damageHint?: string | null;
   checkDisabled?: boolean;
   checkDisabledMessage?: string;
-  beforeCheck?: () => Promise<unknown>;
+  /** Fired once the attack is fully finished (damage applied, or Finish Attack on all misses). */
   onCheckComplete?: () => void;
   onClose: () => void;
   onRepeat?: () => void;
@@ -52,9 +54,9 @@ export function AttackResolutionFlow({
   targetOptions,
   defaultAttackBonus,
   defaultDamageType = 'slashing',
+  damageHint,
   checkDisabled = false,
   checkDisabledMessage,
-  beforeCheck,
   onCheckComplete,
   onClose,
   onRepeat,
@@ -108,9 +110,8 @@ export function AttackResolutionFlow({
   }
 
   const checkMutation = useMutation({
-    mutationFn: async () => {
-      await beforeCheck?.();
-      return Promise.all(
+    mutationFn: async () =>
+      Promise.all(
         selectedTargets.map(async (target) => ({
           target,
           check: await encounters.attack(campaignId, encounterId, {
@@ -118,8 +119,7 @@ export function AttackResolutionFlow({
             damageDice: [],
           }),
         }))
-      );
-    },
+      ),
     onSuccess: (results) => {
       setResolutions(results);
       setDamageTotals(
@@ -128,7 +128,6 @@ export function AttackResolutionFlow({
         )
       );
       setPhase('damage');
-      onCheckComplete?.();
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
@@ -160,6 +159,7 @@ export function AttackResolutionFlow({
         }))
       );
       setPhase('resolved');
+      onCheckComplete?.();
       queryClient.invalidateQueries({
         queryKey: queryKeys.encounters.detail(campaignId, encounterId),
       });
@@ -334,7 +334,7 @@ export function AttackResolutionFlow({
                           [target.combatantId]: event.target.value,
                         }))
                       }
-                      placeholder="Damage"
+                      placeholder={damageHint || 'Damage'}
                       aria-label={`Damage to ${target.name}`}
                       className="h-8 w-24"
                     />
@@ -343,6 +343,12 @@ export function AttackResolutionFlow({
               </div>
             ))}
           </div>
+
+          {hitResolutions.length > 0 && damageHint && (
+            <p className="text-xs text-muted-foreground">
+              Roll {damageHint} for each hit{resolutions.some(({ check }) => check.critical) ? ' (double the dice on a crit)' : ''}.
+            </p>
+          )}
 
           {hitResolutions.length > 0 && (
             <div>
@@ -371,8 +377,12 @@ export function AttackResolutionFlow({
           <Button
             className="w-full"
             onClick={() => {
-              if (hitResolutions.length === 0) setPhase('resolved');
-              else damageMutation.mutate();
+              if (hitResolutions.length === 0) {
+                setPhase('resolved');
+                onCheckComplete?.();
+              } else {
+                damageMutation.mutate();
+              }
             }}
             disabled={
               damageMutation.isPending || (hitResolutions.length > 0 && !allDamageValid)

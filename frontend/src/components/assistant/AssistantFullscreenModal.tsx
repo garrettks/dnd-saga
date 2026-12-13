@@ -57,10 +57,14 @@ export function AssistantFullscreenModal({
       <DialogContent
         className={[
           '[&>button]:hidden',
-          'fixed inset-0 z-[200] h-[100dvh] w-screen max-w-none',
-          'translate-x-0 translate-y-0 left-0 top-0',
-          'rounded-none border-0 p-0',
-          'flex flex-col overflow-hidden',
+          // The shared dialog is a centered, scrollable modal (and a bottom
+          // sheet on small screens). Those styles fight this full-screen
+          // panel: the window itself scrolls, and the chat never gets a
+          // bounded height. Important utilities win over that base.
+          '!fixed !inset-0 z-[200] !left-0 !top-0 !h-[100dvh] !max-h-[100dvh] w-screen !max-w-none',
+          '!translate-x-0 !translate-y-0 max-sm:!inset-0 max-sm:!top-0 max-sm:!bottom-0 max-sm:!max-h-none',
+          '!rounded-none border-0 !p-0 !gap-0',
+          '!flex !flex-col !overflow-hidden !touch-auto',
         ].join(' ')}
       >
         <DialogHeader className="shrink-0 border-b border-border px-4 py-3 text-left">
@@ -76,30 +80,30 @@ export function AssistantFullscreenModal({
           </div>
         </DialogHeader>
 
-        <div className="min-h-0 flex-1 flex flex-col">
+        <div className="min-h-0 flex-1 flex flex-col overflow-hidden">
           {isDm ? (
             <Tabs
               value={dmTab}
               onValueChange={(v) => setDmTab(v as 'dm-ai' | 'chronicle')}
-              className="flex flex-col flex-1 min-h-0"
+              className="flex flex-col flex-1 min-h-0 overflow-hidden"
             >
               <TabsList className="shrink-0 mx-3 mt-2 self-start">
                 <TabsTrigger value="dm-ai">DM AI</TabsTrigger>
                 <TabsTrigger value="chronicle">Chronicle</TabsTrigger>
               </TabsList>
-              <TabsContent value="dm-ai" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+              <TabsContent value="dm-ai" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0">
                 <DmAiPanel
-                  className="flex-1 min-h-0 border-0 rounded-none"
+                  className="min-h-0 flex-1 overflow-hidden border-0 rounded-none"
                   campaignId={campaignId}
                   sessionId={activeSessionId}
                   sceneId={activeSceneId}
                   assistTab={dmAssistTab}
                 />
               </TabsContent>
-              <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+              <TabsContent value="chronicle" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0">
                 <PlayerAiChatPanel
                   campaignId={campaignId}
-                  className="h-full"
+                  className="min-h-0 flex-1"
                 />
               </TabsContent>
             </Tabs>
@@ -107,26 +111,26 @@ export function AssistantFullscreenModal({
             <Tabs
               value={playerTab}
               onValueChange={(v) => setPlayerTab(v as 'advisor' | 'chronicle')}
-              className="flex flex-col flex-1 min-h-0"
+              className="flex flex-col flex-1 min-h-0 overflow-hidden"
             >
               <TabsList className="shrink-0 mx-3 mt-2 self-start">
                 {characterId && <TabsTrigger value="advisor">Advisor</TabsTrigger>}
                 <TabsTrigger value="chronicle">Chronicle</TabsTrigger>
               </TabsList>
               {characterId && (
-                <TabsContent value="advisor" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+                <TabsContent value="advisor" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0">
                   <CharacterAdvisorPanel
                     campaignId={campaignId}
                     characterId={characterId}
                     characterName={characterName ?? 'Character'}
-                    className="flex h-full min-h-0 flex-col"
+                    className="flex h-full min-h-0 flex-1 flex-col overflow-hidden"
                   />
                 </TabsContent>
               )}
-              <TabsContent value="chronicle" className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
+              <TabsContent value="chronicle" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0">
                 <PlayerAiChatPanel
                   campaignId={campaignId}
-                  className="h-full"
+                  className="min-h-0 flex-1"
                 />
               </TabsContent>
             </Tabs>

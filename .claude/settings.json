@@ -23,7 +23,9 @@
       "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/fireball\")",
       "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/cure-wounds\")",
       "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/magic-missile\")",
-      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/misty-step\")"
+      "Bash(curl -s \"https://www.dnd5eapi.co/api/2014/spells/misty-step\")",
+      "mcp__claude-in-chrome__tabs_context_mcp",
+      "ClaudeInChromeDomain(localhost:3098)"
     ]
   }
 }

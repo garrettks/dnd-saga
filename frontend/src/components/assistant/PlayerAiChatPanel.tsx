@@ -111,10 +111,16 @@ export function PlayerAiChatPanel({ campaignId, className }: Props) {
   const [input, setInput] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
 
   useEffect(() => {
+    if (!stickRef.current) return;
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const id = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(id);
   }, [history, stream, statusMsg, streamingProposals]);
 
   const updateProposalStatus = (proposalId: string, status: ProposalStatus) => {
@@ -165,6 +171,7 @@ export function PlayerAiChatPanel({ campaignId, className }: Props) {
 
       const priorTurns = history.map(({ role, content }) => ({ role, content }));
 
+      stickRef.current = true;
       setHistory((h) => [...h, { role: 'user' as const, content: msg }]);
       setInput('');
 
@@ -219,10 +226,14 @@ export function PlayerAiChatPanel({ campaignId, className }: Props) {
   }
 
   return (
-    <div className={cn('flex flex-col h-full', className)}>
+    <div className={cn('flex h-full min-h-0 flex-1 flex-col overflow-hidden', className)}>
       <div
         ref={scrollRef}
-        className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-scroll space-y-3 p-3 text-sm"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+        }}
+        className="min-h-0 flex-1 touch-scroll space-y-3 overflow-y-auto overscroll-contain p-3 text-sm"
       >
         {history.length === 0 && !busy && (
           <p className="text-xs text-muted-foreground italic text-center pt-6 px-4">

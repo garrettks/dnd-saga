@@ -6,6 +6,7 @@ import { query } from '../db/client';
 import { assertRole } from './campaigns';
 import { AppError } from '../middleware/error';
 import { publish } from '../events';
+import { resolveTimelineRefLabels } from '../services/timeline';
 
 const router = Router({ mergeParams: true });
 
@@ -138,43 +139,13 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response) => {
     params
   );
 
-  const characterIdsToResolve = new Set<string>();
+  const flatRefs = rows.flatMap((row) => row.refs ?? []);
+  const resolvedRefs = await resolveTimelineRefLabels(campaignId, flatRefs);
+  let cursor = 0;
   for (const row of rows) {
-    for (const ref of row.refs ?? []) {
-      if (
-        ref.entityType === 'character' &&
-        ref.entityId &&
-        !(typeof ref.label === 'string' && ref.label.trim().length > 0)
-      ) {
-        characterIdsToResolve.add(ref.entityId);
-      }
-    }
-  }
-
-  if (characterIdsToResolve.size > 0) {
-    const ids = [...characterIdsToResolve];
-    const { rows: chars } = await query<{ id: string; name: string }>(
-      `SELECT id, name
-         FROM characters
-        WHERE campaign_id = $1
-          AND id = ANY($2::uuid[])`,
-      [campaignId, ids]
-    );
-    const nameById = new Map(chars.map((c) => [c.id, c.name]));
-
-    for (const row of rows) {
-      row.refs = (row.refs ?? []).map((ref) => {
-        if (
-          ref.entityType === 'character' &&
-          ref.entityId &&
-          !(typeof ref.label === 'string' && ref.label.trim().length > 0)
-        ) {
-          const resolved = nameById.get(ref.entityId);
-          if (resolved) return { ...ref, label: resolved };
-        }
-        return ref;
-      });
-    }
+    const count = row.refs?.length ?? 0;
+    if (count > 0) row.refs = resolvedRefs.slice(cursor, cursor + count);
+    cursor += count;
   }
 
   res.json(rows);

@@ -109,6 +109,7 @@ function dispatch(ev: AppSyncEvent) {
           totalDamageDealt: Number((rawSummary?.totalDamageDealt as number) ?? 0),
           totalHealingDone: Number((rawSummary?.totalHealingDone as number) ?? 0),
           party: ((rawSummary?.party as Array<Record<string, unknown>>) ?? []).map((p) => ({
+            combatantId: typeof p.combatantId === 'string' ? p.combatantId : null,
             characterName: String(p.characterName ?? ''),
             damageTaken: Number(p.damageTaken ?? 0),
             damageDealt: Number(p.damageDealt ?? 0),
@@ -151,6 +152,13 @@ function dispatch(ev: AppSyncEvent) {
           ev.payload.encounterId as string,
         ),
       });
+      if (ev.event === 'encounter.combatant_removed') {
+        const removedId = ev.payload.combatantId as string | undefined;
+        const prompt = store.activeDicePrompt;
+        if (removedId && prompt?.combatantId === removedId) {
+          store.setDicePrompt(null);
+        }
+      }
       break;
     }
 

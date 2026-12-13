@@ -19,7 +19,10 @@ export function BattleSummaryDialog() {
   if (!summary) return null;
 
   const { summary: stats } = summary;
-  const partyWithDamage = stats.party.filter((p) => p.damageTaken > 0);
+  // Top damage dealers first; ties fall back to kills.
+  const partyRows = [...stats.party].sort(
+    (a, b) => b.damageDealt - a.damageDealt || b.kills - a.kills
+  );
 
   return (
     <Dialog
@@ -40,20 +43,27 @@ export function BattleSummaryDialog() {
         </DialogHeader>
 
         <div className="space-y-4">
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3 text-center">
               <div className="flex items-center justify-center gap-1 text-xs text-muted-foreground mb-1">
                 <Skull size={12} />
-                Enemies defeated
+                Defeated
               </div>
               <p className="text-2xl font-bold text-foreground">{stats.totalKills}</p>
             </div>
             <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3 text-center">
               <div className="flex items-center justify-center gap-1 text-xs text-muted-foreground mb-1">
-                <Heart size={12} />
-                Party damage taken
+                <Swords size={12} />
+                Dealt
               </div>
-              <p className="text-2xl font-bold text-foreground">{stats.totalDamageTaken}</p>
+              <p className="text-2xl font-bold text-red-400">{stats.totalDamageDealt}</p>
+            </div>
+            <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-3 text-center">
+              <div className="flex items-center justify-center gap-1 text-xs text-muted-foreground mb-1">
+                <Heart size={12} />
+                Taken
+              </div>
+              <p className="text-2xl font-bold text-orange-400">{stats.totalDamageTaken}</p>
             </div>
           </div>
 
@@ -75,24 +85,42 @@ export function BattleSummaryDialog() {
             </div>
           )}
 
-          {partyWithDamage.length > 0 && (
+          {partyRows.length > 0 && (
             <div>
               <p className="text-xs uppercase tracking-wide text-muted-foreground mb-1.5 flex items-center gap-1">
                 <Swords size={12} />
-                Party condition
+                Party
               </p>
               <div className="space-y-1.5">
-                {stats.party.map((p) => (
+                {partyRows.map((p) => (
                   <div
-                    key={p.characterName}
-                    className="flex items-center justify-between rounded-md border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-sm"
+                    key={p.combatantId ?? p.characterName}
+                    className="flex items-center justify-between gap-2 rounded-md border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-sm"
                   >
-                    <span className="font-medium">{p.characterName}</span>
-                    {p.damageTaken > 0 ? (
-                      <span className="text-red-400 text-xs">−{p.damageTaken} HP</span>
-                    ) : (
-                      <span className="text-emerald-400 text-xs">Unscathed</span>
-                    )}
+                    <span className="font-medium truncate">{p.characterName}</span>
+                    <span className="flex shrink-0 items-center gap-2.5 text-xs text-muted-foreground">
+                      <span>
+                        <span className="text-red-400">{p.damageDealt}</span> dealt
+                      </span>
+                      {p.damageTaken > 0 ? (
+                        <span>
+                          <span className="text-orange-400">{p.damageTaken}</span> taken
+                        </span>
+                      ) : (
+                        <span className="text-emerald-400">unscathed</span>
+                      )}
+                      {p.healingDone > 0 && (
+                        <span>
+                          <span className="text-green-400">{p.healingDone}</span> healed
+                        </span>
+                      )}
+                      {p.kills > 0 && (
+                        <span className="flex items-center gap-0.5 text-amber-400">
+                          <Skull size={11} />
+                          {p.kills}
+                        </span>
+                      )}
+                    </span>
                   </div>
                 ))}
               </div>

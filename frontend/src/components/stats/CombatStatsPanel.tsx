@@ -24,7 +24,8 @@ interface EncounterSummary {
 }
 
 interface EncounterCharStat {
-  characterId: string;
+  combatantId?: string;
+  characterId: string | null;
   characterName: string;
   damageDealt: number;
   damageTaken: number;
@@ -129,7 +130,7 @@ function EncounterDetailPanel({ campaignId, encounterId }: DetailPanelProps) {
           </p>
           {data.characters.map((char) => (
             <div
-              key={char.characterId}
+              key={char.combatantId ?? char.characterId ?? char.characterName}
               className="flex items-center justify-between text-xs py-1 border-b border-border last:border-0"
             >
               <span className="font-medium text-foreground truncate max-w-[120px]">

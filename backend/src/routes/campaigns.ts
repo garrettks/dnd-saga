@@ -335,7 +335,7 @@ async function restoreWarlockPactSlots(campaignId: string): Promise<void> {
 
   for (const ch of chars) {
     if (!ch.spellcasting || !ch.spell_slots) continue;
-    const warlock = ch.spellcasting.find((sc) => sc.className.toLowerCase() === 'warlock');
+    const warlock = ch.spellcasting.find((sc) => sc.className?.toLowerCase() === 'warlock');
     if (!warlock?.slotsMax) continue;
 
     const updated = { ...ch.spell_slots };
@@ -426,6 +426,12 @@ router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Resp
           WHERE campaign_id = $1`,
         [campaignId]
       );
+      await query(
+        `UPDATE character_custom_actions
+            SET uses_remaining = uses_max, updated_at = NOW()
+          WHERE campaign_id = $1 AND uses_max IS NOT NULL AND recharge IS NOT NULL`,
+        [campaignId]
+      );
     } else if (activeRest?.restType === 'short') {
       await restoreWarlockPactSlots(campaignId);
       await query(
@@ -443,6 +449,12 @@ router.post('/:campaignId/mode', requireAuth, async (req: AuthRequest, res: Resp
                 END,
                 updated_at = NOW()
           WHERE campaign_id = $1`,
+        [campaignId]
+      );
+      await query(
+        `UPDATE character_custom_actions
+            SET uses_remaining = uses_max, updated_at = NOW()
+          WHERE campaign_id = $1 AND uses_max IS NOT NULL AND recharge = 'short'`,
         [campaignId]
       );
     }

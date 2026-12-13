@@ -82,11 +82,15 @@ export default function PartyCharacterPage() {
     <main className="flex-1 flex flex-col pb-20">
       <div className="flex items-center justify-between gap-3 border-b border-border bg-card/50 px-4 py-2">
         <Link
-          href={`/campaigns/${campaignId}/party`}
+          href={
+            campaign.role === 'dm'
+              ? `/campaigns/${campaignId}/party`
+              : `/campaigns/${campaignId}/character`
+          }
           className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:text-primary/90"
         >
           <ArrowLeft className="h-3.5 w-3.5" aria-hidden />
-          Back to Party
+          {campaign.role === 'dm' ? 'Back to Party' : 'Back to Character'}
         </Link>
         {(member || character?.kind === 'companion') && (
           <span className="truncate text-xs text-muted-foreground">

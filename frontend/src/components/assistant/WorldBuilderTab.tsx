@@ -44,16 +44,22 @@ export function WorldBuilderTab({ campaignId }: Props) {
   const pendingProposalRef = useRef<WorldBuildProposal | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
 
-  // Auto-scroll to bottom on new content
   useEffect(() => {
+    if (!stickRef.current) return;
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    const id = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(id);
   }, [history, stream]);
 
   const sendMessage = useCallback(async (message: string, hint?: EntityHint) => {
     if (!message.trim() || busy) return;
 
+    stickRef.current = true;
     const userTurn: BuildChatTurn = { role: 'user', content: message.trim() };
     setHistory((prev) => [...prev, userTurn]);
     setInput('');
@@ -154,9 +160,16 @@ export function WorldBuilderTab({ campaignId }: Props) {
   }
 
   return (
-    <div className="flex flex-col h-full min-h-0">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       {/* Chat scroll area */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto px-3 py-3 space-y-3 min-h-0">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+        }}
+        className="min-h-0 flex-1 touch-scroll space-y-3 overflow-y-auto overscroll-contain px-3 py-3"
+      >
         {history.length === 0 && !busy && (
           <div className="flex flex-col items-center justify-center h-full gap-4 text-center py-8">
             <p className="text-sm text-muted-foreground">

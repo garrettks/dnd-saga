@@ -43,6 +43,22 @@ function pickD20(mode: AdvantageMode, a: number, b: number | null): number {
   return Math.max(a, b);
 }
 
+// Character the current initiative prompt is for. Prefer the live roster so a
+// renamed combatant stays accurate; fall back to the prompt label
+// ("Name — Roll for Initiative") when the encounter hasn't loaded yet.
+function initiativeSubjectName(
+  prompt: DicePrompt,
+  combatants: EncounterCombatant[],
+): string | null {
+  if (prompt.meta?.kind === 'enemy_initiative') return null;
+  if (prompt.combatantId) {
+    const match = combatants.find((c) => c.combatantId === prompt.combatantId);
+    if (match?.name) return match.name;
+  }
+  const fromLabel = prompt.label.match(/^(.+?)\s+[—–-]\s+Roll for Initiative$/i);
+  return fromLabel?.[1]?.trim() || null;
+}
+
 interface DicePromptSheetProps {
   campaignId?: string;
   combatants?: EncounterCombatant[];
@@ -474,6 +490,10 @@ export function DicePromptSheet({
     combatantsProp ?? (encounter?.combatants as EncounterCombatant[] | undefined) ?? [];
 
   const isOpen = activeDicePrompt !== null;
+  const initiativeName =
+    activeDicePrompt?.type === 'initiative' && !dicePromptAwaitingDm
+      ? initiativeSubjectName(activeDicePrompt, combatants)
+      : null;
 
   function getTitle(): string {
     if (!activeDicePrompt) return '';
@@ -498,7 +518,18 @@ export function DicePromptSheet({
         className="rounded-t-2xl border-zinc-700 bg-zinc-950 max-h-[90dvh] overflow-y-auto"
       >
         <SheetHeader className="mb-4">
-          <SheetTitle className="text-foreground">{getTitle()}</SheetTitle>
+          <SheetTitle className="text-foreground">
+            {initiativeName ? (
+              <span className="flex flex-col items-center gap-0.5 sm:items-start">
+                <span>{initiativeName}</span>
+                <span className="text-sm font-medium text-muted-foreground">
+                  Roll Initiative
+                </span>
+              </span>
+            ) : (
+              getTitle()
+            )}
+          </SheetTitle>
         </SheetHeader>
 
         {activeDicePrompt?.type === 'initiative' && (

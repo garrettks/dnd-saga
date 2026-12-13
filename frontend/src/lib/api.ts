@@ -505,6 +505,61 @@ export interface CharacterSpell {
   source: string;
 }
 
+export type CustomActionEffect = 'attack' | 'save' | 'heal' | 'utility';
+export type AbilityKey = 'str' | 'dex' | 'con' | 'int' | 'wis' | 'cha';
+
+/** DM-authored action on a character profile (a bonus action by default). */
+export interface CustomActionPayload {
+  name: string;
+  description?: string | null;
+  actionSlot: 'action' | 'bonus_action';
+  effect: CustomActionEffect;
+  attackBonus?: number | null;
+  damage?: string | null;
+  damageType?: string | null;
+  saveAbility?: AbilityKey | null;
+  saveDc?: number | null;
+  halfOnSave: boolean;
+  healing?: string | null;
+  selfOnly: boolean;
+  /** Set to make this a spell cast (burns a slot when spellLevel > 0). */
+  spellName?: string | null;
+  spellLevel?: number | null;
+  concentration: boolean;
+  /** Null = unlimited. */
+  usesMax?: number | null;
+  usesRemaining?: number | null;
+  recharge?: 'short' | 'long' | null;
+  displayOrder?: number;
+}
+
+export interface CustomAction extends CustomActionPayload {
+  id: string;
+  characterId: string;
+  description: string | null;
+  attackBonus: number | null;
+  damage: string | null;
+  damageType: string | null;
+  saveAbility: AbilityKey | null;
+  saveDc: number | null;
+  healing: string | null;
+  spellName: string | null;
+  spellLevel: number | null;
+  usesMax: number | null;
+  usesRemaining: number | null;
+  recharge: 'short' | 'long' | null;
+  displayOrder: number;
+}
+
+export interface CustomActionUseResult {
+  actionId: string;
+  name: string;
+  effect: CustomActionEffect;
+  slotLevel: number;
+  usesRemaining: number | null;
+  outcomes: Array<{ targetId: string; damage?: number; healed?: number; saved?: boolean }>;
+}
+
 export interface CharacterDetail extends Character {
   ownerUserId:       string;
   kind?:             'pc' | 'companion';
@@ -593,6 +648,8 @@ export interface CharacterDetail extends Character {
     aoeSize?: number | null;
     notes?: string | null;
   }> | null;
+  /** DM-authored custom actions (bonus actions, etc.). */
+  customActions?:    CustomAction[];
   hitDiceCurrent:    number | null;
   arcaneRecoveryUsed: boolean;
   notes:             string | null;
@@ -1021,6 +1078,21 @@ export const characters = {
   deleteCombatRule: (campaignId: string, characterId: string, ruleId: string) =>
     apiFetch<void>(
       `/campaigns/${campaignId}/characters/${characterId}/combat-rules/${ruleId}`,
+      { method: 'DELETE' }
+    ),
+  createCustomAction: (campaignId: string, characterId: string, data: CustomActionPayload) =>
+    apiFetch<CustomAction>(
+      `/campaigns/${campaignId}/characters/${characterId}/custom-actions`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  updateCustomAction: (campaignId: string, characterId: string, actionId: string, data: CustomActionPayload) =>
+    apiFetch<CustomAction>(
+      `/campaigns/${campaignId}/characters/${characterId}/custom-actions/${actionId}`,
+      { method: 'PUT', body: JSON.stringify(data) }
+    ),
+  deleteCustomAction: (campaignId: string, characterId: string, actionId: string) =>
+    apiFetch<void>(
+      `/campaigns/${campaignId}/characters/${characterId}/custom-actions/${actionId}`,
       { method: 'DELETE' }
     ),
 };
@@ -1885,7 +1957,7 @@ export const encounters = {
       targetSaves?: Array<{ targetId: string; roll: number; modifier?: number }>;
       healingDice?: number[];
       useConcentration?: boolean;
-      manualDamage?: { total: number; damageType: string; savedTargetIds?: string[] };
+      manualDamage?: { total: number; damageType: string; savedTargetIds?: string[]; halfOnSave?: boolean };
       manualHeal?: { total: number };
     },
   ) =>
@@ -1896,6 +1968,23 @@ export const encounters = {
       outcomes: Array<{ targetId: string; hit?: boolean; saved?: boolean; damage?: number; healed?: number; critical?: boolean }>;
     }>(
       `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/cast-spell`,
+      { method: 'POST', body: JSON.stringify(data) }
+    ),
+  useCustomAction: (
+    campaignId: string,
+    encounterId: string,
+    combatantId: string,
+    actionId: string,
+    data: {
+      targets?: Array<{ targetId: string; saved?: boolean }>;
+      damageTotal?: number;
+      damageType?: string;
+      healTotal?: number;
+      slotLevel?: number;
+    } = {},
+  ) =>
+    apiFetch<CustomActionUseResult>(
+      `/campaigns/${campaignId}/encounters/${encounterId}/combatants/${combatantId}/custom-actions/${actionId}/use`,
       { method: 'POST', body: JSON.stringify(data) }
     ),
   nextTurn: (campaignId: string, encounterId: string) =>

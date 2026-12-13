@@ -63,6 +63,8 @@ export function DmAiPanel({
   const promptedCharIdsRef = useRef<Set<string>>(new Set());
   const askScrollRef = useRef<HTMLDivElement>(null);
   const narrateScrollRef = useRef<HTMLDivElement>(null);
+  const askStickRef = useRef(true);
+  const narrateStickRef = useRef(true);
 
   const { data: draftData, refetch: refetchDraft } = useQuery({
     queryKey: queryKeys.dmAi.draft(campaignId, null),
@@ -125,14 +127,24 @@ export function DmAiPanel({
   }, [draft, draft?.id, draft?.askHistory]);
 
   useEffect(() => {
+    if (mode !== 'ask' || !askStickRef.current) return;
     const el = askScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [askHistory, askStream]);
+    if (!el) return;
+    const id = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(id);
+  }, [askHistory, askStream, mode]);
 
   useEffect(() => {
+    if (mode !== 'narrate' || !narrateStickRef.current) return;
     const el = narrateScrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [narrateHistory, narrateStream]);
+    if (!el) return;
+    const id = requestAnimationFrame(() => {
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(id);
+  }, [narrateHistory, narrateStream, mode]);
 
   const blockApply = proposals.some(hasUnresolvedRefs);
 
@@ -144,6 +156,7 @@ export function DmAiPanel({
       abortRef.current = new AbortController();
       setAskStream('');
       setAskStatusMsg('');
+      askStickRef.current = true;
       // Optimistically append the user turn so the UI feels instant.
       setAskHistory((h) => [...h, { role: 'user' as const, content: msg }]);
       setInput('');
@@ -180,6 +193,7 @@ export function DmAiPanel({
       abortRef.current = new AbortController();
       setNarrateStream('');
       setNarrateStatusMsg('');
+      narrateStickRef.current = true;
       const nextHist = [...narrateHistory, { role: 'user' as const, content: msg }];
       setNarrateHistory(nextHist);
       setInput('');
@@ -337,7 +351,7 @@ export function DmAiPanel({
       </div>
 
       {/* ── Tabs (fills all remaining space between header and input) ── */}
-      <Tabs value={mode} onValueChange={(v) => setMode(v as 'ask' | 'narrate' | 'build')} className="flex flex-col flex-1 min-h-0">
+      <Tabs value={mode} onValueChange={(v) => setMode(v as 'ask' | 'narrate' | 'build')} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <TabsList className="shrink-0 mx-3 mt-2 grid w-auto grid-cols-3">
           <TabsTrigger value="ask" className="text-xs gap-1">
             <MessageCircle className="h-3.5 w-3.5" />
@@ -354,8 +368,15 @@ export function DmAiPanel({
         </TabsList>
 
         {/* Ask tab — chat scrolls, nothing else */}
-        <TabsContent value="ask" className="flex-1 flex flex-col min-h-0 mt-0 px-3 pb-3 data-[state=inactive]:hidden">
-          <div ref={askScrollRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-3 py-3 text-sm">
+        <TabsContent value="ask" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0 px-3 pb-3">
+          <div
+            ref={askScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              askStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+            }}
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-scroll space-y-3 py-3 text-sm"
+          >
             {askHistory.map((t, i) => (
               <div
                 key={i}
@@ -408,9 +429,16 @@ export function DmAiPanel({
         </TabsContent>
 
         {/* Narrate tab — chat scrolls; draft section is pinned below it */}
-        <TabsContent value="narrate" className="flex-1 flex flex-col min-h-0 mt-0 px-3 pb-3 data-[state=inactive]:hidden">
+        <TabsContent value="narrate" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0 px-3 pb-3">
           {/* Scrollable chat history */}
-          <div ref={narrateScrollRef} className="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-3 py-3 text-sm">
+          <div
+            ref={narrateScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              narrateStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+            }}
+            className="flex-1 min-h-0 overflow-y-auto overscroll-contain touch-scroll space-y-3 py-3 text-sm"
+          >
             {narrateHistory.map((t, i) => (
               <div
                 key={i}
@@ -450,7 +478,7 @@ export function DmAiPanel({
               ) : null}
             </div>
             {/* Proposals list scrolls independently */}
-            <ul className="space-y-1 max-h-48 overflow-y-auto">
+            <ul className="space-y-1 max-h-48 overflow-y-auto overscroll-contain touch-scroll">
               {proposals.map((p) => (
                 <ProposalCard
                   key={p.id}
@@ -510,7 +538,7 @@ export function DmAiPanel({
         </TabsContent>
 
         {/* Build tab — self-contained, has its own input */}
-        <TabsContent value="build" className="flex-1 flex flex-col min-h-0 mt-0 data-[state=inactive]:hidden">
+        <TabsContent value="build" className="flex flex-1 flex-col min-h-0 overflow-hidden mt-0">
           <WorldBuilderTab campaignId={campaignId} />
         </TabsContent>
       </Tabs>

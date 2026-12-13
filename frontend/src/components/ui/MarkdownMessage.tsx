@@ -65,7 +65,7 @@ const components: Components = {
     }
     return (
       <code
-        className={`block rounded bg-muted/60 p-2 text-[0.85em] font-mono overflow-x-auto my-2 ${className ?? ''}`}
+        className={`block rounded bg-muted/60 p-2 text-[0.85em] font-mono overflow-x-auto overflow-y-hidden my-2 ${className ?? ''}`}
         {...props}
       >
         {children}
@@ -73,7 +73,7 @@ const components: Components = {
     );
   },
   pre: ({ children }) => (
-    <pre className="rounded bg-muted/60 p-2 my-2 overflow-x-auto text-[0.85em]">
+    <pre className="rounded bg-muted/60 p-2 my-2 overflow-x-auto overflow-y-hidden text-[0.85em]">
       {children}
     </pre>
   ),
@@ -89,7 +89,7 @@ const components: Components = {
   ),
   hr: () => <hr className="my-3 border-border" />,
   table: ({ children }) => (
-    <div className="my-2 overflow-x-auto">
+    <div className="my-2 overflow-x-auto overflow-y-hidden">
       <table className="border-collapse text-xs">{children}</table>
     </div>
   ),

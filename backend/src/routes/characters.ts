@@ -38,6 +38,12 @@ import {
   canViewFullCharacter,
 } from '../services/characterAccess';
 import { partyCharacterPredicate } from '../services/partyRoster';
+import {
+  CustomActionSchema,
+  CUSTOM_ACTION_COLUMNS,
+  customActionValues,
+  listCustomActions,
+} from '../services/customActions';
 import { syncCompanionToLinkedNpc } from '../services/npcCompanionSync';
 import { loadCharacterAttackOptions } from '../services/combatRulesEngine';
 
@@ -486,6 +492,7 @@ router.get('/:characterId', requireAuth, async (req: AuthRequest, res: Response)
   // profiles, and custom weapons. Combat uses the same resolver so the sheet
   // and encounter attack picker stay in sync.
   character.attacks = await loadCharacterAttackOptions(characterId, campaignId);
+  character.customActions = await listCustomActions(characterId, campaignId);
 
   // Supplement DDB traits with manually-imported subclass features when DDB didn't return any
   const hasDdbSubclassTraits = (character.traits ?? []).some(
@@ -1526,6 +1533,90 @@ router.delete('/:characterId/attacks/:attackId', requireAuth, async (req: AuthRe
   );
 
   if (!rowCount) throw new AppError(404, 'Custom attack not found');
+  res.status(204).end();
+});
+
+// ---------- DM-authored custom actions (bonus actions, etc.) ----------
+// Read via the character detail (`customActions`); only the DM can author.
+
+async function assertCampaignCharacter(characterId: string, campaignId: string) {
+  const { rows: [row] } = await query(
+    `SELECT 1 FROM characters WHERE id = $1 AND campaign_id = $2`,
+    [characterId, campaignId],
+  );
+  if (!row) throw new AppError(404, 'Character not found');
+}
+
+async function publishCustomActionsChanged(campaignId: string, characterId: string) {
+  await publish(campaignId, 'character.resources_updated', { campaignId, characterId });
+}
+
+// POST /v1/campaigns/:campaignId/characters/:characterId/custom-actions
+router.post('/:characterId/custom-actions', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  await assertCampaignCharacter(characterId, campaignId);
+  const body = CustomActionSchema.parse(req.body);
+
+  const { rows: [created] } = await query(
+    `INSERT INTO character_custom_actions (
+       character_id, campaign_id,
+       name, description, action_slot, effect,
+       attack_bonus, damage, damage_type,
+       save_ability, save_dc, half_on_save,
+       healing, self_only,
+       spell_name, spell_level, concentration,
+       uses_max, uses_remaining, recharge,
+       display_order, created_by
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+               $15, $16, $17, $18, $19, $20, $21, $22)
+     RETURNING ${CUSTOM_ACTION_COLUMNS}`,
+    [characterId, campaignId, ...customActionValues(body), req.user!.userId],
+  );
+  await publishCustomActionsChanged(campaignId, characterId);
+  res.status(201).json(created);
+});
+
+// PUT /v1/campaigns/:campaignId/characters/:characterId/custom-actions/:actionId
+router.put('/:characterId/custom-actions/:actionId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, actionId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  const body = CustomActionSchema.parse(req.body);
+
+  const { rows: [existing] } = await query<{ usesRemaining: number | null }>(
+    `SELECT uses_remaining AS "usesRemaining" FROM character_custom_actions
+      WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [actionId, characterId, campaignId],
+  );
+  if (!existing) throw new AppError(404, 'Custom action not found');
+
+  const { rows: [updated] } = await query(
+    `UPDATE character_custom_actions SET
+       name = $3, description = $4, action_slot = $5, effect = $6,
+       attack_bonus = $7, damage = $8, damage_type = $9,
+       save_ability = $10, save_dc = $11, half_on_save = $12,
+       healing = $13, self_only = $14,
+       spell_name = $15, spell_level = $16, concentration = $17,
+       uses_max = $18, uses_remaining = $19, recharge = $20,
+       display_order = $21, updated_at = NOW()
+     WHERE id = $1 AND character_id = $2
+     RETURNING ${CUSTOM_ACTION_COLUMNS}`,
+    [actionId, characterId, ...customActionValues(body, existing.usesRemaining)],
+  );
+  await publishCustomActionsChanged(campaignId, characterId);
+  res.json(updated);
+});
+
+// DELETE /v1/campaigns/:campaignId/characters/:characterId/custom-actions/:actionId
+router.delete('/:characterId/custom-actions/:actionId', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, characterId, actionId } = req.params;
+  await assertRole(req.user!.userId, campaignId, 'dm');
+  const { rowCount } = await query(
+    `DELETE FROM character_custom_actions WHERE id = $1 AND character_id = $2 AND campaign_id = $3`,
+    [actionId, characterId, campaignId],
+  );
+  if (!rowCount) throw new AppError(404, 'Custom action not found');
+  await publishCustomActionsChanged(campaignId, characterId);
   res.status(204).end();
 });
 

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useQuery } from '@tanstack/react-query';
+import { useQueries, useQuery } from '@tanstack/react-query';
 import {
   User,
   Users,
@@ -14,8 +14,10 @@ import {
   Settings,
 } from 'lucide-react';
 import { characters } from '@/lib/api';
-import type { CharacterDetail } from '@/lib/api';
+import type { Character, CharacterDetail } from '@/lib/api';
 import { queryKeys } from '@/lib/queryClient';
+import { useDndStore } from '@/store';
+import { characterHasSpellcasting } from '@/lib/spellcasting';
 
 interface Tab {
   icon: React.ElementType;
@@ -27,17 +29,6 @@ interface Props {
   campaignId: string;
   role: 'dm' | 'player';
   characterId?: string | null;
-}
-
-function hasSpellcasting(character: CharacterDetail | undefined): boolean {
-  if (!character) return false;
-  if ((character.spellcasting?.length ?? 0) > 0) return true;
-  if ((character.spells?.length ?? 0) > 0) return true;
-  const slots = character.spellSlotsMax ?? {};
-  for (const count of Object.values(slots)) {
-    if ((count ?? 0) > 0) return true;
-  }
-  return false;
 }
 
 function getPlayerTabs(campaignId: string, showSpells: boolean): Tab[] {
@@ -67,6 +58,7 @@ function getDmTabs(campaignId: string): Tab[] {
 
 export function BottomNav({ campaignId, role, characterId }: Props) {
   const pathname = usePathname();
+  const currentUserId = useDndStore((s) => s.currentUser?.userId);
 
   const { data: character } = useQuery<CharacterDetail>({
     queryKey: queryKeys.characters.detail(campaignId, characterId ?? ''),
@@ -74,7 +66,28 @@ export function BottomNav({ campaignId, role, characterId }: Props) {
     enabled: role === 'player' && !!campaignId && !!characterId,
   });
 
-  const showSpells = role === 'player' && hasSpellcasting(character);
+  const { data: party } = useQuery<Character[]>({
+    queryKey: queryKeys.characters.list(campaignId),
+    queryFn: () => characters.list(campaignId),
+    enabled: role === 'player' && !!campaignId && !!currentUserId,
+  });
+
+  const companionIds = (party ?? [])
+    .filter((c) => c.kind === 'companion' && c.assignedUserId === currentUserId)
+    .map((c) => c.characterId);
+
+  const companionDetails = useQueries({
+    queries: companionIds.map((id) => ({
+      queryKey: queryKeys.characters.detail(campaignId, id),
+      queryFn: () => characters.get(campaignId, id),
+      enabled: role === 'player' && !!campaignId,
+    })),
+  });
+
+  const showSpells =
+    role === 'player' &&
+    (characterHasSpellcasting(character) ||
+      companionDetails.some((q) => characterHasSpellcasting(q.data)));
   const tabs = role === 'dm' ? getDmTabs(campaignId) : getPlayerTabs(campaignId, showSpells);
 
   return (

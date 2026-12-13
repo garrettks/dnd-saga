@@ -34,8 +34,11 @@ import { NotesEditor } from './NotesEditor';
 import { AvatarUploader } from './AvatarUploader';
 import { FeatureChargeCounter } from './FeatureChargeCounter';
 import { SpellSlotPips } from './SpellSlotPips';
+import { SpellsPanel } from './SpellsPanel';
 import { CompanionEditDialog } from './CompanionEditDialog';
 import { CompanionTraitsEditor } from './CompanionTraitsEditor';
+import { CustomActionsPanel } from './CustomActionsPanel';
+import { characterHasSpellcasting } from '@/lib/spellcasting';
 
 // ---------- Local types ----------
 
@@ -1690,6 +1693,13 @@ function OverviewTab({
         initial={attackDialog.initial}
       />
 
+      <CustomActionsPanel
+        campaignId={campaignId}
+        characterId={characterId}
+        character={character}
+        isDm={isDm}
+      />
+
       <CombatConfigPanel campaignId={campaignId} characterId={characterId} />
 
       {/* Currency */}
@@ -1973,11 +1983,16 @@ export function CharacterSheet({ campaignId, characterId, isDm = false }: Charac
     );
   }
 
+  const showSpellsTab = character.kind === 'companion' || characterHasSpellcasting(character);
+  const sheetTabs = showSpellsTab
+    ? ['overview', 'features', 'spells', 'notes']
+    : ['overview', 'features', 'notes'];
+
   return (
     <>
       <Tabs defaultValue="overview" className="flex flex-col flex-1">
         <TabsList className="w-full rounded-none border-b border-border bg-card shrink-0 h-auto p-0 justify-start overflow-x-auto">
-          {['overview', 'features', 'notes'].map((tab) => (
+          {sheetTabs.map((tab) => (
             <TabsTrigger
               key={tab}
               value={tab}
@@ -2007,6 +2022,12 @@ export function CharacterSheet({ campaignId, characterId, isDm = false }: Charac
             isDm={isDm}
           />
         </TabsContent>
+
+        {showSpellsTab && (
+          <TabsContent value="spells" className="mt-0 flex-1">
+            <SpellsPanel campaignId={campaignId} characterId={characterId} />
+          </TabsContent>
+        )}
 
         <TabsContent value="notes" className="mt-0 flex-1 overflow-y-auto">
           <div className="p-4 space-y-4">

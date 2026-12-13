@@ -27,6 +27,15 @@ import {
   type TargetCover,
 } from '../services/combatRulesEngine';
 import { resolveD20WithInspiration } from '../services/inspirationRolls';
+import { loadCustomActionForUpdate } from '../services/customActions';
+import {
+  computeEncounterStats,
+  recordDamage,
+  recordHealing,
+  saveEncounterStatsSummary,
+  type EncounterStatsSummary,
+  type HpChangeOrigin,
+} from '../services/combatStats';
 
 const router = Router({ mergeParams: true });
 
@@ -219,21 +228,7 @@ async function maybeAutoAdvanceToActive(
   return { phaseChanged: true, currentTurnCombatantId: first.id };
 }
 
-type EncounterEndSummary = {
-  totalKills: number;
-  totalDamageTaken: number;
-  totalDamageDealt: number;
-  totalHealingDone: number;
-  rounds: number;
-  party: Array<{
-    characterName: string;
-    damageTaken: number;
-    damageDealt: number;
-    healingDone: number;
-    kills: number;
-  }>;
-  defeatedEnemies: Array<{ name: string }>;
-};
+type EncounterEndSummary = EncounterStatsSummary;
 
 async function endEncounterInTransaction(
   client: PoolClient,
@@ -281,65 +276,11 @@ async function endEncounterInTransaction(
     [encounterId]
   );
 
-  const { rows: combatants } = await client.query<{
-    id: string;
-    characterId: string | null;
-    type: string;
-    name: string;
-    hpMax: number | null;
-    hpCurrent: number | null;
-    isDefeated: boolean;
-  }>(
-    `SELECT id, character_id AS "characterId", type, name,
-            hp_max AS "hpMax", hp_current AS "hpCurrent", is_defeated AS "isDefeated"
-       FROM encounter_combatants WHERE encounter_id = $1`,
-    [encounterId]
-  );
-
-  const enemies = combatants.filter((c) => c.type === 'enemy');
-  const defeatedEnemies = enemies
-    .filter((e) => e.isDefeated)
-    .map((e) => ({ name: e.name }));
-  const totalKills = defeatedEnemies.length;
-  const party = combatants
-    .filter((c) => c.type !== 'enemy')
-    .map((c) => ({
-      characterName: c.name,
-      damageDealt: 0,
-      damageTaken: Math.max(0, (c.hpMax ?? 0) - (c.hpCurrent ?? 0)),
-      healingDone: 0,
-      kills: 0,
-    }));
-  const totalDamageTaken = party.reduce((sum, c) => sum + c.damageTaken, 0);
-  const summary: EncounterEndSummary = {
-    totalKills,
-    totalDamageTaken,
-    totalDamageDealt: 0,
-    totalHealingDone: 0,
-    rounds: encounter.currentRound,
-    party,
-    defeatedEnemies,
-  };
-
-  await client.query(
-    `INSERT INTO encounter_stats_summary (encounter_id, per_combatant_stats, totals, is_shared, computed_at)
-     VALUES ($1, $2::jsonb, $3::jsonb, TRUE, NOW())
-     ON CONFLICT (encounter_id) DO UPDATE
-       SET per_combatant_stats = $2::jsonb,
-           totals = $3::jsonb,
-           is_shared = TRUE,
-           computed_at = NOW()`,
-    [
-      encounterId,
-      JSON.stringify(party),
-      JSON.stringify({
-        totalDamageDealt: 0,
-        totalDamageTaken,
-        totalHealingDone: 0,
-        totalKills,
-      }),
-    ]
-  );
+  // Damage dealt/taken, healing and kills come from the per-hit combat_events
+  // ledger (see services/combatStats). Every HP-changing path records its row
+  // before it can trigger an auto-end, so the killing blow is always counted.
+  const summary = await computeEncounterStats(client, encounterId, encounter.currentRound);
+  await saveEncounterStatsSummary(client, encounterId, summary, { markShared: true });
 
   return {
     encounterId: encounter.encounterId,
@@ -675,6 +616,15 @@ export async function activateFeatureForCombatant(opts: {
       [nextHp, combatantId, resetDeathSaves],
     );
     hpCurrent = hpRow?.hpCurrent;
+    await recordHealing({
+      encounterId,
+      sourceCombatantId: combatantId,
+      targetCombatantId: combatantId,
+      amount: nextHp - prevHp,
+      origin: 'feature',
+      hpBefore: beforeHeal?.hpCurrent ?? null,
+      hpAfter: nextHp,
+    }, client);
   }
 
   return { usesRemaining: newUsesRemaining, hpCurrent, flags: fx.flags };
@@ -1469,6 +1419,9 @@ router.delete('/:encounterId/combatants/:combatantId', requireAuth, async (req: 
       [encounterId, campaignId]
     );
     if (!enc) throw new AppError(404, 'Encounter not found');
+    if (enc.status !== 'active' || enc.phase === 'ended') {
+      throw new AppError(409, 'Cannot remove combatants from an ended encounter');
+    }
 
     const { rows: [existing] } = await client.query<{ id: string; name: string }>(
       `SELECT id, name FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
@@ -2802,6 +2755,34 @@ router.patch('/:encounterId/combatants/:combatantId/hp', requireAuth, async (req
     [hpCurrent, body.hpTemp ?? null, hpMax, combatantId, shouldDefeat, resetDeathSaves]
   );
 
+  // Manual edits have no known attacker/healer: they count toward the target's
+  // damage taken / healing received but aren't credited to anyone.
+  const prevHpCurrent: number | null = combatant.hp_current ?? null;
+  if (prevHpCurrent !== null && hpCurrent !== prevHpCurrent) {
+    if (hpCurrent < prevHpCurrent) {
+      await recordDamage({
+        encounterId,
+        sourceCombatantId: null,
+        targetCombatantId: combatantId,
+        targetType: combatant.type,
+        amount: prevHpCurrent - hpCurrent,
+        origin: 'manual_hp',
+        hpBefore: prevHpCurrent,
+        hpAfter: hpCurrent,
+      });
+    } else {
+      await recordHealing({
+        encounterId,
+        sourceCombatantId: null,
+        targetCombatantId: combatantId,
+        amount: hpCurrent - prevHpCurrent,
+        origin: 'manual_hp',
+        hpBefore: prevHpCurrent,
+        hpAfter: hpCurrent,
+      });
+    }
+  }
+
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(combatantId);
   await publish(campaignId, 'combatant.hp_updated', {
     campaignId,
@@ -3343,6 +3324,20 @@ router.post('/:encounterId/attacks', requireAuth, async (req: AuthRequest, res: 
      WHERE id = $3`,
     [hpCurrent, hpTemp, body.targetId, shouldDefeat, resetDeathSaves]
   );
+  // Recorded before responding (and before the auto-end below) so the
+  // end-of-combat summary always includes this hit, killing blows included.
+  await recordDamage({
+    encounterId,
+    sourceCombatantId: body.attackerId,
+    targetCombatantId: body.targetId,
+    targetType: target.type,
+    amount: damage,
+    damageType: body.damageType ?? null,
+    origin: 'attack',
+    hpBefore: target.hpCurrent ?? null,
+    hpAfter: hpCurrent,
+    critical: isCritical,
+  });
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
   // Respond immediately after HP is persisted so the client never sees an
@@ -3730,6 +3725,18 @@ router.post('/:encounterId/attacks/from-sheet', requireAuth, async (req: AuthReq
      WHERE id = $3`,
     [hpCurrent, hpTemp, body.targetId, shouldDefeat, resetDeathSaves]
   );
+  await recordDamage({
+    encounterId,
+    sourceCombatantId: body.attackerId,
+    targetCombatantId: body.targetId,
+    targetType: target.type,
+    amount: damage,
+    damageType: chosen.damageType ?? null,
+    origin: 'sheet_attack',
+    hpBefore: target.hpCurrent ?? null,
+    hpAfter: hpCurrent,
+    critical: isCritical,
+  });
   const syncedCharacterId = await syncLinkedCharacterHpFromCombatant(body.targetId);
 
   await publish(campaignId, 'combatant.hp_updated', {
@@ -3997,6 +4004,15 @@ router.post('/:encounterId/combatants/:combatantId/use-item', requireAuth, async
           WHERE id = $2`,
         [newHp, healTargetId, resetDeathSaves]
       );
+      await recordHealing({
+        encounterId,
+        sourceCombatantId: combatantId,
+        targetCombatantId: healTargetId,
+        amount: healedAmount,
+        origin: 'item',
+        hpBefore: targetRow.hpCurrent,
+        hpAfter: newHp,
+      }, client);
 
       hpAfter = { hpCurrent: newHp, hpMax, hpTemp: targetRow.hpTemp };
 
@@ -4069,6 +4085,153 @@ function looksLikeHealing(
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// Shared in-transaction HP helpers (spells, custom actions). Resistances,
+// temp HP, defeat, death-save reset and the combat ledger are applied the same
+// way for every caller. HP events publish immediately; callers commit.
+// ---------------------------------------------------------------------------
+
+async function applyDamageInTx(client: PoolClient, opts: {
+  campaignId: string;
+  encounterId: string;
+  sourceCombatantId: string | null;
+  targetId: string;
+  amount: number;
+  damageType: string;
+  origin: HpChangeOrigin;
+}): Promise<{ applied: number; defeated: boolean }> {
+  const { campaignId, encounterId, targetId, amount, damageType } = opts;
+  const { rows: [tgt] } = await client.query<{
+    id: string; type: string;
+    hpCurrent: number | null; hpMax: number | null; hpTemp: number | null;
+    damageResistances: string[] | null;
+    damageImmunities: string[] | null;
+    damageVulnerabilities: string[] | null;
+  }>(
+    `SELECT id, type, hp_current AS "hpCurrent", hp_max AS "hpMax", hp_temp AS "hpTemp",
+            damage_resistances AS "damageResistances",
+            damage_immunities AS "damageImmunities",
+            damage_vulnerabilities AS "damageVulnerabilities"
+       FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
+    [targetId, encounterId]
+  );
+  if (!tgt) return { applied: 0, defeated: false };
+  let damage = amount;
+  const dtype = damageType.toLowerCase();
+  const res = tgt.damageResistances ?? [];
+  const imm = tgt.damageImmunities ?? [];
+  const vul = tgt.damageVulnerabilities ?? [];
+  if (imm.includes(dtype)) damage = 0;
+  else if (vul.includes(dtype)) damage = damage * 2;
+  else if (res.includes(dtype)) damage = Math.floor(damage / 2);
+  damage = Math.max(0, damage);
+
+  let hpTemp = tgt.hpTemp ?? 0;
+  let hpCurrent = tgt.hpCurrent ?? 0;
+  const absorbed = Math.min(hpTemp, damage);
+  hpTemp -= absorbed;
+  hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
+  const shouldDefeat = hpCurrent === 0 && tgt.type === 'enemy';
+  const resetDeathSaves = shouldResetDeathSaves(tgt.hpCurrent, hpCurrent);
+  await client.query(
+    `UPDATE encounter_combatants
+        SET hp_current = $1, hp_temp = $2,
+            is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END,
+            ${deathSaveResetCase('$5')}
+      WHERE id = $3`,
+    [hpCurrent, hpTemp, targetId, shouldDefeat, resetDeathSaves]
+  );
+  await recordDamage({
+    encounterId,
+    sourceCombatantId: opts.sourceCombatantId,
+    targetCombatantId: targetId,
+    targetType: tgt.type,
+    amount: damage,
+    damageType,
+    origin: opts.origin,
+    hpBefore: tgt.hpCurrent,
+    hpAfter: hpCurrent,
+  }, client);
+  await publish(campaignId, 'combatant.hp_updated', {
+    campaignId, encounterId, combatantId: targetId,
+    hpCurrent, hpTemp, hpMax: tgt.hpMax,
+    changeType: 'damage', delta: amount,
+  });
+  if (hpCurrent === 0 && tgt.type !== 'enemy') {
+    await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: targetId });
+  }
+  if (shouldDefeat) {
+    await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: targetId });
+  }
+  if (damage > 0) {
+    await maybeTriggerConcentrationCheck(campaignId, encounterId, targetId, damage);
+  }
+  return { applied: damage, defeated: shouldDefeat };
+}
+
+async function applyHealInTx(client: PoolClient, opts: {
+  campaignId: string;
+  encounterId: string;
+  sourceCombatantId: string | null;
+  targetId: string;
+  amount: number;
+  origin: HpChangeOrigin;
+}): Promise<number> {
+  const { campaignId, encounterId, targetId, amount } = opts;
+  const { rows: [tgt] } = await client.query<{
+    hpCurrent: number | null; hpMax: number | null; hpTemp: number | null;
+  }>(
+    `SELECT hp_current AS "hpCurrent", hp_max AS "hpMax", hp_temp AS "hpTemp"
+       FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
+    [targetId, encounterId]
+  );
+  if (!tgt) return 0;
+  const hpMax = tgt.hpMax ?? 0;
+  const hpCurrent = tgt.hpCurrent ?? 0;
+  const newHp = hpMax > 0 ? Math.min(hpMax, hpCurrent + amount) : hpCurrent + amount;
+  const delta = newHp - hpCurrent;
+  const resetDeathSaves = shouldResetDeathSaves(hpCurrent, newHp);
+  await client.query(
+    `UPDATE encounter_combatants
+        SET hp_current = $1,
+            ${deathSaveResetCase('$3')}
+      WHERE id = $2`,
+    [newHp, targetId, resetDeathSaves]
+  );
+  await recordHealing({
+    encounterId,
+    sourceCombatantId: opts.sourceCombatantId,
+    targetCombatantId: targetId,
+    amount: delta,
+    origin: opts.origin,
+    hpBefore: tgt.hpCurrent,
+    hpAfter: newHp,
+  }, client);
+  await publish(campaignId, 'combatant.hp_updated', {
+    campaignId, encounterId, combatantId: targetId,
+    hpCurrent: newHp, hpMax, hpTemp: tgt.hpTemp,
+    changeType: 'heal', delta,
+  });
+  return delta;
+}
+
+async function startConcentrationInTx(
+  client: PoolClient,
+  combatantId: string,
+  encounterId: string,
+  spellName: string,
+) {
+  await client.query(
+    `UPDATE concentration_tracking SET is_active = false WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = true`,
+    [combatantId, encounterId]
+  );
+  await client.query(
+    `INSERT INTO concentration_tracking (combatant_id, encounter_id, spell_name, is_active)
+     VALUES ($1, $2, $3, true)`,
+    [combatantId, encounterId, spellName]
+  );
+}
+
 // POST /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/cast-spell
 //
 // Consumes a spell slot and (for registered SRD spells) auto-resolves the
@@ -4098,6 +4261,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       total:          z.number().int().min(0),
       damageType:     z.string().min(1),
       savedTargetIds: z.array(z.string().uuid()).optional(),
+      halfOnSave:     z.boolean().optional().default(true),
     }).optional(),
     manualHeal: z.object({
       total: z.number().int().min(0),
@@ -4189,94 +4353,25 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     let enemyDefeatedThisCast = false;
 
     async function applyDamage(targetId: string, amount: number, damageType: string) {
-      const { rows: [tgt] } = await client.query<{
-        id: string; type: string;
-        hpCurrent: number | null; hpMax: number | null; hpTemp: number | null;
-        damageResistances: string[] | null;
-        damageImmunities: string[] | null;
-        damageVulnerabilities: string[] | null;
-      }>(
-        `SELECT id, type, hp_current AS "hpCurrent", hp_max AS "hpMax", hp_temp AS "hpTemp",
-                damage_resistances AS "damageResistances",
-                damage_immunities AS "damageImmunities",
-                damage_vulnerabilities AS "damageVulnerabilities"
-           FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
-        [targetId, encounterId]
-      );
-      if (!tgt) return 0;
-      let damage = amount;
-      const dtype = damageType.toLowerCase();
-      const res = tgt.damageResistances ?? [];
-      const imm = tgt.damageImmunities ?? [];
-      const vul = tgt.damageVulnerabilities ?? [];
-      if (imm.includes(dtype)) damage = 0;
-      else if (vul.includes(dtype)) damage = damage * 2;
-      else if (res.includes(dtype)) damage = Math.floor(damage / 2);
-      damage = Math.max(0, damage);
-
-      let hpTemp = tgt.hpTemp ?? 0;
-      let hpCurrent = tgt.hpCurrent ?? 0;
-      const absorbed = Math.min(hpTemp, damage);
-      hpTemp -= absorbed;
-      hpCurrent = Math.max(0, hpCurrent - (damage - absorbed));
-      const shouldDefeat = hpCurrent === 0 && tgt.type === 'enemy';
-      const resetDeathSaves = shouldResetDeathSaves(tgt.hpCurrent, hpCurrent);
-      await client.query(
-        `UPDATE encounter_combatants
-            SET hp_current = $1, hp_temp = $2,
-                is_defeated = CASE WHEN $4::boolean THEN TRUE ELSE is_defeated END,
-                ${deathSaveResetCase('$5')}
-          WHERE id = $3`,
-        [hpCurrent, hpTemp, targetId, shouldDefeat, resetDeathSaves]
-      );
-      await publish(campaignId, 'combatant.hp_updated', {
-        campaignId, encounterId, combatantId: targetId,
-        hpCurrent, hpTemp, hpMax: tgt.hpMax,
-        changeType: 'damage', delta: amount,
+      const result = await applyDamageInTx(client, {
+        campaignId, encounterId, sourceCombatantId: combatantId,
+        targetId, amount, damageType, origin: 'spell',
       });
-      if (hpCurrent === 0 && tgt.type !== 'enemy') {
-        await publish(campaignId, 'combatant.death_save_started', { campaignId, encounterId, combatantId: targetId });
-      }
-      if (shouldDefeat) {
-        enemyDefeatedThisCast = true;
-        await publish(campaignId, 'combatant.defeated', { campaignId, encounterId, combatantId: targetId });
-      }
-      if (damage > 0) {
-        await maybeTriggerConcentrationCheck(campaignId, encounterId, targetId, damage);
-      }
-      return damage;
+      if (result.defeated) enemyDefeatedThisCast = true;
+      return result.applied;
     }
 
     async function applyHeal(targetId: string, amount: number) {
-      const { rows: [tgt] } = await client.query<{
-        hpCurrent: number | null; hpMax: number | null; hpTemp: number | null;
-      }>(
-        `SELECT hp_current AS "hpCurrent", hp_max AS "hpMax", hp_temp AS "hpTemp"
-           FROM encounter_combatants WHERE id = $1 AND encounter_id = $2`,
-        [targetId, encounterId]
-      );
-      if (!tgt) return 0;
-      const hpMax = tgt.hpMax ?? 0;
-      const hpCurrent = tgt.hpCurrent ?? 0;
-      const newHp = hpMax > 0 ? Math.min(hpMax, hpCurrent + amount) : hpCurrent + amount;
-      const delta = newHp - hpCurrent;
-      const resetDeathSaves = shouldResetDeathSaves(hpCurrent, newHp);
-      await client.query(
-        `UPDATE encounter_combatants
-            SET hp_current = $1,
-                ${deathSaveResetCase('$3')}
-          WHERE id = $2`,
-        [newHp, targetId, resetDeathSaves]
-      );
-      await publish(campaignId, 'combatant.hp_updated', {
-        campaignId, encounterId, combatantId: targetId,
-        hpCurrent: newHp, hpMax, hpTemp: tgt.hpTemp,
-        changeType: 'heal', delta,
+      return applyHealInTx(client, {
+        campaignId, encounterId, sourceCombatantId: combatantId,
+        targetId, amount, origin: 'spell',
       });
-      return delta;
     }
 
-    if (resolver) {
+    // Totals entered at the table (physical dice) take precedence over the SRD
+    // auto-resolver, which expects individual die faces instead.
+    const manualResolution = Boolean(body.manualDamage || body.manualHeal);
+    if (resolver && !manualResolution) {
       switch (resolver.kind) {
         case 'attack_roll': {
           const dice = resolver.dice(body.slotLevel, casterLevel);
@@ -4406,12 +4501,13 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
           break;
       }
     } else if (body.manualDamage && body.targetIds && body.targetIds.length > 0) {
-      // No SRD resolver found — apply manually-entered damage total to each target.
-      const { total, damageType, savedTargetIds = [] } = body.manualDamage;
+      // Manually-entered damage total (or no SRD resolver) — apply to each target.
+      const { total, damageType, savedTargetIds = [], halfOnSave } = body.manualDamage;
       for (const targetId of body.targetIds) {
-        const amount = savedTargetIds.includes(targetId) ? Math.floor(total / 2) : total;
+        const saved = savedTargetIds.includes(targetId);
+        const amount = saved ? (halfOnSave ? Math.floor(total / 2) : 0) : total;
         const applied = await applyDamage(targetId, amount, damageType);
-        outcomes.push({ targetId, damage: applied });
+        outcomes.push({ targetId, saved, damage: applied });
       }
     } else if (body.manualHeal && body.targetIds && body.targetIds.length > 0) {
       for (const targetId of body.targetIds) {
@@ -4423,15 +4519,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
 
     // Optional: start concentration tracking if the caller flagged it.
     if (body.useConcentration) {
-      await client.query(
-        `UPDATE concentration_tracking SET is_active = false WHERE combatant_id = $1 AND encounter_id = $2 AND is_active = true`,
-        [combatantId, encounterId]
-      );
-      await client.query(
-        `INSERT INTO concentration_tracking (combatant_id, encounter_id, spell_name, is_active)
-         VALUES ($1, $2, $3, true)`,
-        [combatantId, encounterId, body.spellName]
-      );
+      await startConcentrationInTx(client, combatantId, encounterId, body.spellName);
     }
 
     await client.query('COMMIT');
@@ -4471,7 +4559,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
       casterId: combatantId,
       spellName: body.spellName,
       slotLevel: body.slotLevel,
-      resolver: resolver?.kind ?? 'narration_only',
+      resolver: manualResolution ? 'manual' : (resolver?.kind ?? 'narration_only'),
       outcomes,
     });
 
@@ -4487,7 +4575,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
         encounterId,
         spellName: body.spellName,
         slotLevel: body.slotLevel,
-        resolver: resolver?.kind ?? 'narration_only',
+        resolver: manualResolution ? 'manual' : (resolver?.kind ?? 'narration_only'),
         targets,
         outcomes,
         concentration: !!body.useConcentration,
@@ -4504,7 +4592,7 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     res.json({
       spellName: body.spellName,
       slotLevel: body.slotLevel,
-      resolver: resolver?.kind ?? 'narration_only',
+      resolver: manualResolution ? 'manual' : (resolver?.kind ?? 'narration_only'),
       outcomes,
     });
   } catch (err) {
@@ -4512,6 +4600,242 @@ router.post('/:encounterId/combatants/:combatantId/cast-spell', requireAuth, asy
     throw err;
   } finally {
     client.release();
+  }
+});
+
+// POST /v1/campaigns/:campaignId/encounters/:encounterId/combatants/:combatantId/custom-actions/:actionId/use
+//
+// Uses a DM-authored custom action from the character's profile. Atomically
+// checks + spends the action/bonus action, limited uses and (for spells) a
+// slot, then applies the effect:
+//   attack  — damage was already applied hit-by-hit via /attacks; this call
+//             only spends resources and logs the action
+//   save    — damageTotal to each target; saved targets take half (or none)
+//   heal    — healTotal to each target (self when the action is self-only)
+//   utility — nothing to apply; spends resources and logs
+router.post('/:encounterId/combatants/:combatantId/custom-actions/:actionId/use', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { campaignId, encounterId, combatantId, actionId } = req.params;
+  const role = await assertRole(req.user!.userId, campaignId, 'any');
+  await assertEncounterActive(encounterId);
+
+  const body = z.object({
+    targets: z.array(z.object({
+      targetId: z.string().uuid(),
+      saved:    z.boolean().optional(),
+    })).max(50).optional().default([]),
+    damageTotal: z.number().int().min(0).max(1000).optional(),
+    damageType:  z.string().trim().max(30).optional(),
+    healTotal:   z.number().int().min(0).max(1000).optional(),
+    slotLevel:   z.number().int().min(0).max(9).optional(),
+  }).parse(req.body);
+
+  const { rows: [combatant] } = await query<{
+    characterId: string | null;
+    name: string;
+    ownerUserId: string | null;
+  }>(
+    `SELECT ec.character_id AS "characterId", ec.name,
+            COALESCE(ch.assigned_user_id, ch.owner_user_id) AS "ownerUserId"
+       FROM encounter_combatants ec
+       LEFT JOIN characters ch ON ch.id = ec.character_id
+      WHERE ec.id = $1 AND ec.encounter_id = $2`,
+    [combatantId, encounterId]
+  );
+  if (!combatant) throw new AppError(404, 'Combatant not found');
+  if (!combatant.characterId) throw new AppError(400, 'Combatant has no character sheet');
+  if (role !== 'dm' && combatant.ownerUserId !== req.user!.userId) {
+    throw new AppError(403, 'Not your combatant');
+  }
+
+  type Outcome = { targetId: string; damage?: number; healed?: number; saved?: boolean };
+  const outcomes: Outcome[] = [];
+  let enemyDefeated = false;
+  let spentSlotLevel = 0;
+  let usesRemaining: number | null = null;
+  let action: NonNullable<Awaited<ReturnType<typeof loadCustomActionForUpdate>>>;
+
+  const client = await getClient();
+  try {
+    await client.query('BEGIN');
+
+    const { rows: [state] } = await client.query<{
+      actionUsed: boolean; bonusActionUsed: boolean; round: number;
+    }>(
+      `SELECT ec.action_used AS "actionUsed", ec.bonus_action_used AS "bonusActionUsed",
+              e.current_round AS round
+         FROM encounter_combatants ec
+         JOIN encounters e ON e.id = ec.encounter_id
+        WHERE ec.id = $1 AND ec.encounter_id = $2
+        FOR UPDATE OF ec`,
+      [combatantId, encounterId]
+    );
+    if (!state) throw new AppError(404, 'Combatant not found');
+
+    const loaded = await loadCustomActionForUpdate(client, actionId, combatant.characterId);
+    if (!loaded) throw new AppError(404, 'Custom action not found');
+    action = loaded;
+
+    const isBonus = action.actionSlot === 'bonus_action';
+    if (isBonus ? state.bonusActionUsed : state.actionUsed) {
+      throw new AppError(409, `${isBonus ? 'Bonus action' : 'Action'} already used this turn`);
+    }
+
+    // Limited uses
+    if (action.usesMax !== null) {
+      const remaining = action.usesRemaining ?? 0;
+      if (remaining <= 0) throw new AppError(409, `No uses of ${action.name} remaining`);
+      usesRemaining = remaining - 1;
+      await client.query(
+        `UPDATE character_custom_actions SET uses_remaining = $1, updated_at = NOW() WHERE id = $2`,
+        [usesRemaining, action.id]
+      );
+    }
+
+    // Spell slot (cantrips and non-spells are free)
+    const spellLevel = action.spellName ? (action.spellLevel ?? 0) : 0;
+    if (spellLevel > 0) {
+      const slotLevel = body.slotLevel ?? spellLevel;
+      if (slotLevel < spellLevel) {
+        throw new AppError(400, `${action.spellName} needs at least a level ${spellLevel} slot`);
+      }
+      const { rows: [ch] } = await client.query<{ spellSlots: Record<string, number> | null }>(
+        `SELECT spell_slots AS "spellSlots" FROM characters WHERE id = $1 FOR UPDATE`,
+        [combatant.characterId]
+      );
+      const slots = ch?.spellSlots ?? {};
+      const left = Number(slots[String(slotLevel)] ?? 0);
+      if (left <= 0) throw new AppError(409, `No level ${slotLevel} slots remaining`);
+      await client.query(
+        `UPDATE characters SET spell_slots = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+        [JSON.stringify({ ...slots, [String(slotLevel)]: left - 1 }), combatant.characterId]
+      );
+      spentSlotLevel = slotLevel;
+    }
+
+    // Effect
+    if (action.effect === 'save') {
+      if (body.damageTotal === undefined) throw new AppError(400, 'damageTotal is required');
+      if (body.targets.length === 0) throw new AppError(400, 'Choose at least one target');
+      const damageType = (body.damageType ?? action.damageType ?? '').toLowerCase();
+      for (const t of body.targets) {
+        const saved = t.saved === true;
+        const amount = saved ? (action.halfOnSave ? Math.floor(body.damageTotal / 2) : 0) : body.damageTotal;
+        const result = await applyDamageInTx(client, {
+          campaignId, encounterId, sourceCombatantId: combatantId,
+          targetId: t.targetId, amount, damageType, origin: 'custom_action',
+        });
+        if (result.defeated) enemyDefeated = true;
+        outcomes.push({ targetId: t.targetId, saved, damage: result.applied });
+      }
+    } else if (action.effect === 'heal') {
+      if (body.healTotal === undefined) throw new AppError(400, 'healTotal is required');
+      const targetIds = action.selfOnly || body.targets.length === 0
+        ? [combatantId]
+        : body.targets.map((t) => t.targetId);
+      for (const targetId of targetIds) {
+        const healed = await applyHealInTx(client, {
+          campaignId, encounterId, sourceCombatantId: combatantId,
+          targetId, amount: body.healTotal, origin: 'custom_action',
+        });
+        outcomes.push({ targetId, healed });
+      }
+    }
+
+    if (action.spellName && action.concentration) {
+      await startConcentrationInTx(client, combatantId, encounterId, action.spellName);
+    }
+
+    // Spend the action / bonus action and log it in the turn's action list.
+    await client.query(
+      `UPDATE encounter_combatants SET ${isBonus ? 'bonus_action_used' : 'action_used'} = TRUE WHERE id = $1`,
+      [combatantId]
+    );
+    const { rows: [turn] } = await client.query<{ turnIndex: number }>(
+      `SELECT COUNT(*)::int AS "turnIndex" FROM encounter_turn_actions
+        WHERE encounter_id = $1 AND round_number = $2 AND combatant_id = $3`,
+      [encounterId, state.round, combatantId]
+    );
+    await client.query(
+      `INSERT INTO encounter_turn_actions
+         (encounter_id, combatant_id, round_number, turn_index, action_slot, action_kind, payload)
+       VALUES ($1, $2, $3, $4, $5, 'custom_action', $6::jsonb)`,
+      [encounterId, combatantId, state.round, turn?.turnIndex ?? 0, action.actionSlot,
+       JSON.stringify({ customActionId: action.id, name: action.name, effect: action.effect, outcomes })]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  res.json({
+    actionId: action.id,
+    name: action.name,
+    effect: action.effect,
+    slotLevel: spentSlotLevel,
+    usesRemaining,
+    outcomes,
+  });
+
+  // Side effects after responding: a failure here must not look like the
+  // action failed (resources and HP are already committed).
+  try {
+    if (enemyDefeated) void maybeAutoEndIfAllEnemiesDefeated(campaignId, encounterId);
+
+    await publish(campaignId, 'combatant.action_used', {
+      campaignId, encounterId, combatantId, slot: action.actionSlot,
+    });
+    if (action.usesMax !== null || spentSlotLevel > 0) {
+      await publish(campaignId, 'character.resources_updated', {
+        campaignId, characterId: combatant.characterId,
+      });
+    }
+    if (action.spellName && action.concentration) {
+      await publish(campaignId, 'combatant.concentration_changed', {
+        campaignId, encounterId, combatantId, spellName: action.spellName, isActive: true,
+      });
+    }
+
+    const slotLabel = action.actionSlot === 'bonus_action' ? 'bonus action' : 'action';
+    const verb = action.spellName ? 'cast' : 'used';
+    const label = action.spellName && action.spellName !== action.name
+      ? `${action.name} (${action.spellName})`
+      : action.name;
+    const totalDamage = outcomes.reduce((sum, o) => sum + (o.damage ?? 0), 0);
+    const totalHealed = outcomes.reduce((sum, o) => sum + (o.healed ?? 0), 0);
+    const detail = totalDamage > 0
+      ? ` — ${totalDamage} damage`
+      : totalHealed > 0 ? ` — healed ${totalHealed}` : '';
+    await emitTimelineEvent({
+      campaignId,
+      category: 'combat',
+      eventType: action.spellName ? 'spell_cast' : 'custom_action',
+      actor: { userId: req.user!.userId, combatantId },
+      visibility: 'public',
+      originatedVia: 'player_action',
+      summary: `${combatant.name} ${verb} ${label}${spentSlotLevel ? ` (lvl ${spentSlotLevel})` : ''} as a ${slotLabel}${detail}.`,
+      data: {
+        encounterId,
+        customActionId: action.id,
+        name: action.name,
+        effect: action.effect,
+        actionSlot: action.actionSlot,
+        ...(action.spellName ? { spellName: action.spellName, slotLevel: spentSlotLevel, resolver: 'custom_action' } : {}),
+        targets: outcomes.map((o) => o.targetId),
+        outcomes,
+      },
+      refs: [
+        { entityType: 'combatant', entityId: combatantId },
+        ...outcomes
+          .filter((o) => o.targetId !== combatantId)
+          .map((o) => ({ entityType: 'combatant' as const, entityId: o.targetId })),
+      ],
+    });
+  } catch (err) {
+    console.error('[custom-action] post-commit side effects failed:', err);
   }
 });
 

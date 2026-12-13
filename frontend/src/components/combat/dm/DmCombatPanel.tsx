@@ -12,11 +12,12 @@ import { RollInitiativePanel } from './RollInitiativePanel';
 import { DmEnemyActionPanel } from './DmEnemyActionPanel';
 import { PlayerTurnActions } from '@/components/combat/PlayerTurnActions';
 import { AddCombatantsDialog } from './AddCombatantsDialog';
+import { RemoveCombatantsDialog } from './RemoveCombatantsDialog';
 import { EnemyInitiativeDialog } from './EnemyInitiativeDialog';
 import { isManualInitiativeCombatant } from '@/components/combat/initiativeGrouping';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
-import { Swords, SkipForward, PlayCircle, ChevronDown, ChevronUp, MessageCircle, UserPlus } from 'lucide-react';
+import { Swords, SkipForward, PlayCircle, ChevronDown, ChevronUp, MessageCircle, UserPlus, UserMinus } from 'lucide-react';
 import type { EncounterDetail } from '@/components/combat/CombatView';
 
 interface DmCombatPanelProps {
@@ -32,6 +33,7 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
   const [pcActionSheetOpen, setPcActionSheetOpen] = useState(false);
   const [scenePanelOpen, setScenePanelOpen] = useState(false);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
+  const [removeDialogOpen, setRemoveDialogOpen] = useState(false);
   const [enemyInitOpen, setEnemyInitOpen] = useState(false);
   /** After a mid-battle add, open enemy initiative once the roster refetch lands. */
   const [pendingEnemyInit, setPendingEnemyInit] = useState(false);
@@ -309,6 +311,7 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
             campaignId={campaignId}
             encounterId={encounterId}
             combatants={encounter.combatants}
+            allowRemove
           />
         </section>
       )}
@@ -331,20 +334,33 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
       {/* DM combatant controls — available during rolling so the DM can
           drop someone before the first turn, and mid-battle for removals. */}
       <section className="space-y-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
             Combatant Controls
           </p>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 gap-1.5 text-xs"
-            onClick={() => setAddDialogOpen(true)}
-          >
-            <UserPlus size={12} />
-            Add to battle
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 text-xs"
+              onClick={() => setRemoveDialogOpen(true)}
+              disabled={encounter.combatants.length === 0}
+            >
+              <UserMinus size={12} />
+              Remove from battle
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 gap-1.5 text-xs"
+              onClick={() => setAddDialogOpen(true)}
+            >
+              <UserPlus size={12} />
+              Add to battle
+            </Button>
+          </div>
         </div>
         {combatantRows.length > 0 ? (
           <div className="space-y-2">
@@ -377,6 +393,14 @@ export function DmCombatPanel({ campaignId, encounterId }: DmCombatPanelProps) {
         encounterId={encounterId}
         combatants={encounter.combatants}
         onAdded={handleCombatantsAdded}
+      />
+
+      <RemoveCombatantsDialog
+        open={removeDialogOpen}
+        onOpenChange={setRemoveDialogOpen}
+        campaignId={campaignId}
+        encounterId={encounterId}
+        combatants={encounter.combatants}
       />
 
       <EnemyInitiativeDialog

@@ -25,9 +25,12 @@ import {
   Target,
   Wand2,
   Skull,
+  Sparkles,
 } from 'lucide-react';
 import type { EncounterCombatant } from '@/components/combat/CombatantCard';
+import type { CustomAction } from '@/lib/api';
 import { DeathSaveTracker } from '@/components/combat/DeathSaveTracker';
+import { describeCustomAction } from '@/components/combat/UseCustomActionDialog';
 
 interface Props {
   campaignId: string;
@@ -37,9 +40,13 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   onEndTurn: () => void;
   endingTurn?: boolean;
+  /** Shown under the title when this turn follows another combatant you control. */
+  turnNote?: string;
   onAttack?: (slot?: 'action' | 'bonus_action' | 'reaction') => void;
   onCastSpell?: (slot?: 'action' | 'bonus_action') => void;
   onUseItem?: () => void;
+  /** DM-authored actions from the character profile. */
+  onCustomAction?: (action: CustomAction) => void;
 }
 
 type ActionSlot = 'action' | 'bonus_action' | 'reaction' | 'movement' | 'free' | 'legendary';
@@ -192,6 +199,58 @@ function SlotPill({
   );
 }
 
+function CustomActionButton({
+  action,
+  slotUsed,
+  busy,
+  spellSlots,
+  onSelect,
+}: {
+  action: CustomAction;
+  slotUsed: boolean;
+  busy: boolean;
+  spellSlots: Record<string, number> | null;
+  onSelect: () => void;
+}) {
+  const usesLeft = action.usesMax != null ? action.usesRemaining ?? 0 : null;
+  const spellLevel = action.spellName ? action.spellLevel ?? 0 : 0;
+  const hasSlot =
+    spellLevel === 0 ||
+    Object.entries(spellSlots ?? {}).some(
+      ([level, count]) => Number(level) >= spellLevel && (count ?? 0) > 0
+    );
+  const reason = usesLeft === 0 ? 'No uses left' : !hasSlot ? 'No spell slots' : null;
+  const disabled = slotUsed || busy || !!reason;
+  const summary = describeCustomAction(action);
+  const accent = action.actionSlot === 'bonus_action' ? 'hover:border-sky-500' : 'hover:border-amber-500';
+  return (
+    <button
+      disabled={disabled}
+      onClick={onSelect}
+      className={`text-left rounded-lg border p-2 transition-colors ${
+        disabled
+          ? 'border-zinc-800 bg-zinc-900/40 text-zinc-600 cursor-not-allowed'
+          : `border-sky-900/70 bg-sky-950/20 text-foreground ${accent}`
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-medium text-sm min-w-0">
+          <Sparkles size={14} className="shrink-0" />
+          <span className="truncate">{action.name}</span>
+        </div>
+        {usesLeft !== null && (
+          <span className="text-[11px] text-sky-300 shrink-0">
+            {usesLeft}/{action.usesMax}
+          </span>
+        )}
+      </div>
+      <p className="text-[11px] text-zinc-400 mt-0.5 line-clamp-2">
+        {reason ?? (summary || action.description || 'Custom action')}
+      </p>
+    </button>
+  );
+}
+
 export function TurnActionSheet({
   campaignId,
   encounterId,
@@ -200,9 +259,11 @@ export function TurnActionSheet({
   onOpenChange,
   onEndTurn,
   endingTurn,
+  turnNote,
   onAttack,
   onCastSpell,
   onUseItem,
+  onCustomAction,
 }: Props) {
   const [movementFt, setMovementFt] = useState('');
   const { setDicePrompt } = useDndStore();
@@ -236,6 +297,9 @@ export function TurnActionSheet({
   });
   const spellSlots = charQ.data?.spellSlots ?? null;
   const spellSlotsMax = charQ.data?.spellSlotsMax ?? null;
+  const customActions = onCustomAction ? charQ.data?.customActions ?? [] : [];
+  const customMainActions = customActions.filter((a) => a.actionSlot === 'action');
+  const customBonusActions = customActions.filter((a) => a.actionSlot === 'bonus_action');
 
   // Features with uses remaining that have a known slug (registered in the registry)
   const activatableFeatures = (charQ.data?.features ?? []).filter(
@@ -263,9 +327,9 @@ export function TurnActionSheet({
   function selectAction(def: ActionDef) {
     if ((def.kind === 'attack' || def.kind === 'bonus_attack') && onAttack) {
       onAttack(def.slot as 'action' | 'bonus_action' | 'reaction');
-      // Action slot is consumed by CharacterAttackDialog once the player
-      // actually commits an attack (to-hit roll succeeds). Opening the
-      // dialog and closing it without rolling must not burn the action.
+      // Action slot is consumed by CharacterAttackDialog once the attack
+      // finishes (damage applied, or Finish Attack on all misses). Opening
+      // the dialog and closing mid-flow must not burn the action.
       return;
     }
     if ((def.kind === 'cast_spell' || def.kind === 'bonus_spell') && onCastSpell) {
@@ -303,6 +367,9 @@ export function TurnActionSheet({
           <SheetTitle className="text-foreground">
             {combatant.name}&apos;s Turn
           </SheetTitle>
+          {turnNote && (
+            <p className="text-sm text-emerald-200/90">{turnNote}</p>
+          )}
         </SheetHeader>
 
         <div className="space-y-4">
@@ -343,7 +410,7 @@ export function TurnActionSheet({
                 disabled={endingTurn}
               >
                 <SkipForward size={14} className="mr-1.5" />
-                {endingTurn ? 'Ending…' : 'End Turn'}
+                {endingTurn ? 'Ending…' : `End ${combatant.name}'s turn`}
               </Button>
             </>
           ) : (
@@ -416,6 +483,16 @@ export function TurnActionSheet({
                       </button>
                     );
                   })}
+                  {customMainActions.map((action) => (
+                    <CustomActionButton
+                      key={action.id}
+                      action={action}
+                      slotUsed={actionUsed}
+                      busy={logAction.isPending}
+                      spellSlots={spellSlots}
+                      onSelect={() => onCustomAction?.(action)}
+                    />
+                  ))}
                 </div>
               </section>
 
@@ -449,6 +526,16 @@ export function TurnActionSheet({
                       </button>
                     );
                   })}
+                  {customBonusActions.map((action) => (
+                    <CustomActionButton
+                      key={action.id}
+                      action={action}
+                      slotUsed={bonusUsed}
+                      busy={logAction.isPending}
+                      spellSlots={spellSlots}
+                      onSelect={() => onCustomAction?.(action)}
+                    />
+                  ))}
                 </div>
               </section>
 
@@ -534,7 +621,7 @@ export function TurnActionSheet({
                 disabled={endingTurn}
               >
                 <SkipForward size={14} className="mr-1.5" />
-                {endingTurn ? 'Ending…' : 'End Turn'}
+                {endingTurn ? 'Ending…' : `End ${combatant.name}'s turn`}
               </Button>
             </>
           )}

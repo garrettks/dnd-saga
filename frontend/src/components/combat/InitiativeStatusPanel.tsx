@@ -2,10 +2,14 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { Check, Dice1 } from 'lucide-react';
+import { Check, Dice1, UserMinus } from 'lucide-react';
 import { encounters } from '@/lib/api';
 import { Input } from '@/components/ui/input';
 import type { EncounterCombatant } from '@/components/combat/CombatView';
+import {
+  confirmRemoveFromBattle,
+  useRemoveFromBattle,
+} from '@/components/combat/dm/useRemoveFromBattle';
 
 interface InitiativeEditContext {
   campaignId: string;
@@ -65,6 +69,7 @@ export function InitiativeStatusPanel({
       {editContext && (
         <p className="text-[11px] text-muted-foreground">
           Edit any total to override a roll (including player submissions). Press Enter or leave the field to save.
+          Use the remove control to drop anyone from this battle before it starts.
         </p>
       )}
 
@@ -148,6 +153,12 @@ export function InitiativeStatusPanel({
                       encounterId={editContext.encounterId}
                       onSaved={editContext.onSaved}
                     />
+                    <InitiativeRemoveButton
+                      combatant={c}
+                      campaignId={editContext.campaignId}
+                      encounterId={editContext.encounterId}
+                      onSaved={editContext.onSaved}
+                    />
                   </>
                 ) : hasRolled ? (
                   <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 font-mono tabular-nums text-sm font-semibold text-emerald-200">
@@ -160,6 +171,36 @@ export function InitiativeStatusPanel({
         })}
       </ul>
     </section>
+  );
+}
+
+function InitiativeRemoveButton({
+  combatant,
+  campaignId,
+  encounterId,
+  onSaved,
+}: {
+  combatant: EncounterCombatant;
+  campaignId: string;
+  encounterId: string;
+  onSaved: () => void;
+}) {
+  const removeMutation = useRemoveFromBattle(campaignId, encounterId);
+  return (
+    <button
+      type="button"
+      title={removeMutation.isError ? 'Failed to remove. Try again.' : `Remove ${combatant.name} from battle`}
+      disabled={removeMutation.isPending}
+      onClick={() => {
+        if (!confirmRemoveFromBattle(combatant.name)) return;
+        removeMutation.mutate(combatant.combatantId, { onSuccess: onSaved });
+      }}
+      className={`p-0.5 rounded hover:bg-red-900/50 transition-colors disabled:opacity-50 ${
+        removeMutation.isError ? 'text-red-400' : 'text-zinc-500 hover:text-red-400'
+      }`}
+    >
+      <UserMinus size={14} />
+    </button>
   );
 }
 
